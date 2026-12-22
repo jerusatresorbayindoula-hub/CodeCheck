@@ -1,15 +1,18 @@
 import json
 import logging
+import os
 from pathlib import Path
 
 from app.analysis.ast_analyzer import analyze_python_source
 from app.db.database import SessionLocal
 from app.db.models import Assignment, Question, Submission
 from app.languages.base import LanguageAdapter
+from app.languages.docker_python import PythonDockerAdapter
 from app.languages.mock_python import MockPythonAdapter
 from app.llm.base import LLMClient
 from app.llm.fallback import FallbackLLMClient
 from app.questions.generator import generate_qlc_questions
+from app.sandbox.repo_fetcher import RepoFetchError
 
 logger = logging.getLogger("codecheck.orchestrator")
 
@@ -24,7 +27,9 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
 
 
 def get_language_adapter() -> LanguageAdapter:
-    # TODO (feat/sandbox) : basculer sur le vrai adapteur Docker quand LANGUAGE_ADAPTER=docker
+    mode = os.getenv("LANGUAGE_ADAPTER", "mock").lower()
+    if mode == "docker":
+        return PythonDockerAdapter()
     return MockPythonAdapter()
 
 
@@ -46,6 +51,7 @@ def transition_status(submission: Submission, new_status: str, error_msg: str | 
 def process_submission_pipeline(submission_id: str, session_factory=SessionLocal) -> None:
     adapter = get_language_adapter()
     llm = get_llm_client()
+    repo_dir: Path | None = None
 
     # On ouvre une nouvelle session DB dediee a la tache de fond
     with session_factory() as db:
@@ -59,11 +65,12 @@ def process_submission_pipeline(submission_id: str, session_factory=SessionLocal
             return
 
         try:
-            # Etape 1 : lancer les tests publics du TP
+            # Etape 1 : cloner une seule fois sur l'hote puis lancer les tests publics dans la sandbox
+            repo_dir = adapter.checkout_repo(sub.repo_url)
             transition_status(sub, "testing")
             db.commit()
 
-            test_res = adapter.run_tests(sub.repo_url, Path(assignment.public_tests_path))
+            test_res = adapter.run_tests(repo_dir, Path(assignment.public_tests_path))
             sub.tests_passed = test_res.get("passed", 0)
             sub.tests_total = test_res.get("total", 0)
             sub.tests_raw_json = json.dumps(test_res, ensure_ascii=False)
@@ -73,11 +80,11 @@ def process_submission_pipeline(submission_id: str, session_factory=SessionLocal
                 db.commit()
                 return
 
-            # Etape 2 : sauvegarder le code cible et preparer les 3 questions
+            # Etape 2 : sauvegarder le code cible, analyser sur l'hote et lancer probe.py en sandbox
             transition_status(sub, "analyzing")
             db.commit()
 
-            snapshot = adapter.fetch_source_snapshot(sub.repo_url, assignment.challenge_target_file)
+            snapshot = adapter.fetch_source_snapshot(repo_dir, assignment.challenge_target_file)
             sub.source_code_snapshot = snapshot
 
             functions = analyze_python_source(snapshot, assignment.challenge_target_file)
@@ -87,7 +94,7 @@ def process_submission_pipeline(submission_id: str, session_factory=SessionLocal
                 return
 
             generated = generate_qlc_questions(
-                repo_url=sub.repo_url,
+                repo_dir=repo_dir,
                 target_file=assignment.challenge_target_file,
                 source_code=snapshot,
                 functions=functions,
@@ -103,8 +110,15 @@ def process_submission_pipeline(submission_id: str, session_factory=SessionLocal
             db.commit()
             logger.info("Submission %s ready (%d questions)", sub.id, len(generated))
 
+        except (RepoFetchError, FileNotFoundError) as exc:
+            if sub.status not in {"ready", "failed"}:
+                transition_status(sub, "failed", str(exc))
+                db.commit()
         except Exception as exc:
             logger.exception("Erreur pipeline pour la soumission %s", submission_id)
             if sub.status not in {"ready", "failed"}:
                 transition_status(sub, "failed", f"Erreur interne contrôlée : {exc}")
                 db.commit()
+        finally:
+            # Securite : on supprime toujours le dossier temporaire clone, meme en cas d'erreur
+            adapter.cleanup_repo(repo_dir)

@@ -18,9 +18,11 @@ DATABASE_URL = os.getenv(
 # Code PIN simple pour proteger la validation cote enseignant
 TEACHER_PIN = os.getenv("TEACHER_PIN", "2026")
 
-# Choix des modules actifs (on passe sur docker et gemini dans les prochaines branches)
+# Choix des modules actifs : "docker" pour la vraie sandbox, "mock" pour les tests rapides
 LANGUAGE_ADAPTER = os.getenv("LANGUAGE_ADAPTER", "mock")
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "fallback")
 
-SANDBOX_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "15"))
+# Parametres sandbox Docker (timeout 30 s par defaut, configurable dans .env)
+SANDBOX_DOCKER_IMAGE = os.getenv("SANDBOX_DOCKER_IMAGE", "codecheck-runner:latest")
+SANDBOX_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "30"))
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")

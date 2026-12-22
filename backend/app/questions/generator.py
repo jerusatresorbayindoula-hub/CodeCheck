@@ -1,13 +1,14 @@
 import json
 import uuid
+from pathlib import Path
 
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
 
 
-# Prepare les 3 questions de comprehension a partir des resultats d'execution
+# Prepare les 3 questions de comprehension a partir des resultats d'execution en sandbox
 def generate_qlc_questions(
-    repo_url: str,
+    repo_dir: Path,
     target_file: str,
     source_code: str,
     functions: list[dict],
@@ -21,12 +22,14 @@ def generate_qlc_questions(
     primary = by_name.get("moyenne", functions[0])
     fname = primary["name"]
 
-    # On execute la fonction sur un cas normal et un cas limite (liste vide)
-    probe_normal = adapter.call_function(repo_url, target_file, fname, [[10, 14, 16]])
-    probe_edge = adapter.call_function(repo_url, target_file, fname, [[]])
+    # On execute la fonction dans la sandbox sur un cas normal, un cas limite, et filtrer_valides
+    probe_normal = adapter.call_function(repo_dir, target_file, fname, [[10, 14, 16]])
+    probe_edge = adapter.call_function(repo_dir, target_file, fname, [[]])
+    probe_filter = adapter.call_function(repo_dir, target_file, "filtrer_valides", [[-2, 10, 25, 15]])
 
     ans_normal = probe_normal["value"] if probe_normal["ok"] else probe_normal["exception"]
     ans_edge = probe_edge["value"] if probe_edge["ok"] else probe_edge["exception"]
+    ans_filter = probe_filter["value"] if probe_filter["ok"] else probe_filter["exception"]
 
     raw_items = [
         {
@@ -46,8 +49,8 @@ def generate_qlc_questions(
         {
             "type": "predict_output",
             "raw_prompt": f"Dans votre fichier {target_file}, que renvoie `filtrer_valides([-2, 10, 25, 15])` ?",
-            "correct_answer": "[10, 15]",
-            "evidence": "filtrer_valides([-2, 10, 25, 15]) -> [10, 15]",
+            "correct_answer": str(ans_filter),
+            "evidence": probe_filter.get("evidence", f"filtrer_valides([-2, 10, 25, 15]) -> {ans_filter}"),
             "computed_by": "execution",
         },
     ]

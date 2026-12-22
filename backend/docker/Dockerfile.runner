@@ -1,0 +1,16 @@
+# Image sandbox CodeCheck : preconstruite une seule fois (pas de pip install pendant les corrections)
+FROM python:3.11-slim
+
+# Utilisateur non-root (UID 1000) pour limiter tout risque dans le conteneur
+RUN useradd -m -u 1000 runner
+
+# Dependances minimales autorisees pour executer les tests du MVP (stdlib + pytest)
+RUN pip install --no-cache-dir pytest==8.3.5 pytest-json-report==1.5.0
+
+# Script probe.py en lecture seule dans /opt/codecheck (le code etudiant ne peut pas le modifier)
+RUN mkdir -p /opt/codecheck
+COPY probe.py /opt/codecheck/probe.py
+RUN chmod 555 /opt/codecheck/probe.py
+
+WORKDIR /workspace
+USER runner

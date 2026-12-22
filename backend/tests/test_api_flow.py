@@ -8,6 +8,7 @@ if _tmp_db.exists():
     _tmp_db.unlink()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp_db}"
 os.environ["TEACHER_PIN"] = "2026"
+os.environ["LANGUAGE_ADAPTER"] = "mock"
 
 from fastapi.testclient import TestClient  # noqa: E402
 from app.main import app  # noqa: E402
