@@ -21,6 +21,8 @@ TEACHER_PIN = os.getenv("TEACHER_PIN", "2026")
 # Choix des modules actifs (on passe sur docker et gemini dans les prochaines branches)
 LANGUAGE_ADAPTER = os.getenv("LANGUAGE_ADAPTER", "mock")
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "fallback")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 SANDBOX_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "15"))
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")

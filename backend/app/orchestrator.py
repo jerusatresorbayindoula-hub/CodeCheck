@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from pathlib import Path
 
 from app.analysis.ast_analyzer import analyze_python_source
@@ -9,6 +10,7 @@ from app.languages.base import LanguageAdapter
 from app.languages.mock_python import MockPythonAdapter
 from app.llm.base import LLMClient
 from app.llm.fallback import FallbackLLMClient
+from app.llm.gemini import GeminiLLMClient
 from app.questions.generator import generate_qlc_questions
 
 logger = logging.getLogger("codecheck.orchestrator")
@@ -29,7 +31,10 @@ def get_language_adapter() -> LanguageAdapter:
 
 
 def get_llm_client() -> LLMClient:
-    # TODO (feat/llm) : basculer sur Gemini quand LLM_PROVIDER=gemini
+    # Active Gemini quand LLM_PROVIDER=gemini dans .env (bascule auto sur Fallback si erreur)
+    provider = os.getenv("LLM_PROVIDER", "fallback").lower()
+    if provider == "gemini":
+        return GeminiLLMClient()
     return FallbackLLMClient()
 
 
