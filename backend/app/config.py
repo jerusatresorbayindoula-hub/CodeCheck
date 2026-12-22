@@ -2,10 +2,11 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 
-# Charge les variables depuis le fichier .env (jamais pousse sur GitHub)
-load_dotenv()
-
+# Charge les variables depuis .env (jamais pousse sur GitHub)
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
+load_dotenv(BASE_DIR.parent / ".env")
+
 ASSIGNMENTS_DIR = BASE_DIR / "assignments"
 DEMO_REPOS_DIR = BASE_DIR / "demo_repos"
 
@@ -15,12 +16,35 @@ DATABASE_URL = os.getenv(
     "mysql+pymysql://root:@127.0.0.1:3306/codecheck",
 )
 
-# Code PIN simple pour proteger la validation cote enseignant
+# Code PIN de secours pour la validation enseignant (compatibilite tests/demo)
 TEACHER_PIN = os.getenv("TEACHER_PIN", "2026")
 
-# Choix des modules actifs (on passe sur docker et gemini dans les prochaines branches)
+# Choix des modules actifs : "mock" ou "docker" | "fallback" ou "gemini"
 LANGUAGE_ADAPTER = os.getenv("LANGUAGE_ADAPTER", "mock")
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "fallback")
 
-SANDBOX_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "15"))
+# Configuration Sandbox Docker & Defi
+SANDBOX_TIMEOUT_SECONDS = int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "30"))
+CHALLENGE_TIME_LIMIT_SECONDS = int(os.getenv("CHALLENGE_TIME_LIMIT_SECONDS", "600"))
+SANDBOX_DOCKER_IMAGE = os.getenv(
+    "SANDBOX_DOCKER_IMAGE",
+    os.getenv("DOCKER_IMAGE", "codecheck-runner:latest"),
+)
+DOCKER_IMAGE = SANDBOX_DOCKER_IMAGE
+
+# Configuration Gemini LLM (cle uniquement dans .env)
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+# Configuration Auth JWT & GitHub OAuth (etudiants via GitHub, profs via Email/Mot de passe)
+JWT_SECRET = os.getenv("JWT_SECRET", "codecheck-dev-secret-change-me-2026")
+JWT_EXPIRE_HOURS = int(os.getenv("JWT_EXPIRE_HOURS", "24"))
+GITHUB_CLIENT_ID = os.getenv("GITHUB_CLIENT_ID", "")
+GITHUB_CLIENT_SECRET = os.getenv("GITHUB_CLIENT_SECRET", "")
+GITHUB_REDIRECT_URI = os.getenv(
+    "GITHUB_REDIRECT_URI",
+    "http://localhost:8000/api/auth/github/callback",
+)
+ALLOW_DEMO_AUTH = os.getenv("ALLOW_DEMO_AUTH", "true").lower() in {"1", "true", "yes"}
+
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")

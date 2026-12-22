@@ -37,13 +37,15 @@ def test_full_student_and_teacher_workflow():
         assert state["status"] == "ready"
         assert state["tests_passed"] == 4
 
-        # 4. Recuperation des 3 questions (on verifie que correct_answer est bien masquee)
+        # 4. Recuperation des 3 questions (on verifie que correct_answer est bien masquee et que le snippet code est present)
         questions = client.get(f"/api/submissions/{sub_id}/questions").json()
         assert len(questions) == 3
         for q in questions:
             assert "correct_answer" not in q
+            assert "def " in q["code_snippet"]
+            assert q["start_lineno"] >= 1
 
-        # 5. Envoi des reponses de l'etudiant
+        # 5. Envoi des reponses de l'etudiant (puis verification du verrouillage definitif)
         ans_res = client.post(
             f"/api/submissions/{sub_id}/answers",
             json={"answers": [{"question_id": q["question_id"], "answer": "MAUVAISE_REPONSE"} for q in questions]},
@@ -51,9 +53,20 @@ def test_full_student_and_teacher_workflow():
         assert ans_res.status_code == 200
         assert ans_res.json()["correct"] == 0
 
-        # 6. Defi de modification (code de depart + soumission)
+        # Toute tentative de modifier les reponses apres soumission doit etre refusee (409)
+        retry_ans = client.post(
+            f"/api/submissions/{sub_id}/answers",
+            json={"answers": [{"question_id": q["question_id"], "answer": "AUTRE"} for q in questions]},
+        )
+        assert retry_ans.status_code == 409
+        assert client.get(f"/api/submissions/{sub_id}").json()["answers_locked"] is True
+
+        # 6. Defi de modification (code de depart + chrono serveur + soumission)
         challenge = client.get(f"/api/submissions/{sub_id}/challenge").json()
         assert "def moyenne" in challenge["starter_code"]
+        assert challenge["time_limit_seconds"] > 0
+        assert 0 < challenge["remaining_seconds"] <= challenge["time_limit_seconds"]
+        assert challenge["expired"] is False
 
         ch_res = client.post(
             f"/api/submissions/{sub_id}/challenge",

@@ -11,19 +11,63 @@ class Base(DeclarativeBase):
     pass
 
 
+# Table des utilisateurs : etudiants (GitHub OAuth) et enseignants (Email + Mot de passe)
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    role: Mapped[str] = mapped_column(String(20), default="student")  # "student" | "teacher"
+    full_name: Mapped[str] = mapped_column(String(120))
+    email: Mapped[str | None] = mapped_column(String(180), unique=True, nullable=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    github_id: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
+    github_login: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    github_access_token: Mapped[str | None] = mapped_column(Text, nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    classes: Mapped[list["ClassRoom"]] = relationship(back_populates="teacher")
+
+
+# Table des classes (un enseignant possede ses classes pour isoler les TP et soumissions)
+class ClassRoom(Base):
+    __tablename__ = "classes"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True)
+    name: Mapped[str] = mapped_column(String(160))
+    teacher_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    teacher: Mapped["User"] = relationship(back_populates="classes")
+
+
 # Table des TP (chaque TP appartient a une classe / un prof)
 class Assignment(Base):
     __tablename__ = "assignments"
 
     id: Mapped[str] = mapped_column(String(50), primary_key=True)
+    class_id: Mapped[str | None] = mapped_column(
+        ForeignKey("classes.id", ondelete="SET NULL"), nullable=True
+    )
+    teacher_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     class_code: Mapped[str] = mapped_column(String(40))
     teacher_name: Mapped[str] = mapped_column(String(120))
     title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
     language: Mapped[str] = mapped_column(String(30), default="python")
     public_tests_path: Mapped[str] = mapped_column(String(300))
     hidden_tests_path: Mapped[str] = mapped_column(String(300))
     challenge_prompt: Mapped[str] = mapped_column(Text)
     challenge_target_file: Mapped[str] = mapped_column(String(120))
+    # Dependances PyPI et image Docker construite dynamiquement pour ce TP
+    dependencies_json: Mapped[str] = mapped_column(Text, default="[]")
+    docker_image: Mapped[str] = mapped_column(String(160), default="codecheck-runner:latest")
+    image_status: Mapped[str] = mapped_column(String(20), default="ready")
+    image_build_log: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 # Table des soumissions d'etudiants (1 TP -> 0..* soumissions)
@@ -32,6 +76,9 @@ class Submission(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     assignment_id: Mapped[str] = mapped_column(ForeignKey("assignments.id", ondelete="CASCADE"))
+    student_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     student_name: Mapped[str] = mapped_column(String(120))
     repo_url: Mapped[str] = mapped_column(String(500))
     status: Mapped[str] = mapped_column(String(20), default="queued")
@@ -39,12 +86,17 @@ class Submission(Base):
 
     # On garde une copie du fichier cible pour l'afficher dans l'editeur du defi
     source_code_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Snapshot multi-fichiers capture avant les tests pour inspection manuelle par le prof
+    files_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Journal structure des etapes du systeme multi-agent
+    agent_trace_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     tests_passed: Mapped[int] = mapped_column(Integer, default=0)
     tests_total: Mapped[int] = mapped_column(Integer, default=0)
     tests_raw_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     challenge_submitted_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    challenge_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     challenge_passed: Mapped[int] = mapped_column(Integer, default=0)
     challenge_total: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

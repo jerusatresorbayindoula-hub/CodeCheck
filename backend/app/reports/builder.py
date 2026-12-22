@@ -209,19 +209,29 @@ def build_or_refresh_report(db: Session, submission: Submission, llm: LLMClient)
     )
 
     test_errors = extract_test_errors(submission.tests_raw_json)
-    explanation = llm.generate_explanation(
-        {
-            "scores": calc["scores"],
-            "flags": calc["flags"],
-            "test_errors": test_errors,
-        }
-    )
     suggestions = [
         "Gérer explicitement les listes vides (ex. lever ValueError au lieu de ZeroDivisionError).",
         "Ajouter des docstrings courtes sur chaque fonction pour clarifier le comportement attendu.",
     ]
 
     report = submission.report
+    scores_unchanged = (
+        report is not None
+        and report.score_tests == calc["scores"]["tests"]
+        and report.score_questions == calc["scores"]["questions"]
+        and report.score_challenge == calc["scores"]["challenge"]
+        and bool((report.explanation_text or "").strip())
+    )
+    if scores_unchanged:
+        explanation = report.explanation_text
+    else:
+        explanation = llm.generate_explanation(
+            {
+                "scores": calc["scores"],
+                "flags": calc["flags"],
+                "test_errors": test_errors,
+            }
+        )
     if report is None:
         report = Report(
             id=str(uuid.uuid4()),

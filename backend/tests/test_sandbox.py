@@ -1,0 +1,156 @@
+import json
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from app.config import DEMO_REPOS_DIR
+from app.sandbox.docker_runner import PROBE_MARKER, PYTEST_MARKER, DockerSandboxRunner
+from app.sandbox.repo_fetcher import RepoFetcher, RepoFetchError
+
+
+def test_repo_fetcher_blocks_malicious_urls():
+    fetcher = RepoFetcher()
+    # Injection d'options git, file://, http non securise, path traversal local
+    bad_urls = [
+        "--upload-pack=calc.exe",
+        "file:///etc/passwd",
+        "http://github.com/user/repo",
+        "https://evil.com/user/repo",
+        "local://../app",
+    ]
+    for url in bad_urls:
+        with pytest.raises(RepoFetchError):
+            fetcher.validate_url(url)
+
+
+def test_repo_fetcher_local_demo_clone_and_cleanup():
+    fetcher = RepoFetcher()
+    repo_dir = fetcher.clone("local://bon")
+    assert (repo_dir / "stats.py").exists()
+    parent_tmp = repo_dir.parent
+    fetcher.cleanup(repo_dir)
+    assert not parent_tmp.exists()
+
+
+def test_probe_script_computes_real_answers_even_with_student_prints(tmp_path):
+    # Simule un fichier etudiant qui fait un print() parasite + une division par zero sur []
+    student_file = tmp_path / "stats.py"
+    student_file.write_text(
+        'def moyenne(notes):\n    print("debug bruit")\n    return sum(notes) / len(notes)\n',
+        encoding="utf-8",
+    )
+    probe_script = Path(__file__).resolve().parent.parent / "docker" / "probe.py"
+
+    # Cas normal : [10, 14, 16] -> 13.33
+    proc_ok = subprocess.run(
+        [sys.executable, str(probe_script), str(student_file), "moyenne", "[[10, 14, 16]]", "3"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert PROBE_MARKER in proc_ok.stdout
+    data_ok = json.loads(proc_ok.stdout.split(PROBE_MARKER, 1)[1].strip())
+    assert data_ok == {"ok": True, "value": "13.33", "exception": None}
+
+    # Cas limite : [] -> ZeroDivisionError
+    proc_edge = subprocess.run(
+        [sys.executable, str(probe_script), str(student_file), "moyenne", "[[]]", "3"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data_edge = json.loads(proc_edge.stdout.split(PROBE_MARKER, 1)[1].strip())
+    assert data_edge == {"ok": False, "value": None, "exception": "ZeroDivisionError"}
+
+
+def test_docker_runner_uses_all_hardened_security_flags(tmp_path):
+    runner = DockerSandboxRunner(image="codecheck-runner:latest", timeout_seconds=30)
+    fake_report = {
+        "summary": {"passed": 3, "failed": 1, "total": 4},
+        "tests": [
+            {
+                "nodeid": "tests/test_stats.py::test_moyenne_simple",
+                "outcome": "failed",
+                "call": {
+                    "crash": {"path": "/workspace/stats.py", "lineno": 4, "message": "AssertionError: assert 12 == 13.33"}
+                },
+            }
+        ],
+    }
+    mock_proc = MagicMock(stdout=f"pytest output\n{PYTEST_MARKER}\n{json.dumps(fake_report)}", stderr="")
+
+    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc) as mocked_run:
+        res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path)
+
+    called_cmd = mocked_run.call_args.args[0]
+    # Verifie tous les drapeaux de securite obligatoires
+    assert "--network" in called_cmd and "none" in called_cmd
+    assert "--read-only" in called_cmd
+    assert "--memory" in called_cmd and "256m" in called_cmd
+    assert "--memory-swap" in called_cmd
+    assert "--cpus" in called_cmd and "1.0" in called_cmd
+    assert "--pids-limit" in called_cmd and "64" in called_cmd
+    assert "--cap-drop" in called_cmd and "ALL" in called_cmd
+    assert "--security-opt" in called_cmd and "no-new-privileges" in called_cmd
+    assert "--user" in called_cmd and "1000:1000" in called_cmd
+    assert any(arg.endswith(":/workspace:ro") for arg in called_cmd)
+    assert any(arg.endswith(":/tests:ro") for arg in called_cmd)
+
+    # Verifie extraction des erreurs exactes des tests publics pour le prof
+    assert res["status"] == "ok"
+    assert res["passed"] == 3 and res["total"] == 4
+    assert len(res["test_errors"]) == 1
+    assert res["test_errors"][0]["line"] == 4
+
+
+def test_docker_runner_kills_zombie_container_on_timeout(tmp_path):
+    runner = DockerSandboxRunner(timeout_seconds=30)
+
+    with patch("app.sandbox.docker_runner.subprocess.run") as mocked_run:
+        mocked_run.side_effect = [
+            subprocess.TimeoutExpired(cmd="docker run", timeout=30),
+            MagicMock(returncode=0),
+        ]
+        res = runner.run_public_tests(DEMO_REPOS_DIR / "casse", tmp_path)
+
+    assert res["status"] == "timeout"
+    assert "30s" in res["error"]
+    # Le 2e appel doit imperativement tuer le conteneur (docker rm -f <name>)
+    assert mocked_run.call_count == 2
+    kill_cmd = mocked_run.call_args_list[1].args[0]
+    assert kill_cmd[:3] == ["docker", "rm", "-f"]
+
+
+def test_docker_runner_handles_unauthorized_dependency(tmp_path):
+    runner = DockerSandboxRunner()
+    fake_report = {
+        "collectors": [
+            {"outcome": "failed", "longrepr": "ModuleNotFoundError: No module named 'numpy'"}
+        ]
+    }
+    mock_proc = MagicMock(stdout=f"{PYTEST_MARKER}\n{json.dumps(fake_report)}", stderr="")
+
+    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+        res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path)
+
+    assert res["status"] == "error"
+    assert "Dépendance non autorisée (`numpy`)" in res["error"]
+
+
+def test_hidden_challenge_never_leaks_pytest_output(tmp_path):
+    runner = DockerSandboxRunner()
+    fake_report = {
+        "summary": {"passed": 2, "failed": 2, "total": 4},
+        "tests": [{"nodeid": "secret_assertion_do_not_leak", "outcome": "failed"}],
+    }
+    mock_proc = MagicMock(stdout=f"{PYTEST_MARKER}\n{json.dumps(fake_report)}", stderr="secret traceback")
+
+    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+        res = runner.run_hidden_challenge_tests("def moyenne(n): return 0", "stats.py", tmp_path)
+
+    # STRICT : uniquement status, passed, total (jamais les logs ou assertions des tests caches)
+    assert set(res.keys()) == {"status", "passed", "total"}
+    assert res == {"status": "ok", "passed": 2, "total": 4}

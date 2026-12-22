@@ -1,0 +1,359 @@
+import logging
+import re
+import urllib.parse
+import uuid
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app import config
+from app.auth.security import (
+    create_access_token,
+    create_oauth_state,
+    hash_password,
+    require_user,
+    verify_oauth_state,
+    verify_password,
+)
+from app.db.database import get_db
+from app.db.models import ClassRoom, User
+
+logger = logging.getLogger("codecheck.auth")
+router = APIRouter(prefix="/api/auth", tags=["Authentification"])
+
+
+class TeacherRegisterRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=120)
+    email: str = Field(min_length=5, max_length=180)
+    password: str = Field(min_length=6, max_length=128)
+    class_code: str | None = Field(default=None, max_length=40)
+    class_name: str | None = Field(default=None, max_length=160)
+
+
+class TeacherLoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class GithubDemoLoginRequest(BaseModel):
+    github_login: str = Field(min_length=2, max_length=80)
+    full_name: str | None = Field(default=None, max_length=120)
+
+
+class UserPublic(BaseModel):
+    id: str
+    role: str
+    full_name: str
+    email: str | None = None
+    github_login: str | None = None
+    avatar_url: str | None = None
+    classes: list[dict] = []
+
+
+class AuthTokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserPublic
+
+
+def _serialize_user(user: User) -> UserPublic:
+    return UserPublic(
+        id=user.id,
+        role=user.role,
+        full_name=user.full_name,
+        email=user.email,
+        github_login=user.github_login,
+        avatar_url=user.avatar_url,
+        classes=[{"id": c.id, "code": c.code, "name": c.name} for c in (user.classes or [])],
+    )
+
+
+# Inscription enseignant (email + mot de passe + creation optionnelle d'une classe)
+@router.post("/register", response_model=AuthTokenResponse)
+def register_teacher(payload: TeacherRegisterRequest, db: Session = Depends(get_db)):
+    email_norm = payload.email.strip().lower()
+    if "@" not in email_norm:
+        raise HTTPException(status_code=400, detail="Adresse email invalide.")
+
+    existing = db.scalar(select(User).where(User.email == email_norm))
+    if existing:
+        raise HTTPException(status_code=409, detail="Un compte enseignant existe déjà avec cet email.")
+
+    user = User(
+        id=str(uuid.uuid4()),
+        role="teacher",
+        full_name=payload.full_name.strip(),
+        email=email_norm,
+        password_hash=hash_password(payload.password),
+    )
+    db.add(user)
+    db.flush()
+
+    if payload.class_code and payload.class_code.strip():
+        code_norm = payload.class_code.strip().upper()
+        if db.scalar(select(ClassRoom).where(ClassRoom.code == code_norm)):
+            raise HTTPException(status_code=409, detail=f"Le code de classe `{code_norm}` est déjà utilisé.")
+        db.add(
+            ClassRoom(
+                id=str(uuid.uuid4()),
+                code=code_norm,
+                name=(payload.class_name or f"Classe {code_norm}").strip(),
+                teacher_id=user.id,
+            )
+        )
+
+    db.commit()
+    db.refresh(user)
+    token = create_access_token(user.id, user.role, {"email": user.email})
+    return AuthTokenResponse(access_token=token, user=_serialize_user(user))
+
+
+# Connexion enseignant (email + mot de passe)
+@router.post("/login", response_model=AuthTokenResponse)
+def login_teacher(payload: TeacherLoginRequest, db: Session = Depends(get_db)):
+    email_norm = payload.email.strip().lower()
+    user = db.scalar(select(User).where(User.email == email_norm, User.role == "teacher"))
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Email ou mot de passe incorrect.")
+
+    token = create_access_token(user.id, user.role, {"email": user.email})
+    return AuthTokenResponse(access_token=token, user=_serialize_user(user))
+
+
+# Profil de l'utilisateur connecte (etudiant GitHub ou enseignant)
+@router.get("/me", response_model=UserPublic)
+def get_me(user: User = Depends(require_user)):
+    return _serialize_user(user)
+
+
+_GITHUB_LOGIN_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$")
+
+
+def _is_github_oauth_configured() -> bool:
+    return bool(
+        config.GITHUB_CLIENT_ID
+        and config.GITHUB_CLIENT_SECRET
+        and not config.GITHUB_CLIENT_ID.startswith("your_")
+    )
+
+
+# Indique au front si les identifiants OAuth GitHub sont configures
+@router.get("/github/status")
+def github_oauth_status():
+    configured = _is_github_oauth_configured()
+    return {
+        "configured": configured,
+        "demo_auth_enabled": config.ALLOW_DEMO_AUTH and not configured,
+        "login_url": "/api/auth/github/login",
+    }
+
+
+# Redirige l'etudiant vers GitHub OAuth
+@router.get("/github/login")
+def github_login():
+    if (
+        not config.GITHUB_CLIENT_ID
+        or not config.GITHUB_CLIENT_SECRET
+        or config.GITHUB_CLIENT_ID.startswith("your_")
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "GitHub OAuth n'est pas encore configuré sur le serveur "
+                "(ajoutez GITHUB_CLIENT_ID et GITHUB_CLIENT_SECRET dans backend/.env)."
+            ),
+        )
+
+    state = create_oauth_state()
+    params = urllib.parse.urlencode(
+        {
+            "client_id": config.GITHUB_CLIENT_ID,
+            "redirect_uri": config.GITHUB_REDIRECT_URI,
+            "scope": "read:user",
+            "state": state,
+        }
+    )
+    return RedirectResponse(url=f"https://github.com/login/oauth/authorize?{params}", status_code=302)
+
+
+# Callback GitHub OAuth : echange le code, cree/maj l'etudiant et renvoie un JWT au front
+@router.get("/github/callback")
+def github_callback(
+    code: str = Query(...),
+    state: str = Query(...),
+    db: Session = Depends(get_db),
+):
+    if not verify_oauth_state(state):
+        raise HTTPException(status_code=400, detail="Paramètre state OAuth invalide ou expiré.")
+
+    try:
+        token_resp = httpx.post(
+            "https://github.com/login/oauth/access_token",
+            headers={"Accept": "application/json"},
+            data={
+                "client_id": config.GITHUB_CLIENT_ID,
+                "client_secret": config.GITHUB_CLIENT_SECRET,
+                "code": code,
+                "redirect_uri": config.GITHUB_REDIRECT_URI,
+            },
+            timeout=10.0,
+        )
+        token_data = token_resp.json()
+        access_token = token_data.get("access_token")
+        if not access_token:
+            raise HTTPException(status_code=400, detail="Impossible d'obtenir le jeton GitHub.")
+
+        user_resp = httpx.get(
+            "https://api.github.com/user",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/vnd.github+json",
+            },
+            timeout=10.0,
+        )
+        if user_resp.status_code != 200:
+            raise HTTPException(status_code=400, detail="Impossible de lire le profil GitHub.")
+        gh_user = user_resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Erreur reseau GitHub OAuth : %s", exc)
+        raise HTTPException(status_code=502, detail="Erreur de communication avec GitHub.") from exc
+
+    github_id = str(gh_user["id"])
+    github_login = gh_user.get("login") or f"github_{github_id}"
+    full_name = (gh_user.get("name") or github_login).strip()
+    avatar_url = gh_user.get("avatar_url")
+
+    user = db.scalar(select(User).where(User.github_id == github_id))
+    if user is None:
+        user = User(
+            id=str(uuid.uuid4()),
+            role="student",
+            full_name=full_name,
+            github_id=github_id,
+            github_login=github_login,
+            github_access_token=access_token,
+            avatar_url=avatar_url,
+        )
+        db.add(user)
+    else:
+        user.full_name = full_name
+        user.github_login = github_login
+        user.github_access_token = access_token
+        user.avatar_url = avatar_url
+
+    db.commit()
+    db.refresh(user)
+
+    jwt_token = create_access_token(user.id, "student", {"github_login": user.github_login})
+    redirect_url = f"{config.FRONTEND_ORIGIN.rstrip('/')}/?token={urllib.parse.quote(jwt_token)}"
+    return RedirectResponse(url=redirect_url, status_code=302)
+
+
+# Connexion etudiant de demonstration (uniquement si OAuth non configure ET ALLOW_DEMO_AUTH=true)
+# Verifie obligatoirement l'existence reelle du compte sur l'API publique GitHub !
+@router.post("/github/demo", response_model=AuthTokenResponse)
+def github_demo_login(payload: GithubDemoLoginRequest, db: Session = Depends(get_db)):
+    if _is_github_oauth_configured():
+        raise HTTPException(
+            status_code=403,
+            detail="GitHub OAuth est actif : utilisez la connexion officielle GitHub (/api/auth/github/login).",
+        )
+    if not config.ALLOW_DEMO_AUTH:
+        raise HTTPException(status_code=403, detail="Connexion de démonstration désactivée.")
+
+    login_clean = payload.github_login.strip().lstrip("@")
+    if not _GITHUB_LOGIN_RE.match(login_clean):
+        raise HTTPException(
+            status_code=400,
+            detail="Format d'identifiant GitHub invalide.",
+        )
+
+    # Verification reelle aupres de l'API GitHub (rejette les comptes inexistants)
+    try:
+        gh_resp = httpx.get(
+            f"https://api.github.com/users/{login_clean}",
+            headers={"Accept": "application/vnd.github+json"},
+            timeout=6.0,
+        )
+    except Exception as exc:
+        logger.warning("Verification GitHub impossible pour %s : %s", login_clean, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Impossible de vérifier ce compte auprès de GitHub (réseau indisponible).",
+        ) from exc
+
+    if gh_resp.status_code == 404:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Le compte GitHub « {login_clean} » n'existe pas sur github.com.",
+        )
+    if gh_resp.status_code != 200:
+        raise HTTPException(
+            status_code=503,
+            detail="Impossible de vérifier ce compte auprès de GitHub pour le moment.",
+        )
+
+    gh_data = gh_resp.json()
+    github_id = str(gh_data["id"])
+    canonical_login = gh_data.get("login") or login_clean
+    resolved_name = (payload.full_name or gh_data.get("name") or canonical_login).strip()
+    avatar_url = gh_data.get("avatar_url") or f"https://github.com/{canonical_login}.png"
+
+    user = db.scalar(select(User).where(User.github_id == github_id))
+    if user is None:
+        user = User(
+            id=str(uuid.uuid4()),
+            role="student",
+            full_name=resolved_name,
+            github_id=github_id,
+            github_login=canonical_login,
+            avatar_url=avatar_url,
+        )
+        db.add(user)
+    else:
+        user.github_login = canonical_login
+        user.avatar_url = avatar_url
+        if payload.full_name:
+            user.full_name = payload.full_name.strip()
+
+    db.commit()
+    db.refresh(user)
+    token = create_access_token(user.id, "student", {"github_login": user.github_login})
+    return AuthTokenResponse(access_token=token, user=_serialize_user(user))
+
+
+# Liste les depots publics GitHub de l'etudiant connecte pour faciliter la soumission
+@router.get("/github/repos")
+def list_student_github_repos(user: User = Depends(require_user)):
+    if user.role != "student" or not user.github_login:
+        return []
+    headers = {"Accept": "application/vnd.github+json"}
+    if user.github_access_token:
+        headers["Authorization"] = f"Bearer {user.github_access_token}"
+    try:
+        resp = httpx.get(
+            f"https://api.github.com/users/{user.github_login}/repos",
+            params={"sort": "updated", "per_page": 15},
+            headers=headers,
+            timeout=6.0,
+        )
+        if resp.status_code != 200:
+            return []
+        return [
+            {
+                "name": r.get("name"),
+                "full_name": r.get("full_name"),
+                "html_url": r.get("html_url"),
+                "language": r.get("language"),
+            }
+            for r in resp.json()
+            if not r.get("private")
+        ]
+    except Exception:
+        return []

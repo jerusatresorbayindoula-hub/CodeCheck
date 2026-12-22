@@ -1,0 +1,199 @@
+import os
+import tempfile
+import urllib.parse
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+# Base SQLite isolee pour la suite de tests
+_tmp_db = Path(tempfile.gettempdir()) / "codecheck_test_suite.db"
+os.environ.setdefault("DATABASE_URL", f"sqlite:///{_tmp_db}")
+os.environ.setdefault("TEACHER_PIN", "2026")
+
+from fastapi.testclient import TestClient  # noqa: E402
+from app import config  # noqa: E402
+from app.auth.security import create_oauth_state  # noqa: E402
+from app.main import DEMO_TEACHER_EMAIL, DEMO_TEACHER_PASSWORD, app  # noqa: E402
+
+
+def test_teacher_login_and_isolation_and_assignment_creation():
+    with TestClient(app) as client:
+        # 1. Connexion du prof de demo seede au demarrage
+        login_res = client.post(
+            "/api/auth/login",
+            json={"email": DEMO_TEACHER_EMAIL, "password": DEMO_TEACHER_PASSWORD},
+        )
+        assert login_res.status_code == 200
+        demo_token = login_res.json()["access_token"]
+        assert login_res.json()["user"]["role"] == "teacher"
+
+        # 2. Mauvais mot de passe refuse
+        bad_login = client.post(
+            "/api/auth/login",
+            json={"email": DEMO_TEACHER_EMAIL, "password": "wrong"},
+        )
+        assert bad_login.status_code == 401
+
+        # 3. Inscription d'un second enseignant avec sa propre classe
+        reg_res = client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "Prof. Ndiaye",
+                "email": "ndiaye@isi.sn",
+                "password": "SuperPassword123",
+                "class_code": "M1GL-ISI",
+                "class_name": "Master 1 Genie Logiciel",
+            },
+        )
+        assert reg_res.status_code == 200
+        teacher2_token = reg_res.json()["access_token"]
+        headers_t1 = {"Authorization": f"Bearer {demo_token}"}
+        headers_t2 = {"Authorization": f"Bearer {teacher2_token}"}
+
+        # 4. Prof 2 cree son propre TP
+        tp_res = client.post(
+            "/api/assignments",
+            headers=headers_t2,
+            json={
+                "id": "tp2-m1",
+                "class_code": "M1GL-ISI",
+                "title": "TP2 — Analyse de donnees",
+                "description": "Manipulation de listes Python",
+                "instructions": "Implementez moyenne et filtrer_valides",
+                "language": "python",
+                "challenge_target_file": "stats.py",
+                "challenge_prompt": "Ignorez les None dans moyenne(notes).",
+            },
+        )
+        assert tp_res.status_code == 201
+        assert tp_res.json()["id"] == "tp2-m1"
+
+        # 5. Soumission sur tp1 (Prof 1) et tp2-m1 (Prof 2)
+        s1 = client.post(
+            "/api/submissions",
+            json={"assignment_id": "tp1", "repo_url": "local://bon", "student_name": "Fatou L3"},
+        ).json()["submission_id"]
+        s2 = client.post(
+            "/api/submissions",
+            json={"assignment_id": "tp2-m1", "repo_url": "local://copie_ia", "student_name": "Ibrahima M1"},
+        ).json()["submission_id"]
+
+        # 6. Isolation : Prof 1 voit s1 mais PAS s2 ; Prof 2 voit s2 mais PAS s1
+        list_t1 = client.get("/api/submissions", headers=headers_t1).json()
+        list_t2 = client.get("/api/submissions", headers=headers_t2).json()
+        ids_t1 = {item["submission_id"] for item in list_t1}
+        ids_t2 = {item["submission_id"] for item in list_t2}
+        assert s1 in ids_t1 and s2 not in ids_t1
+        assert s2 in ids_t2 and s1 not in ids_t2
+
+        # 7. Validation croisee interdite (Prof 2 ne peut pas valider un rapport de Prof 1)
+        rep1 = client.get(f"/api/submissions/{s1}/report").json()
+        forbidden = client.post(
+            f"/api/reports/{rep1['report_id']}/validate",
+            headers=headers_t2,
+            json={"decision": "approved", "teacher_note": "Tentative croisee"},
+        )
+        assert forbidden.status_code == 403
+
+        # Prof 1 peut valider son propre rapport avec son JWT (sans X-Teacher-Pin)
+        allowed = client.post(
+            f"/api/reports/{rep1['report_id']}/validate",
+            headers=headers_t1,
+            json={"decision": "approved", "teacher_note": "Valide par JWT prof"},
+        )
+        assert allowed.status_code == 200
+        assert allowed.json()["teacher_validation"] == "approved"
+
+
+def test_github_oauth_callback_and_student_role(monkeypatch):
+    monkeypatch.setattr(config, "GITHUB_CLIENT_ID", "test-client-id")
+    monkeypatch.setattr(config, "GITHUB_CLIENT_SECRET", "test-client-secret")
+
+    with TestClient(app) as client:
+        # 1. Redirection OAuth vers GitHub
+        login_resp = client.get("/api/auth/github/login", follow_redirects=False)
+        assert login_resp.status_code == 302
+        assert "github.com/login/oauth/authorize" in login_resp.headers["location"]
+
+        # 2. Callback GitHub simule (echange code -> token -> profil GitHub -> JWT)
+        state = create_oauth_state()
+        mock_token_resp = MagicMock()
+        mock_token_resp.json.return_value = {"access_token": "gho_fake_token_123"}
+
+        mock_user_resp = MagicMock(status_code=200)
+        mock_user_resp.json.return_value = {
+            "id": 987654,
+            "login": "awa-dev",
+            "name": "Awa Diallo",
+            "avatar_url": "https://avatars.githubusercontent.com/u/987654",
+        }
+
+        with (
+            patch("app.auth.routes.httpx.post", return_value=mock_token_resp),
+            patch("app.auth.routes.httpx.get", return_value=mock_user_resp),
+        ):
+            cb_resp = client.get(
+                f"/api/auth/github/callback?code=fake_code&state={state}",
+                follow_redirects=False,
+            )
+
+        assert cb_resp.status_code == 302
+        location = cb_resp.headers["location"]
+        parsed = urllib.parse.urlparse(location)
+        token = urllib.parse.parse_qs(parsed.query)["token"][0]
+
+        # 3. Verification du profil etudiant avec le JWT genere
+        me_resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})
+        assert me_resp.status_code == 200
+        me = me_resp.json()
+        assert me["role"] == "student"
+        assert me["github_login"] == "awa-dev"
+        assert me["full_name"] == "Awa Diallo"
+
+        # 4. Un etudiant ne peut pas creer de TP (403)
+        denied_tp = client.post(
+            "/api/assignments",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"title": "TP Pirate", "class_code": "L3GL-ISI"},
+        )
+        assert denied_tp.status_code == 403
+
+        # 5. Quand OAuth est configure, la route demo doit etre bloquee (403)
+        blocked_demo = client.post(
+            "/api/auth/github/demo",
+            json={"github_login": "papi343"},
+        )
+        assert blocked_demo.status_code == 403
+
+
+def test_github_demo_verifies_account_exists_on_github(monkeypatch):
+    monkeypatch.setattr(config, "GITHUB_CLIENT_ID", "")
+    monkeypatch.setattr(config, "GITHUB_CLIENT_SECRET", "")
+    monkeypatch.setattr(config, "ALLOW_DEMO_AUTH", True)
+
+    with TestClient(app) as client:
+        # Compte inexistant sur GitHub -> 404 rejete
+        fake_404 = MagicMock(status_code=404)
+        with patch("app.auth.routes.httpx.get", return_value=fake_404):
+            res_missing = client.post(
+                "/api/auth/github/demo",
+                json={"github_login": "compte-qui-nexiste-pas-999999"},
+            )
+        assert res_missing.status_code == 404
+        assert "n'existe pas" in res_missing.json()["detail"]
+
+        # Compte reel verifie sur GitHub -> 200 avec vrai id/login
+        real_200 = MagicMock(status_code=200)
+        real_200.json.return_value = {
+            "id": 1234567,
+            "login": "papi343",
+            "name": "Yaya Dabo",
+            "avatar_url": "https://avatars.githubusercontent.com/u/1234567",
+        }
+        with patch("app.auth.routes.httpx.get", return_value=real_200):
+            res_ok = client.post(
+                "/api/auth/github/demo",
+                json={"github_login": "papi343"},
+            )
+        assert res_ok.status_code == 200
+        assert res_ok.json()["user"]["github_login"] == "papi343"
+        assert res_ok.json()["user"]["full_name"] == "Yaya Dabo"

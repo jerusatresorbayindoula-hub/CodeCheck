@@ -1,0 +1,30 @@
+{
+  "id": "tp2-panier",
+  "class_code": "L3GL-ISI",
+  "teacher_name": "Prof. Diop (Démo)",
+  "title": "TP2 — Calculateur de panier e-commerce (Python)",
+  "description": "Implémenter les fonctions de calcul de panier, application de remise et filtrage d'articles en Python.",
+  "language": "python",
+  "challenge_target_file": "panier.py",
+  "challenge_prompt": "Modifiez la fonction total_panier(articles) pour qu'elle ignore les articles dont le prix est None ou négatif, et lève une ValueError si aucun article valide ne reste dans le panier.",
+  "probes": [
+    {
+      "function": "total_panier",
+      "type": "predict_output",
+      "args": [[{"nom": "Cahier", "prix": 1500, "qte": 2}, {"nom": "Stylo", "prix": 500, "qte": 3}]],
+      "prompt": "Dans votre fichier panier.py, que renvoie `total_panier([{\"nom\": \"Cahier\", \"prix\": 1500, \"qte\": 2}, {\"nom\": \"Stylo\", \"prix\": 500, \"qte\": 3}])` ?"
+    },
+    {
+      "function": "appliquer_remise",
+      "type": "edge_case",
+      "args": [10000, 120],
+      "prompt": "Dans votre fonction `appliquer_remise`, que se passe-t-il si on appelle `appliquer_remise(10000, 120)` (pourcentage > 100) ?"
+    },
+    {
+      "function": "filtrer_budget",
+      "type": "predict_output",
+      "args": [[{"nom": "Clavier", "prix": 12000}, {"nom": "Souris", "prix": 4500}, {"nom": "Câble", "prix": 2000}], 5000],
+      "prompt": "Dans votre fichier panier.py, que renvoie `filtrer_budget([{\"nom\": \"Clavier\", \"prix\": 12000}, {\"nom\": \"Souris\", \"prix\": 4500}, {\"nom\": \"Câble\", \"prix\": 2000}], 5000)` ?"
+    }
+  ]
+}

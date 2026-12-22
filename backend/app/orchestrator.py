@@ -1,110 +1,61 @@
-import json
 import logging
-from pathlib import Path
+import os
 
-from app.analysis.ast_analyzer import analyze_python_source
+from app import config
+from app.agents.orchestrator_agent import (
+    ALLOWED_TRANSITIONS,
+    OrchestratorAgent,
+    transition_status,
+)
 from app.db.database import SessionLocal
-from app.db.models import Assignment, Question, Submission
+from app.db.models import Assignment, Submission
 from app.languages.base import LanguageAdapter
+from app.languages.docker_python import PythonDockerAdapter
 from app.languages.mock_python import MockPythonAdapter
 from app.llm.base import LLMClient
 from app.llm.fallback import FallbackLLMClient
-from app.questions.generator import generate_qlc_questions
+from app.llm.gemini import GeminiLLMClient
+from app.sandbox.docker_runner import DockerSandboxRunner
 
 logger = logging.getLogger("codecheck.orchestrator")
 
-# Transitions autorisees pour l'etat d'une soumission (evite les etats incoherents)
-ALLOWED_TRANSITIONS: dict[str, set[str]] = {
-    "queued": {"testing", "failed"},
-    "testing": {"analyzing", "failed"},
-    "analyzing": {"ready", "failed"},
-    "ready": set(),
-    "failed": set(),
-}
+__all__ = [
+    "ALLOWED_TRANSITIONS",
+    "transition_status",
+    "get_language_adapter",
+    "get_llm_client",
+    "process_submission_pipeline",
+]
 
 
-def get_language_adapter() -> LanguageAdapter:
-    # TODO (feat/sandbox) : basculer sur le vrai adapteur Docker quand LANGUAGE_ADAPTER=docker
+def get_language_adapter(docker_image: str | None = None) -> LanguageAdapter:
+    mode = os.getenv("LANGUAGE_ADAPTER", config.LANGUAGE_ADAPTER).strip().lower()
+    if mode == "docker":
+        image = docker_image or config.SANDBOX_DOCKER_IMAGE
+        return PythonDockerAdapter(runner=DockerSandboxRunner(image=image))
     return MockPythonAdapter()
 
 
 def get_llm_client() -> LLMClient:
-    # TODO (feat/llm) : basculer sur Gemini quand LLM_PROVIDER=gemini
+    provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).strip().lower()
+    if provider == "gemini":
+        api_key = os.getenv("GEMINI_API_KEY", config.GEMINI_API_KEY)
+        model = os.getenv("GEMINI_MODEL", config.GEMINI_MODEL)
+        return GeminiLLMClient(api_key=api_key, model=model)
     return FallbackLLMClient()
 
 
-def transition_status(submission: Submission, new_status: str, error_msg: str | None = None) -> None:
-    allowed = ALLOWED_TRANSITIONS.get(submission.status, set())
-    if new_status not in allowed:
-        raise ValueError(f"Transition interdite : {submission.status} -> {new_status}")
-    submission.status = new_status
-    if error_msg:
-        submission.error_message = error_msg
-
-
-# Pipeline execute en arriere-plan (BackgroundTasks) juste apres POST /api/submissions
+# Pipeline execute en arriere-plan (BackgroundTasks) via le systeme multi-agent
 def process_submission_pipeline(submission_id: str, session_factory=SessionLocal) -> None:
-    adapter = get_language_adapter()
-    llm = get_llm_client()
-
-    # On ouvre une nouvelle session DB dediee a la tache de fond
+    target_image: str | None = None
     with session_factory() as db:
-        sub: Submission | None = db.get(Submission, submission_id)
-        if not sub:
-            return
-        assignment: Assignment | None = db.get(Assignment, sub.assignment_id)
-        if not assignment:
-            transition_status(sub, "failed", f"TP introuvable : {sub.assignment_id}")
-            db.commit()
-            return
+        sub = db.get(Submission, submission_id)
+        if sub:
+            assignment = db.get(Assignment, sub.assignment_id)
+            if assignment and assignment.image_status == "ready" and assignment.docker_image:
+                target_image = assignment.docker_image
 
-        try:
-            # Etape 1 : lancer les tests publics du TP
-            transition_status(sub, "testing")
-            db.commit()
-
-            test_res = adapter.run_tests(sub.repo_url, Path(assignment.public_tests_path))
-            sub.tests_passed = test_res.get("passed", 0)
-            sub.tests_total = test_res.get("total", 0)
-            sub.tests_raw_json = json.dumps(test_res, ensure_ascii=False)
-
-            if test_res.get("status") != "ok":
-                transition_status(sub, "failed", test_res.get("error") or "Échec d'exécution des tests.")
-                db.commit()
-                return
-
-            # Etape 2 : sauvegarder le code cible et preparer les 3 questions
-            transition_status(sub, "analyzing")
-            db.commit()
-
-            snapshot = adapter.fetch_source_snapshot(sub.repo_url, assignment.challenge_target_file)
-            sub.source_code_snapshot = snapshot
-
-            functions = analyze_python_source(snapshot, assignment.challenge_target_file)
-            if not functions:
-                transition_status(sub, "failed", "Aucune fonction analysable trouvée dans le dépôt.")
-                db.commit()
-                return
-
-            generated = generate_qlc_questions(
-                repo_url=sub.repo_url,
-                target_file=assignment.challenge_target_file,
-                source_code=snapshot,
-                functions=functions,
-                adapter=adapter,
-                llm=llm,
-            )
-
-            for q_data in generated:
-                db.add(Question(submission_id=sub.id, **q_data))
-
-            # Tout est pret : l'etudiant peut repondre aux questions et faire le defi
-            transition_status(sub, "ready")
-            db.commit()
-            logger.info("Submission %s ready (%d questions)", sub.id, len(generated))
-
-        except Exception as exc:
-            logger.exception("Erreur pipeline pour la soumission %s", submission_id)
-            if sub.status not in {"ready", "failed"}:
-                transition_status(sub, "failed", f"Erreur interne contrôlée : {exc}")
-                db.commit()
+    adapter = get_language_adapter(docker_image=target_image)
+    llm = get_llm_client()
+    orchestrator = OrchestratorAgent(adapter=adapter, llm=llm)
+    orchestrator.run_submission_pipeline(submission_id, session_factory=session_factory)
