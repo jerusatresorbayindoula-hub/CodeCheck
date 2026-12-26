@@ -5,6 +5,27 @@ import hashlib
 class FallbackLLMClient:
     is_remote_llm: bool = False
 
+    def chat(self, message: str, history: list[dict], language: str = "fr") -> str:
+        """R?ponse de secours du tuteur p?dagogique."""
+        question = message.strip()
+        if language == "en":
+            return (
+                "The AI tutor is in offline mode. "
+                "Please configure Gemini for personalized answers. "
+                f"Your question: {question}"
+            )
+        if language == "wo":
+            return (
+                "Tuteur IA bi nekkul ci j?fandikoo bu mat s?kk. "
+                "Su fekkee ne Gemini am na, dellu j?emaat."
+            )
+        return (
+            "Je suis le tuteur CodeCheck en mode de secours. "
+            "Gemini n'est pas disponible pour le moment. "
+            "V?rifie la configuration du mod?le IA. "
+            f"Ta question : {question}"
+        )
+
     def format_question(
         self, code_snippet: str, raw_prompt: str, computed_answer: str
     ) -> dict:

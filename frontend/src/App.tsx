@@ -1,7 +1,16 @@
+﻿
 import { useEffect, useState, type ReactNode, type FormEvent } from "react";
-import { Routes, Route, Link, useNavigate, useSearchParams } from "react-router-dom";
-import { Sun, Moon } from "lucide-react";
+import {
+  Routes,
+  Route,
+  Link,
+  useNavigate,
+  useSearchParams,
+} from "react-router-dom";
+import { Sun, Moon, Sparkles, Globe } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import "./App.css";
+
 import {
   createSubmission,
   getGithubLoginUrl,
@@ -10,8 +19,10 @@ import {
   listAssignments,
   setLastSubmissionId,
 } from "./api/client";
+
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import type { AssignmentOut, GithubRepoItem } from "./types/api";
+
 import SuiviAnalyse from "./components/SuiviAnalyse.jsx";
 import SuiviPage from "./pages/SuiviPage";
 import QuestionsPage from "./pages/QuestionsPage";
@@ -19,63 +30,347 @@ import DefiPage from "./pages/DefiPage";
 import RapportPage from "./pages/RapportPage";
 import EnseignantPage from "./pages/EnseignantPage";
 import CreerTpPage from "./pages/CreerTpPage";
+import TuteurIAPage from "./pages/outils-ia/TuteurIAPage";
+import DiagrammesPage from "./pages/outils-ia/DiagrammesPage";
+
+/* =========================================================
+   TRADUCTIONS DE L'APPLICATION PRINCIPALE
+   Français, anglais et wolof
+========================================================= */
+
+const traductions = {
+  fr: {
+    accueil: "Accueil",
+    soumettreTP: "Soumettre un TP",
+    outilsIA: "Outils IA",
+    enseignant: "Enseignant",
+    choisirLangue: "Langue",
+    navigationPrincipale: "Navigation principale",
+    modeClair: "Activer le mode clair",
+    modeSombre: "Activer le mode sombre",
+    deconnexion: "Déconnexion",
+    connexionGithub: "Connexion GitHub",
+    connexionCours: "Connexion en cours...",
+    connexionEtudiant: "Connexion étudiant GitHub :",
+    pseudoGithub: "Pseudo GitHub (ex. : papi343)",
+    nomComplet: "Nom complet (optionnel)",
+    continuer: "Continuer",
+    fermer: "Fermer",
+    erreurGithub: "Impossible de vérifier la configuration GitHub. Réessayez.",
+    erreurIdentifiant: "Saisissez votre identifiant GitHub.",
+    erreurConnexion: "Connexion impossible. Veuillez réessayer.",
+    apprentissage: "ASSISTANT INTELLIGENT POUR L'APPRENTISSAGE",
+    titreAccueil: "Comprenez votre code.",
+    sousTitreAccueil: "Montrez ce que vous savez.",
+    descriptionAccueil:
+      "CodeCheck analyse votre travail de programmation, vérifie les tests et vous aide à démontrer votre compréhension du code.",
+    commencer: "Commencer une soumission →",
+    analyseCode: "Analyse du code",
+    descriptionAnalyse: "Les tests vérifient votre programme.",
+    questionsCiblees: "Questions ciblées",
+    descriptionQuestions: "Expliquez le fonctionnement de votre code.",
+    rapportDetaille: "Rapport détaillé",
+    descriptionRapport: "Consultez vos résultats et les pistes d'amélioration.",
+    soumettreTravail: "Soumettre un travail",
+    descriptionSoumission:
+      "Renseignez vos informations pour lancer l'analyse de votre TP.",
+    identifiantTP: "Identifiant du TP",
+    exempleTP: "Ex. : tp1",
+    nomEtudiant: "Nom de l'étudiant",
+    exempleNom: "Ex. : Aminata Diallo",
+    urlDepot: "URL du dépôt GitHub",
+    aideDepot:
+      "Collez l'adresse de votre dépôt GitHub ou sélectionnez un dépôt disponible ci-dessous.",
+    choisirDepot: "Ou sélectionner un de vos dépôts GitHub publics...",
+    champsObligatoires: "Veuillez remplir tous les champs obligatoires.",
+    envoiCours: "Envoi en cours...",
+    soumettreMonTP: "Soumettre mon TP",
+    erreurServeur:
+      "Impossible de contacter le serveur. Vérifiez que le backend est démarré.",
+    piedPage: "Projet Hackathon Agents IA ISI",
+    titreOutils: "Des outils pour mieux apprendre",
+    descriptionOutils:
+      "Découvrez nos assistants intelligents pour comprendre votre code et visualiser les concepts de programmation.",
+    tuteurIA: "Tuteur IA vocal",
+    descriptionTuteur:
+      "Posez vos questions et écoutez les explications pour mieux comprendre la programmation.",
+    decouvrirTuteur: "Découvrir le tuteur IA →",
+    generateurDiagrammes: "Générateur de diagrammes",
+    descriptionDiagrammes:
+      "Préparez des diagrammes UML et des organigrammes à partir de votre description.",
+    creerDiagramme: "Créer un diagramme →",
+    pageIntrouvable: "Page introuvable",
+    descriptionPageIntrouvable: "La page demandée n'existe pas.",
+    retourAccueil: "Retour à l'accueil",
+    depotSelectionne: "Dépôt sélectionné",
+  },
+
+  en: {
+    accueil: "Home",
+    soumettreTP: "Submit an assignment",
+    outilsIA: "AI Tools",
+    enseignant: "Teacher",
+    choisirLangue: "Language",
+    navigationPrincipale: "Main navigation",
+    modeClair: "Enable light mode",
+    modeSombre: "Enable dark mode",
+    deconnexion: "Sign out",
+    connexionGithub: "Sign in with GitHub",
+    connexionCours: "Signing in...",
+    connexionEtudiant: "GitHub student sign-in:",
+    pseudoGithub: "GitHub username (e.g. papi343)",
+    nomComplet: "Full name (optional)",
+    continuer: "Continue",
+    fermer: "Close",
+    erreurGithub: "Could not verify GitHub configuration. Please try again.",
+    erreurIdentifiant: "Enter your GitHub username.",
+    erreurConnexion: "Sign-in failed. Please try again.",
+    apprentissage: "INTELLIGENT LEARNING ASSISTANT",
+    titreAccueil: "Understand your code.",
+    sousTitreAccueil: "Show what you know.",
+    descriptionAccueil:
+      "CodeCheck analyzes your programming work, runs tests, and helps you demonstrate your understanding of the code.",
+    commencer: "Start a submission →",
+    analyseCode: "Code analysis",
+    descriptionAnalyse: "Tests check your program.",
+    questionsCiblees: "Targeted questions",
+    descriptionQuestions: "Explain how your code works.",
+    rapportDetaille: "Detailed report",
+    descriptionRapport: "Review your results and opportunities for improvement.",
+    soumettreTravail: "Submit your work",
+    descriptionSoumission:
+      "Enter your details to start analyzing your assignment.",
+    identifiantTP: "Assignment ID",
+    exempleTP: "e.g. tp1",
+    nomEtudiant: "Student name",
+    exempleNom: "e.g. Aminata Diallo",
+    urlDepot: "GitHub repository URL",
+    aideDepot:
+      "Paste your GitHub repository URL or select an available repository below.",
+    choisirDepot: "Or select one of your public GitHub repositories...",
+    champsObligatoires: "Please fill in all required fields.",
+    envoiCours: "Submitting...",
+    soumettreMonTP: "Submit my assignment",
+    erreurServeur:
+      "Could not contact the server. Make sure the backend is running.",
+    piedPage: "ISI AI Agents Hackathon Project",
+    titreOutils: "Tools to help you learn",
+    descriptionOutils:
+      "Discover intelligent assistants to help you understand code and visualize programming concepts.",
+    tuteurIA: "AI voice tutor",
+    descriptionTuteur:
+      "Ask questions and listen to explanations to better understand programming.",
+    decouvrirTuteur: "Explore the AI tutor →",
+    generateurDiagrammes: "Diagram generator",
+    descriptionDiagrammes:
+      "Create UML diagrams and flowcharts from your description.",
+    creerDiagramme: "Create a diagram →",
+    pageIntrouvable: "Page not found",
+    descriptionPageIntrouvable: "The requested page does not exist.",
+    retourAccueil: "Back to home",
+    depotSelectionne: "Selected repository",
+  },
+
+  wo: {
+    accueil: "Dal",
+    soumettreTP: "Yónnee ab devoir",
+    outilsIA: "Jumtukaayi IA",
+    enseignant: "Jàngalekat",
+    choisirLangue: "Làkk",
+    navigationPrincipale: "Doxalinu dal bi",
+    modeClair: "Tëral melokaan bu leer",
+    modeSombre: "Tëral melokaan bu lëndëm",
+    deconnexion: "Génn",
+    connexionGithub: "Dugg ci GitHub",
+    connexionCours: "Mi ngi dugg...",
+    connexionEtudiant: "Duggug jàngalekat ci GitHub:",
+    pseudoGithub: "Sa turu GitHub (misal: papi343)",
+    nomComplet: "Sa tur ak sa sant (bu la neexee)",
+    continuer: "Jall",
+    fermer: "Tëj",
+    erreurGithub: "Mëneesul seet xaalisu GitHub. Jéemaatal.",
+    erreurIdentifiant: "Bindal sa turu GitHub.",
+    erreurConnexion: "Dugg bi antuwul. Jéemaatal.",
+    apprentissage: "NDIMBALU JÀNG AK XEL MU DOOLE",
+    titreAccueil: "Xam sa kod.",
+    sousTitreAccueil: "Wone li nga xam.",
+    descriptionAccueil:
+      "CodeCheck dafay seet sa liggéeyu kod, nattal ko ak test yi, te dimbali la nga wone li nga xam ci kod bi.",
+    commencer: "Tambali yónnee →",
+    analyseCode: "Seet kod bi",
+    descriptionAnalyse: "Test yi dañuy natt sa porogaraam.",
+    questionsCiblees: "Laaj yi",
+    descriptionQuestions: "Leeral ni sa kod di doxee.",
+    rapportDetaille: "Rapoor bu leer",
+    descriptionRapport: "Xool sa njureef yi ak li nga man a gënal.",
+    soumettreTravail: "Yónnee sa liggéey",
+    descriptionSoumission:
+      "Dugal sa xibaar ngir tambali seet sa devoir.",
+    identifiantTP: "Turu devoir bi",
+    exempleTP: "Misal: tp1",
+    nomEtudiant: "Turu jàngalekat bi",
+    exempleNom: "Misal: Aminata Diallo",
+    urlDepot: "Adreesu dépôt GitHub",
+    aideDepot:
+      "Dugal adreesu sa dépôt GitHub walla tann benn ci yi nekk ci suuf.",
+    choisirDepot: "Walla tann benn ci sa dépôt GitHub yu ñépp man a gis...",
+    champsObligatoires: "Fàllal bépp barab bu war.",
+    envoiCours: "Mi ngi yónnee...",
+    soumettreMonTP: "Yónnee sama devoir",
+    erreurServeur:
+      "Mëneesul jokkoo ak serveur bi. Seetal ndax backend bi dox na.",
+    piedPage: "Porose Hackathon Agents IA ISI",
+    titreOutils: "Jumtukaay yi ngir gën a jàng",
+    descriptionOutils:
+      "Gis ay ndimbal yu xel ngir xam sa kod te gis ni porogaraam yi di doxee.",
+    tuteurIA: "Ndimbal IA bu wax",
+    descriptionTuteur:
+      "Laajal sa laaj te déglu tontu yi ngir gën a xam porogaraam.",
+    decouvrirTuteur: "Xool ndimbal IA bi →",
+    generateurDiagrammes: "Defarkat diagramme",
+    descriptionDiagrammes:
+      "Defar diagramme UML ak organigramme ci sa leeral.",
+    creerDiagramme: "Defar diagramme →",
+    pageIntrouvable: "Gisuñu xët wi",
+    descriptionPageIntrouvable: "Xët wi nga seet amul.",
+    retourAccueil: "Dellusi ci dal bi",
+    depotSelectionne: "Dépôt bi ñu tann",
+  },
+} as const;
+
+type Langue = keyof typeof traductions;
+
+function obtenirLangue(langue?: string): Langue {
+  if (langue?.startsWith("en")) return "en";
+  if (langue?.startsWith("wo")) return "wo";
+  return "fr";
+}
+
+function lireThemeEnregistre(): "dark" | "light" {
+  try {
+    return localStorage.getItem("codecheck-theme") === "light"
+      ? "light"
+      : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+/* =========================================================
+   LAYOUT PRINCIPAL
+========================================================= */
 
 function Layout({ children }: { children: ReactNode }) {
-  const [theme, setTheme] = useState<"dark" | "light">(() => {
-    const themeEnregistre = localStorage.getItem("codecheck-theme");
-    return themeEnregistre === "light" ? "light" : "dark";
-  });
+  const { i18n } = useTranslation();
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem("codecheck-theme", theme);
-  }, [theme]);
+  const langue = obtenirLangue(i18n.resolvedLanguage || i18n.language);
+  const texte = traductions[langue];
 
-  function changerTheme() {
-    setTheme((themeActuel) => (themeActuel === "dark" ? "light" : "dark"));
-  }
+  const [theme, setTheme] = useState<"dark" | "light">(
+    lireThemeEnregistre,
+  );
 
   const { user, githubStatus, signInGithubDemo, logout } = useAuth();
+
   const [showDemoModal, setShowDemoModal] = useState(false);
   const [demoLogin, setDemoLogin] = useState("");
   const [demoName, setDemoName] = useState("");
   const [authError, setAuthError] = useState("");
+  const [connexionEnCours, setConnexionEnCours] = useState(false);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+
+    try {
+      localStorage.setItem("codecheck-theme", theme);
+    } catch {
+      // Le thème reste appliqué même si le stockage local est indisponible.
+    }
+  }, [theme]);
+
+  function changerTheme() {
+    setTheme((themeActuel) =>
+      themeActuel === "dark" ? "light" : "dark",
+    );
+  }
+
+  function changerLangue(nouvelleLangue: Langue) {
+    void i18n.changeLanguage(nouvelleLangue);
+
+    try {
+      localStorage.setItem("codecheck-langue", nouvelleLangue);
+    } catch {
+      // Le changement de langue reste actif pour la session.
+    }
+  }
 
   async function handleGithubClick() {
+    if (connexionEnCours) return;
+
     setAuthError("");
-    // Revérifie toujours le statut OAuth en direct pour rediriger immédiatement vers GitHub
+    setConnexionEnCours(true);
+
     try {
       const freshStatus = await getGithubStatus();
+
       if (freshStatus.configured || !freshStatus.demo_auth_enabled) {
         window.location.href = getGithubLoginUrl();
         return;
       }
+
+      setShowDemoModal((visible) => !visible);
     } catch {
       if (githubStatus?.configured) {
         window.location.href = getGithubLoginUrl();
         return;
       }
+
+      setAuthError(texte.erreurGithub);
+      setShowDemoModal(true);
+    } finally {
+      setConnexionEnCours(false);
     }
-    setShowDemoModal((v) => !v);
   }
 
   async function handleDemoSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+
+    if (connexionEnCours) return;
+
     setAuthError("");
-    if (!demoLogin.trim()) {
-      setAuthError("Saisissez votre identifiant GitHub.");
+
+    const identifiant = demoLogin.trim();
+
+    if (!identifiant) {
+      setAuthError(texte.erreurIdentifiant);
       return;
     }
+
+    setConnexionEnCours(true);
+
     try {
-      await signInGithubDemo(demoLogin.trim(), demoName.trim() || undefined);
+      await signInGithubDemo(
+        identifiant,
+        demoName.trim() || undefined,
+      );
+
       setShowDemoModal(false);
       setDemoLogin("");
       setDemoName("");
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : "Connexion impossible."
+        err instanceof Error ? err.message : texte.erreurConnexion,
       );
+    } finally {
+      setConnexionEnCours(false);
     }
+  }
+
+  function fermerConnexionDemo() {
+    if (connexionEnCours) return;
+
+    setShowDemoModal(false);
+    setAuthError("");
   }
 
   return (
@@ -87,25 +382,73 @@ function Layout({ children }: { children: ReactNode }) {
           </Link>
         </h2>
 
-        <nav style={{ alignItems: "center" }}>
-          <Link to="/">Accueil</Link>
-          <a href="/#soumission">Soumettre un TP</a>
-          <Link to="/enseignant">Enseignant</Link>
+        <nav
+          aria-label={texte.navigationPrincipale}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: "12px",
+          }}
+        >
+          <Link to="/">{texte.accueil}</Link>
+
+          <Link to="/#soumission">{texte.soumettreTP}</Link>
+
+          <Link
+            to="/outils-ia"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "6px",
+            }}
+          >
+            <Sparkles size={17} strokeWidth={1.8} />
+            {texte.outilsIA}
+          </Link>
+
+          <Link to="/enseignant">{texte.enseignant}</Link>
+
+          <label
+            htmlFor="codecheck-langue"
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: "5px",
+              color: "var(--texte)",
+              fontSize: "13px",
+            }}
+          >
+            <Globe size={16} />
+            <span className="sr-only">{texte.choisirLangue}</span>
+          </label>
+
+          <select
+            id="codecheck-langue"
+            value={langue}
+            onChange={(e) => changerLangue(e.target.value as Langue)}
+            aria-label={texte.choisirLangue}
+            style={{
+              padding: "7px 9px",
+              border: "1px solid var(--bordure)",
+              borderRadius: "8px",
+              background: "var(--fond-secondaire)",
+              color: "var(--texte)",
+              cursor: "pointer",
+              maxWidth: "150px",
+            }}
+          >
+            <option value="fr">🇫🇷 Français</option>
+            <option value="en">🇬🇧 English</option>
+            <option value="wo">🇸🇳 Wolof</option>
+          </select>
 
           <button
             type="button"
             className="bouton-theme"
             onClick={changerTheme}
-            aria-label={
-              theme === "dark"
-                ? "Activer le mode clair"
-                : "Activer le mode sombre"
-            }
-            title={
-              theme === "dark"
-                ? "Activer le mode clair"
-                : "Activer le mode sombre"
-            }
+            aria-label={theme === "dark" ? texte.modeClair : texte.modeSombre}
+            title={theme === "dark" ? texte.modeClair : texte.modeSombre}
           >
             {theme === "dark" ? (
               <Sun size={18} strokeWidth={1.8} />
@@ -129,13 +472,14 @@ function Layout({ children }: { children: ReactNode }) {
                   ? `@${user.github_login}`
                   : user.full_name}
               </strong>
+
               <button
                 type="button"
                 className="bouton-connexion"
                 style={{ padding: "7px 12px", fontSize: "13px" }}
                 onClick={logout}
               >
-                Déconnexion
+                {texte.deconnexion}
               </button>
             </span>
           ) : (
@@ -144,15 +488,22 @@ function Layout({ children }: { children: ReactNode }) {
               className="bouton-connexion"
               style={{ padding: "8px 14px", fontSize: "14px" }}
               onClick={handleGithubClick}
+              aria-expanded={showDemoModal}
+              aria-controls="connexion-demo"
+              disabled={connexionEnCours}
             >
-              Connexion GitHub
+              {connexionEnCours
+                ? texte.connexionCours
+                : texte.connexionGithub}
             </button>
           )}
         </nav>
       </header>
 
       {showDemoModal && !user && (
-        <div
+        <section
+          id="connexion-demo"
+          aria-label={texte.connexionEtudiant}
           style={{
             background: "var(--fond-secondaire)",
             borderBottom: "1px solid var(--bordure)",
@@ -169,14 +520,24 @@ function Layout({ children }: { children: ReactNode }) {
               justifyContent: "flex-end",
             }}
           >
-            <span style={{ fontSize: "13px", color: "var(--texte-secondaire)" }}>
-              Connexion étudiant GitHub :
+            <span
+              style={{
+                fontSize: "13px",
+                color: "var(--texte-secondaire)",
+              }}
+            >
+              {texte.connexionEtudiant}
             </span>
+
             <input
               type="text"
-              placeholder="Pseudo GitHub (ex: papi343)"
+              name="github-login"
+              placeholder={texte.pseudoGithub}
               value={demoLogin}
               onChange={(e) => setDemoLogin(e.target.value)}
+              disabled={connexionEnCours}
+              autoComplete="username"
+              aria-label={texte.pseudoGithub}
               style={{
                 padding: "8px 10px",
                 border: "1px solid var(--bordure)",
@@ -187,11 +548,16 @@ function Layout({ children }: { children: ReactNode }) {
               }}
               required
             />
+
             <input
               type="text"
-              placeholder="Nom complet (optionnel)"
+              name="full-name"
+              placeholder={texte.nomComplet}
               value={demoName}
               onChange={(e) => setDemoName(e.target.value)}
+              disabled={connexionEnCours}
+              autoComplete="name"
+              aria-label={texte.nomComplet}
               style={{
                 padding: "8px 10px",
                 border: "1px solid var(--bordure)",
@@ -201,35 +567,49 @@ function Layout({ children }: { children: ReactNode }) {
                 color: "var(--texte)",
               }}
             />
+
             <button
               type="submit"
               className="bouton-connexion"
               style={{ padding: "8px 14px", fontSize: "13px" }}
+              disabled={connexionEnCours}
             >
-              Continuer
+              {connexionEnCours ? texte.connexionCours : texte.continuer}
             </button>
+
             <button
               type="button"
-              onClick={() => setShowDemoModal(false)}
+              onClick={fermerConnexionDemo}
+              disabled={connexionEnCours}
               style={{
                 background: "var(--verre)",
                 color: "var(--texte)",
                 border: "1px solid var(--bordure)",
                 borderRadius: "8px",
                 padding: "8px 12px",
-                cursor: "pointer",
+                cursor: connexionEnCours ? "not-allowed" : "pointer",
                 fontSize: "13px",
               }}
             >
-              Fermer
+              {texte.fermer}
             </button>
+
             {authError && (
-              <span style={{ color: "#f87171", fontSize: "13px" }}>
+              <span
+                role="alert"
+                aria-live="assertive"
+                style={{
+                  color: "#f87171",
+                  fontSize: "13px",
+                  width: "100%",
+                  textAlign: "right",
+                }}
+              >
                 {authError}
               </span>
             )}
           </form>
-        </div>
+        </section>
       )}
 
       {children}
@@ -237,11 +617,21 @@ function Layout({ children }: { children: ReactNode }) {
   );
 }
 
+/* =========================================================
+   PAGE D'ACCUEIL ET SOUMISSION D'UN TP
+========================================================= */
+
 function AccueilPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
+  const { i18n } = useTranslation();
+
+  const langue = obtenirLangue(i18n.resolvedLanguage || i18n.language);
+  const texte = traductions[langue];
+
   const tpFromLink = searchParams.get("tp") || "";
   const { user } = useAuth();
+
   const [assignments, setAssignments] = useState<AssignmentOut[]>([]);
   const [repos, setRepos] = useState<GithubRepoItem[]>([]);
   const [statut, setStatut] = useState("");
@@ -252,53 +642,92 @@ function AccueilPage() {
   const [chargement, setChargement] = useState(false);
 
   useEffect(() => {
+    let actif = true;
+
     listAssignments()
       .then((list) => {
+        if (!actif) return;
+
         setAssignments(list);
-        if (tpFromLink && list.some((a) => a.id === tpFromLink)) {
-          setAssignmentId(tpFromLink);
-        } else if (list.length > 0 && !list.some((a) => a.id === assignmentId)) {
-          setAssignmentId(list[0].id);
-        }
+
+        setAssignmentId((identifiantActuel) => {
+          if (tpFromLink && list.some((tp) => tp.id === tpFromLink)) {
+            return tpFromLink;
+          }
+
+          if (list.some((tp) => tp.id === identifiantActuel)) {
+            return identifiantActuel;
+          }
+
+          return list.length > 0 ? list[0].id : identifiantActuel;
+        });
       })
       .catch(() => {
-        // L'utilisateur peut toujours saisir tp1 manuellement si le serveur demarre
+        // Le TP peut être saisi manuellement si le serveur est indisponible.
       });
+
+    return () => {
+      actif = false;
+    };
   }, [tpFromLink]);
 
   useEffect(() => {
+    let actif = true;
+
     if (user?.role === "student") {
-      if (!studentName) setStudentName(user.full_name);
+      setStudentName((nomActuel) => nomActuel || user.full_name);
+
       getGithubRepos()
-        .then(setRepos)
-        .catch(() => setRepos([]));
+        .then((listeRepos) => {
+          if (actif) setRepos(listeRepos);
+        })
+        .catch(() => {
+          if (actif) setRepos([]);
+        });
     } else {
       setRepos([]);
     }
+
+    return () => {
+      actif = false;
+    };
   }, [user]);
 
   async function gererSoumission(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+
+    if (chargement) return;
+
     setErreur("");
     setStatut("");
+
+    const identifiantTP = assignmentId.trim();
+    const nomEtudiant = studentName.trim();
+    const adresseDepot = repoUrl.trim();
+
+    if (!identifiantTP || !nomEtudiant || !adresseDepot) {
+      setErreur(texte.champsObligatoires);
+      return;
+    }
+
     setChargement(true);
 
     try {
       const resultat = await createSubmission({
-        assignment_id: assignmentId.trim(),
-        student_name: studentName.trim(),
-        repo_url: repoUrl.trim(),
+        assignment_id: identifiantTP,
+        student_name: nomEtudiant,
+        repo_url: adresseDepot,
       });
 
       setStatut(resultat.status);
       setLastSubmissionId(resultat.submission_id);
+
       navigate(`/suivi/${resultat.submission_id}`);
     } catch (err) {
-      console.error(err);
+      console.error("Erreur lors de la soumission du TP :", err);
+
       setErreur(
-        err instanceof Error
-          ? err.message
-          : "Impossible de contacter le serveur. Vérifiez que le backend est démarré."
+        err instanceof Error ? err.message : texte.erreurServeur,
       );
     } finally {
       setChargement(false);
@@ -308,55 +737,59 @@ function AccueilPage() {
   return (
     <div className="application">
       <main id="accueil" className="accueil">
-        <p className="etiquette">ASSISTANT INTELLIGENT POUR L'APPRENTISSAGE</p>
+        <p className="etiquette">{texte.apprentissage}</p>
 
         <h1>
-          Comprenez votre code.
+          {texte.titreAccueil}
           <br />
-          <span>Montrez ce que vous savez.</span>
+          <span>{texte.sousTitreAccueil}</span>
         </h1>
 
-        <p className="description">
-          CodeCheck analyse votre travail de programmation, vérifie les tests et
-          vous aide à démontrer votre compréhension du code.
-        </p>
+        <p className="description">{texte.descriptionAccueil}</p>
 
         <a className="bouton-principal" href="#soumission">
-          Commencer une soumission →
+          {texte.commencer}
         </a>
 
         <div className="informations">
           <div>
             <strong>01</strong>
-            <h3>Analyse du code</h3>
-            <p>Les tests vérifient votre programme.</p>
+            <h3>{texte.analyseCode}</h3>
+            <p>{texte.descriptionAnalyse}</p>
           </div>
 
           <div>
             <strong>02</strong>
-            <h3>Questions ciblées</h3>
-            <p>Expliquez le fonctionnement de votre code.</p>
+            <h3>{texte.questionsCiblees}</h3>
+            <p>{texte.descriptionQuestions}</p>
           </div>
 
           <div>
             <strong>03</strong>
-            <h3>Rapport détaillé</h3>
-            <p>Consultez vos résultats et les pistes d'amélioration.</p>
+            <h3>{texte.rapportDetaille}</h3>
+            <p>{texte.descriptionRapport}</p>
           </div>
         </div>
 
-        <section id="soumission" className="zone-soumission">
-          <h2>Soumettre un travail</h2>
-          <p>Renseignez vos informations pour lancer l'analyse de votre TP.</p>
+        <section
+          id="soumission"
+          className="zone-soumission"
+          aria-labelledby="titre-soumission"
+        >
+          <h2 id="titre-soumission">{texte.soumettreTravail}</h2>
+
+          <p>{texte.descriptionSoumission}</p>
 
           <form className="formulaire" onSubmit={gererSoumission}>
-            <label htmlFor="assignment">Identifiant du TP</label>
+            <label htmlFor="assignment">{texte.identifiantTP}</label>
+
             {assignments.length > 0 ? (
               <select
                 id="assignment"
                 value={assignmentId}
                 onChange={(e) => setAssignmentId(e.target.value)}
                 required
+                disabled={chargement}
                 style={{
                   width: "100%",
                   padding: "13px",
@@ -377,40 +810,61 @@ function AccueilPage() {
               <input
                 type="text"
                 id="assignment"
-                placeholder="Ex. : tp1"
+                placeholder={texte.exempleTP}
                 value={assignmentId}
                 onChange={(e) => setAssignmentId(e.target.value)}
                 required
+                disabled={chargement}
               />
             )}
 
-            <label htmlFor="nom">Nom de l'étudiant</label>
+            <label htmlFor="nom">{texte.nomEtudiant}</label>
+
             <input
               type="text"
               id="nom"
-              placeholder="Ex. : Aminata Diallo"
+              name="student-name"
+              placeholder={texte.exempleNom}
               value={studentName}
               onChange={(e) => setStudentName(e.target.value)}
+              autoComplete="name"
               required
+              disabled={chargement}
             />
 
-            <label htmlFor="repo">URL du dépôt GitHub</label>
+            <label htmlFor="repo">{texte.urlDepot}</label>
+
             <input
-              type="text"
+              type="url"
               id="repo"
-              placeholder="https://github.com/nom/projet (ou local://bon)"
+              name="repository-url"
+              placeholder="https://github.com/nom/projet"
               value={repoUrl}
               onChange={(e) => setRepoUrl(e.target.value)}
               required
+              disabled={chargement}
+              aria-describedby="repo-aide"
             />
+
+            <p
+              id="repo-aide"
+              style={{
+                color: "var(--texte-secondaire)",
+                fontSize: "13px",
+                marginTop: "-4px",
+              }}
+            >
+              {texte.aideDepot}
+            </p>
 
             {repos.length > 0 && (
               <select
-                aria-label="Choisir un de vos dépôts GitHub"
+                aria-label={texte.choisirDepot}
                 value=""
                 onChange={(e) => {
                   if (e.target.value) setRepoUrl(e.target.value);
                 }}
+                disabled={chargement}
                 style={{
                   width: "100%",
                   padding: "10px",
@@ -421,13 +875,12 @@ function AccueilPage() {
                   color: "var(--texte)",
                 }}
               >
-                <option value="">
-                  Ou sélectionner un de vos dépôts GitHub publics...
-                </option>
-                {repos.map((r) => (
-                  <option key={r.full_name} value={r.html_url}>
-                    {r.full_name}
-                    {r.language ? ` (${r.language})` : ""}
+                <option value="">{texte.choisirDepot}</option>
+
+                {repos.map((repo) => (
+                  <option key={repo.full_name} value={repo.html_url}>
+                    {repo.full_name}
+                    {repo.language ? ` (${repo.language})` : ""}
                   </option>
                 ))}
               </select>
@@ -437,29 +890,108 @@ function AccueilPage() {
               type="submit"
               className="bouton-principal"
               disabled={chargement}
+              aria-busy={chargement}
             >
-              {chargement ? "Envoi en cours..." : "Soumettre mon TP"}
+              {chargement ? texte.envoiCours : texte.soumettreMonTP}
             </button>
           </form>
 
           {erreur && (
             <p
               role="alert"
+              aria-live="assertive"
               className="message-erreur"
-              style={{ color: "#f87171", marginTop: "14px", fontWeight: 600 }}
+              style={{
+                color: "#f87171",
+                marginTop: "14px",
+                fontWeight: 600,
+              }}
             >
               {erreur}
             </p>
           )}
 
-          {statut && <SuiviAnalyse statut={statut} />}
+          {statut && (
+            <div role="status" aria-live="polite">
+              <SuiviAnalyse statut={statut} />
+            </div>
+          )}
         </section>
       </main>
 
-      <footer>© 2026 CodeCheck — Projet Hackathon Agents IA ISI</footer>
+      <footer>
+        © {new Date().getFullYear()} CodeCheck — {texte.piedPage}
+      </footer>
     </div>
   );
 }
+
+/* =========================================================
+   PAGE DES OUTILS IA
+========================================================= */
+
+function OutilsIAPage() {
+  const { i18n } = useTranslation();
+  const langue = obtenirLangue(i18n.resolvedLanguage || i18n.language);
+  const texte = traductions[langue];
+
+  return (
+    <main className="accueil">
+      <p className="etiquette">{texte.outilsIA.toUpperCase()}</p>
+
+      <h1>{texte.titreOutils}</h1>
+
+      <p className="description">{texte.descriptionOutils}</p>
+
+      <div className="informations">
+        <div>
+          <h2>{texte.tuteurIA}</h2>
+
+          <p>{texte.descriptionTuteur}</p>
+
+          <Link to="/outils-ia/tuteur" className="bouton-principal">
+            {texte.decouvrirTuteur}
+          </Link>
+        </div>
+
+        <div>
+          <h2>{texte.generateurDiagrammes}</h2>
+
+          <p>{texte.descriptionDiagrammes}</p>
+
+          <Link to="/outils-ia/diagrammes" className="bouton-principal">
+            {texte.creerDiagramme}
+          </Link>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+/* =========================================================
+   PAGE INTROUVABLE
+========================================================= */
+
+function PageIntrouvable() {
+  const { i18n } = useTranslation();
+  const langue = obtenirLangue(i18n.resolvedLanguage || i18n.language);
+  const texte = traductions[langue];
+
+  return (
+    <main className="accueil">
+      <h1>{texte.pageIntrouvable}</h1>
+      <p>{texte.descriptionPageIntrouvable}</p>
+
+      <Link to="/" className="bouton-principal">
+        {texte.retourAccueil}
+      </Link>
+    </main>
+  );
+}
+
+/* =========================================================
+   ROUTES DE L'APPLICATION
+========================================================= */
 
 function App() {
   return (
@@ -482,6 +1014,7 @@ function App() {
             </Layout>
           }
         />
+
         <Route
           path="/suivi/:submissionId"
           element={
@@ -499,6 +1032,7 @@ function App() {
             </Layout>
           }
         />
+
         <Route
           path="/questions/:submissionId"
           element={
@@ -516,6 +1050,7 @@ function App() {
             </Layout>
           }
         />
+
         <Route
           path="/defi/:submissionId"
           element={
@@ -533,6 +1068,7 @@ function App() {
             </Layout>
           }
         />
+
         <Route
           path="/rapport/:submissionId"
           element={
@@ -561,16 +1097,37 @@ function App() {
         />
 
         <Route
+          path="/outils-ia"
+          element={
+            <Layout>
+              <OutilsIAPage />
+            </Layout>
+          }
+        />
+
+        <Route
+          path="/outils-ia/tuteur"
+          element={
+            <Layout>
+              <TuteurIAPage />
+            </Layout>
+          }
+        />
+
+        <Route
+          path="/outils-ia/diagrammes"
+          element={
+            <Layout>
+              <DiagrammesPage />
+            </Layout>
+          }
+        />
+
+        <Route
           path="*"
           element={
             <Layout>
-              <main className="accueil">
-                <h1>Page introuvable</h1>
-                <p>La page demandée n'existe pas.</p>
-                <Link to="/" className="bouton-principal">
-                  Retour à l'accueil
-                </Link>
-              </main>
+              <PageIntrouvable />
             </Layout>
           }
         />

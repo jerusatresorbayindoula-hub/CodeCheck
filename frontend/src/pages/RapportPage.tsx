@@ -1,5 +1,7 @@
+
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
   BarChart3,
@@ -27,21 +29,237 @@ import { useAuth } from "../context/AuthContext";
 import type { ReportResponse, TeacherDecision } from "../types/api";
 import "./RapportPage.css";
 
-const FLAG_LABELS: Record<string, string> = {
-  evaluation_in_progress:
-    "Évaluation en cours : terminez les questions et le défi pour obtenir le bilan complet",
-  tests_ok_but_low_understanding:
-    "Écart constaté entre la réussite des tests et la compréhension démontrée (échange oral conseillé)",
-  no_tests_executed: "Aucun test automatique n'a pu être exécuté",
+type Langue = "fr" | "en" | "wo";
+
+const textes: Record<Langue, Record<string, string>> = {
+  fr: {
+    etiquette: "CODECHECK · RÉSULTATS",
+    titre: "Rapport de compréhension",
+    introduction: "Retrouvez les scores déterministes (40 % tests, 30 % questions, 30 % défi), les preuves d'exécution et les pistes d'amélioration.",
+    aucunRapport: "Aucun rapport sélectionné",
+    soumettreExplication: "Soumettez un TP ou sélectionnez une soumission depuis l'espace enseignant.",
+    accueil: "Retour à l'accueil →",
+    generation: "Génération du rapport...",
+    preparation: "Calcul des scores et préparation des preuves d'exécution.",
+    indisponible: "Rapport indisponible",
+    suivi: "← Voir le suivi",
+    inspecter: "Inspecter le code de l'étudiant",
+    scoreGlobal: "Score global :",
+    executionEchouee: "Échec de l'exécution automatique :",
+    coherence: "Cohérence tests / compréhension satisfaisante",
+    remarque: "Remarque de l'enseignant :",
+    testsPublics: "Tests publics (40 %)",
+    sandbox: "Exécution en environnement isolé",
+    questionsCiblees: "Questions ciblées (30 %)",
+    correctes: "correcte(s)",
+    defiPratique: "Défi pratique (30 %)",
+    testsCaches: "Validé par des tests cachés",
+    preuves: "Preuves d'exécution et réponses aux questions",
+    question: "Question",
+    reponseDonnee: "Réponse donnée :",
+    nonRepondue: "Sans réponse",
+    reponseAttendue: "Réponse attendue :",
+    corrigeMasque: "Corrigé masqué tant que la question n'est pas répondue",
+    preuveExecution: "Preuve d'exécution :",
+    conseils: "Conseils pour progresser",
+    piste: "Piste d'amélioration",
+    ficheOral: "Fiche d'oral",
+    minutes: "minutes",
+    point: "Point",
+    questionPoser: "Question à poser :",
+    explicationsLibres: "Explications libres de l'étudiant (non notées automatiquement)",
+    reponseNote: "Réponse / note :",
+    journal: "Journal du système multi-agent",
+    etapes: "étapes",
+    masquer: "Masquer",
+    afficherTrace: "Afficher la trace",
+    hybride: "Hybride (AST + LLM)",
+    deterministe: "100 % déterministe",
+    role: "Rôle :",
+    decisionControle: "Décision et contrôle de l'enseignant",
+    decisionExplication: "Validez directement la note proposée ou inspectez manuellement le code cloné de l'étudiant.",
+    noteActuelle: "Note actuelle :",
+    decisionPedagogique: "Décision pédagogique",
+    approuver: "Valider la note (approuvée)",
+    oralNecessaire: "Échange oral nécessaire (2 min)",
+    ajuster: "Note ajustée après contrôle manuel",
+    commentaire: "Commentaire de l'enseignant",
+    commentairePlaceholder: "Ex. : Code inspecté manuellement, note ajustée ou échange oral planifié...",
+    enregistrement: "Enregistrement...",
+    enregistrerDecision: "Enregistrer la décision",
+    decisionEnregistree: "Décision enregistrée avec succès.",
+    erreurValidation: "Impossible d'enregistrer la validation.",
+    tableauEnseignant: "Retour au tableau de bord enseignant",
+    nouvelleSoumission: "Nouvelle soumission →",
+    validApproved: "Validé par l'enseignant",
+    validOral: "Échange oral demandé par l'enseignant",
+    validAdjusted: "Note ajustée par l'enseignant",
+    flagInProgress: "Évaluation en cours : terminez les questions et le défi pour obtenir le bilan complet",
+    flagUnderstanding: "Écart entre la réussite des tests et la compréhension démontrée (échange oral conseillé)",
+    flagNoTests: "Aucun test automatique n'a pu être exécuté",
+    student: "Étudiant",
+    ligne: "ligne",
+    erreurChargement: "Impossible de charger le rapport de compréhension.",
+  },
+  en: {
+    etiquette: "CODECHECK · RESULTS",
+    titre: "Understanding report",
+    introduction: "View the deterministic scores (40% tests, 30% questions, 30% challenge), execution evidence and improvement suggestions.",
+    aucunRapport: "No report selected",
+    soumettreExplication: "Submit an assignment or select a submission from the teacher area.",
+    accueil: "Back to home →",
+    generation: "Generating report...",
+    preparation: "Calculating scores and preparing execution evidence.",
+    indisponible: "Report unavailable",
+    suivi: "← View progress",
+    inspecter: "Inspect student's code",
+    scoreGlobal: "Overall score:",
+    executionEchouee: "Automatic execution failed:",
+    coherence: "Tests and demonstrated understanding are consistent",
+    remarque: "Teacher's note:",
+    testsPublics: "Public tests (40%)",
+    sandbox: "Execution in an isolated environment",
+    questionsCiblees: "Targeted questions (30%)",
+    correctes: "correct",
+    defiPratique: "Practical challenge (30%)",
+    testsCaches: "Validated by hidden tests",
+    preuves: "Execution evidence and answers",
+    question: "Question",
+    reponseDonnee: "Your answer:",
+    nonRepondue: "Not answered",
+    reponseAttendue: "Expected answer:",
+    corrigeMasque: "The answer key remains hidden until the question is answered",
+    preuveExecution: "Execution evidence:",
+    conseils: "Tips for improvement",
+    piste: "Improvement suggestion",
+    ficheOral: "Oral review sheet",
+    minutes: "minutes",
+    point: "Item",
+    questionPoser: "Question to ask:",
+    explicationsLibres: "Student's free explanations (not automatically graded)",
+    reponseNote: "Answer / note:",
+    journal: "Multi-agent system log",
+    etapes: "steps",
+    masquer: "Hide",
+    afficherTrace: "Show trace",
+    hybride: "Hybrid (AST + LLM)",
+    deterministe: "100% deterministic",
+    role: "Role:",
+    decisionControle: "Teacher decision and review",
+    decisionExplication: "Approve the proposed grade directly or manually inspect the student's cloned code.",
+    noteActuelle: "Current note:",
+    decisionPedagogique: "Teaching decision",
+    approuver: "Approve grade",
+    oralNecessaire: "Oral review required (2 min)",
+    ajuster: "Grade adjusted after manual review",
+    commentaire: "Teacher's comment",
+    commentairePlaceholder: "E.g. Code manually inspected, grade adjusted or oral review scheduled...",
+    enregistrement: "Saving...",
+    enregistrerDecision: "Save decision",
+    decisionEnregistree: "Decision saved successfully.",
+    erreurValidation: "Unable to save the validation.",
+    tableauEnseignant: "Back to teacher dashboard",
+    nouvelleSoumission: "New submission →",
+    validApproved: "Approved by the teacher",
+    validOral: "Oral review requested by the teacher",
+    validAdjusted: "Grade adjusted by the teacher",
+    flagInProgress: "Evaluation in progress: complete the questions and challenge to get the full report",
+    flagUnderstanding: "Gap between test success and demonstrated understanding (oral review recommended)",
+    flagNoTests: "No automated tests could be run",
+    student: "Student",
+    ligne: "line",
+    erreurChargement: "Unable to load the understanding report.",
+  },
+  wo: {
+    etiquette: "CODECHECK · NJUREEF",
+    titre: "Rapportu xam-xam",
+    introduction: "Xoolal sa poñ (40 % test yi, 30 % laaj yi, 30 % défi bi), seetlu doxalin yi ak li nga mën a gënal.",
+    aucunRapport: "Amul rapport bu ñu tann",
+    soumettreExplication: "Yónnee TP walla tann jëfandikoo ci bérébu jàngalekat bi.",
+    accueil: "Dellu ci xët wu njëkk →",
+    generation: "Mi ngi defar rapport bi...",
+    preparation: "Mi ngi waññi poñ yi te waajal seetlu doxalin yi.",
+    indisponible: "Rapport bi amul",
+    suivi: "← Xool doxalin bi",
+    inspecter: "Seetal kodu taalibe bi",
+    scoreGlobal: "Poñ yu mépp:",
+    executionEchouee: "Doxalin bu automatik bi antuwul:",
+    coherence: "Test yi ak xam-xam bi dëppoo nañu",
+    remarque: "Xelal bu jàngalekat bi:",
+    testsPublics: "Test yu ñépp man a gis (40 %)",
+    sandbox: "Doxalin ci béréb bu ñu tëj",
+    questionsCiblees: "Laaj yu jublu (30 %)",
+    correctes: "yu jub",
+    defiPratique: "Défi bu jëf (30 %)",
+    testsCaches: "Test yi nëbbu nangu nañu ko",
+    preuves: "Seetlu doxalin yi ak tontu ci laaj yi",
+    question: "Laaj",
+    reponseDonnee: "Tontu bi nga joxe:",
+    nonRepondue: "Tontuwul",
+    reponseAttendue: "Tontu bi ñu seet:",
+    corrigeMasque: "Tontu bi du feeñ ba nga tontu laaj bi",
+    preuveExecution: "Seetlu doxalin bi:",
+    conseils: "Ndigal ngir gën a yokk sa xam-xam",
+    piste: "Li nga mën a gënal",
+    ficheOral: "Xët ngir waxtaan",
+    minutes: "simili",
+    point: "Poñ",
+    questionPoser: "Laaj bi ñu war a laaj:",
+    explicationsLibres: "Leeral yu taalibe bi joxe (ñu duñu ko noté automatik)",
+    reponseNote: "Tontu / note:",
+    journal: "Jurnal bu sistem multi-agent bi",
+    etapes: "jéego",
+    masquer: "Nëbb",
+    afficherTrace: "Wone trace bi",
+    hybride: "Benn ci AST ak LLM",
+    deterministe: "100 % deterministe",
+    role: "Rool:",
+    decisionControle: "Dogal ak seetlu bu jàngalekat bi",
+    decisionExplication: "Nangu note bi walla seetal kodu taalibe bi ci sa bopp.",
+    noteActuelle: "Note bu léegi:",
+    decisionPedagogique: "Dogal bu jàngale",
+    approuver: "Nangu note bi",
+    oralNecessaire: "Waxtaan bu am solo (2 simili)",
+    ajuster: "Note bi soppi nañu ko gannaaw seetlu",
+    commentaire: "Xelal bu jàngalekat bi",
+    commentairePlaceholder: "Misaal: Seetal nañu kod bi, soppi note bi walla waxtaan ñu waajal...",
+    enregistrement: "Mi ngi aar...",
+    enregistrerDecision: "Aar dogal bi",
+    decisionEnregistree: "Dogal bi aar nañu ko.",
+    erreurValidation: "Mëneesul aar dogal bi.",
+    tableauEnseignant: "Dellu ci taablu jàngalekat bi",
+    nouvelleSoumission: "Yónnee beneen TP →",
+    validApproved: "Jàngalekat bi nangu na ko",
+    validOral: "Jàngalekat bi laaj na waxtaan",
+    validAdjusted: "Jàngalekat bi soppi na note bi",
+    flagInProgress: "Seetlu bi mi ngi dox: matal laaj yi ak défi bi ngir am rapport bu mat",
+    flagUnderstanding: "Am na wuute ci test yi ak xam-xam bi (waxtaan mooy baax)",
+    flagNoTests: "Mëneesul doxal benn test bu automatik",
+    student: "Taalibe",
+    ligne: "rëdd",
+    erreurChargement: "Mëneesul yebbi rapportu xam-xam bi.",
+  },
 };
 
-const VALIDATION_LABELS: Record<string, string> = {
-  approved: "Validé par l'enseignant",
-  oral_review_needed: "Échange oral demandé par l'enseignant",
-  adjusted: "Note ajustée par l'enseignant",
+const FLAG_KEYS: Record<string, string> = {
+  evaluation_in_progress: "flagInProgress",
+  tests_ok_but_low_understanding: "flagUnderstanding",
+  no_tests_executed: "flagNoTests",
+};
+
+const VALIDATION_KEYS: Record<string, string> = {
+  approved: "validApproved",
+  oral_review_needed: "validOral",
+  adjusted: "validAdjusted",
 };
 
 function RapportPage() {
+  const { i18n } = useTranslation();
+  const langueBrute = i18n.resolvedLanguage?.split("-")[0];
+  const langue: Langue =
+    langueBrute === "en" || langueBrute === "wo" ? langueBrute : "fr";
+  const t = (cle: string) => textes[langue][cle] ?? textes.fr[cle] ?? cle;
+
   const { submissionId: paramId } = useParams();
   const submissionId = paramId || getLastSubmissionId() || "";
   const { user } = useAuth();
@@ -51,7 +269,6 @@ function RapportPage() {
   const [chargement, setChargement] = useState(Boolean(submissionId));
   const [erreur, setErreur] = useState("");
 
-  // Etat pour la validation humaine & inspection de code (strictement enseignant)
   const [decision, setDecision] = useState<TeacherDecision>("approved");
   const [teacherNote, setTeacherNote] = useState("");
   const [validationMsg, setValidationMsg] = useState("");
@@ -64,6 +281,7 @@ function RapportPage() {
       setChargement(false);
       return;
     }
+
     setLastSubmissionId(submissionId);
     setChargement(true);
     setErreur("");
@@ -82,9 +300,7 @@ function RapportPage() {
       })
       .catch((err) => {
         setErreur(
-          err instanceof Error
-            ? err.message
-            : "Impossible de charger le rapport de compréhension."
+          err instanceof Error ? err.message : t("erreurChargement")
         );
       })
       .finally(() => setChargement(false));
@@ -93,6 +309,7 @@ function RapportPage() {
   async function handleValidate(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!report || !isTeacher) return;
+
     setValidationMsg("");
     setValidating(true);
 
@@ -101,17 +318,17 @@ function RapportPage() {
         decision,
         teacher_note: teacherNote.trim(),
       });
+
       setReport({
         ...report,
         teacher_validation: res.teacher_validation,
         teacher_note: res.teacher_note,
       });
-      setValidationMsg("Décision enregistrée avec succès.");
+
+      setValidationMsg(t("decisionEnregistree"));
     } catch (err) {
       setValidationMsg(
-        err instanceof Error
-          ? err.message
-          : "Impossible d'enregistrer la validation."
+        err instanceof Error ? err.message : t("erreurValidation")
       );
     } finally {
       setValidating(false);
@@ -123,27 +340,19 @@ function RapportPage() {
   return (
     <main className="rapport-page">
       <div className="rapport-conteneur">
-        <p className="rapport-etiquette">CODECHECK · RÉSULTATS</p>
-
-        <h1>Rapport de compréhension</h1>
-
-        <p className="rapport-introduction">
-          Retrouvez les scores déterministes (40% tests, 30% questions, 30%
-          défi), les preuves d'exécution et les pistes d'amélioration.
-        </p>
+        <p className="rapport-etiquette">{t("etiquette")}</p>
+        <h1>{t("titre")}</h1>
+        <p className="rapport-introduction">{t("introduction")}</p>
 
         {!submissionId ? (
           <section className="rapport-carte">
             <div className="rapport-icone">
               <BarChart3 size={28} strokeWidth={1.8} />
             </div>
-            <h2>Aucun rapport sélectionné</h2>
-            <p>
-              Soumettez un TP ou sélectionnez une soumission depuis l'espace
-              enseignant.
-            </p>
+            <h2>{t("aucunRapport")}</h2>
+            <p>{t("soumettreExplication")}</p>
             <Link to="/" className="rapport-bouton-principal">
-              Retour à l'accueil →
+              {t("accueil")}
             </Link>
           </section>
         ) : chargement ? (
@@ -151,35 +360,31 @@ function RapportPage() {
             <div className="rapport-icone">
               <Loader2 size={28} strokeWidth={1.8} />
             </div>
-            <h2>Génération du rapport...</h2>
-            <p>Calcul des scores et préparation des preuves d'exécution.</p>
+            <h2>{t("generation")}</h2>
+            <p>{t("preparation")}</p>
           </section>
         ) : erreur || !report ? (
           <section className="rapport-carte">
             <div className="rapport-icone">
               <AlertTriangle size={28} strokeWidth={1.8} />
             </div>
-            <h2>Rapport indisponible</h2>
-            <p style={{ color: "#f87171" }}>{erreur}</p>
+            <h2>{t("indisponible")}</h2>
+            <p style={{ color: "#f87171" }}>
+              {erreur || t("erreurChargement")}
+            </p>
             <div style={{ display: "flex", gap: "10px", justifyContent: "center", flexWrap: "wrap" }}>
               <Link to={`/suivi/${submissionId}`} className="rapport-bouton-secondaire">
-                ← Voir le suivi
+                {t("suivi")}
               </Link>
               {isTeacher && (
                 <button
                   type="button"
                   onClick={() => setInspectorOpen(true)}
                   className="rapport-bouton-principal"
-                  style={{
-                    border: "none",
-                    cursor: "pointer",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "8px",
-                  }}
+                  style={{ border: "none", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "8px" }}
                 >
                   <FileCode2 size={16} />
-                  Inspecter le code de l'étudiant
+                  {t("inspecter")}
                 </button>
               )}
             </div>
@@ -194,176 +399,90 @@ function RapportPage() {
                   <BarChart3 size={28} strokeWidth={1.8} />
                 )}
               </div>
+
               <h2>
-                {report.student_name} — Score global :{" "}
+                {report.student_name} — {t("scoreGlobal")}{" "}
                 <strong>{report.scores.total} / 100</strong>
               </h2>
               <p>{report.explanation}</p>
 
               {report.status === "failed" && report.error && (
-                <div
-                  style={{
-                    marginTop: "12px",
-                    padding: "12px 14px",
-                    borderRadius: "10px",
-                    border: "1px solid rgba(239, 68, 68, 0.35)",
-                    background: "rgba(239, 68, 68, 0.1)",
-                    color: "var(--texte)",
-                    fontSize: "14px",
-                    textAlign: "left",
-                  }}
-                >
-                  <strong>Exécution automatique échouée :</strong> {report.error}
+                <div style={{ marginTop: "12px", padding: "12px 14px", borderRadius: "10px", border: "1px solid rgba(239, 68, 68, 0.35)", background: "rgba(239, 68, 68, 0.1)", color: "var(--texte)", fontSize: "14px", textAlign: "left" }}>
+                  <strong>{t("executionEchouee")}</strong> {report.error}
                 </div>
               )}
 
-              <div
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  justifyContent: "center",
-                  gap: "10px",
-                  marginTop: "12px",
-                }}
-              >
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: "10px", marginTop: "12px" }}>
                 {report.flags.length > 0 ? (
                   report.flags.map((flag) => (
                     <span className="rapport-statut" key={flag}>
-                      {FLAG_LABELS[flag] || flag}
+                      {FLAG_KEYS[flag] ? t(FLAG_KEYS[flag]) : flag}
                     </span>
                   ))
                 ) : (
-                  <span
-                    className="rapport-statut"
-                    style={{
-                      background: "rgba(34, 197, 94, 0.16)",
-                      color: "#4ade80",
-                    }}
-                  >
-                    Cohérence tests / compréhension satisfaisante
+                  <span className="rapport-statut" style={{ background: "rgba(34, 197, 94, 0.16)", color: "#4ade80" }}>
+                    {t("coherence")}
                   </span>
                 )}
 
                 {report.teacher_validation && (
-                  <span
-                    className="rapport-statut"
-                    style={{
-                      background: "rgba(38, 132, 255, 0.16)",
-                      color: "var(--bleu-clair)",
-                    }}
-                  >
-                    {VALIDATION_LABELS[report.teacher_validation] ||
-                      report.teacher_validation}
+                  <span className="rapport-statut" style={{ background: "rgba(38, 132, 255, 0.16)", color: "var(--bleu-clair)" }}>
+                    {VALIDATION_KEYS[report.teacher_validation]
+                      ? t(VALIDATION_KEYS[report.teacher_validation])
+                      : report.teacher_validation}
                   </span>
                 )}
               </div>
 
               {!isTeacher && report.teacher_note && (
-                <p
-                  style={{
-                    marginTop: "14px",
-                    color: "var(--texte-secondaire)",
-                    fontSize: "14px",
-                  }}
-                >
-                  <strong>Remarque de l'enseignant :</strong> {report.teacher_note}
+                <p style={{ marginTop: "14px", color: "var(--texte-secondaire)", fontSize: "14px" }}>
+                  <strong>{t("remarque")}</strong> {report.teacher_note}
                 </p>
               )}
             </section>
 
             <section className="rapport-statistiques">
               <article className="rapport-statistique">
-                <span className="rapport-statistique-icone">
-                  <FlaskConical size={22} strokeWidth={1.8} />
-                </span>
-                <h3>Tests publics (40%)</h3>
-                <p>
-                  {report.scores.tests} <small>/ 40</small>
-                </p>
-                <span>Exécution sandbox isolée</span>
+                <span className="rapport-statistique-icone"><FlaskConical size={22} strokeWidth={1.8} /></span>
+                <h3>{t("testsPublics")}</h3>
+                <p>{report.scores.tests} <small>/ 40</small></p>
+                <span>{t("sandbox")}</span>
               </article>
 
               <article className="rapport-statistique">
-                <span className="rapport-statistique-icone">
-                  <HelpCircle size={22} strokeWidth={1.8} />
-                </span>
-                <h3>Questions ciblées (30%)</h3>
-                <p>
-                  {report.scores.questions} <small>/ 30</small>
-                </p>
+                <span className="rapport-statistique-icone"><HelpCircle size={22} strokeWidth={1.8} /></span>
+                <h3>{t("questionsCiblees")}</h3>
+                <p>{report.scores.questions} <small>/ 30</small></p>
                 <span>
-                  {report.details.filter((d) => d.correct).length} /{" "}
-                  {report.details.length} correcte(s)
+                  {report.details.filter((d) => d.correct).length} / {report.details.length} {t("correctes")}
                 </span>
               </article>
 
               <article className="rapport-statistique">
-                <span className="rapport-statistique-icone">
-                  <Code2 size={22} strokeWidth={1.8} />
-                </span>
-                <h3>Défi pratique (30%)</h3>
-                <p>
-                  {report.scores.challenge} <small>/ 30</small>
-                </p>
-                <span>Validé par tests cachés</span>
+                <span className="rapport-statistique-icone"><Code2 size={22} strokeWidth={1.8} /></span>
+                <h3>{t("defiPratique")}</h3>
+                <p>{report.scores.challenge} <small>/ 30</small></p>
+                <span>{t("testsCaches")}</span>
               </article>
             </section>
 
             {report.details.length > 0 && (
               <section className="rapport-conseils">
-                <h2>Preuves d'exécution et réponses aux questions</h2>
-
+                <h2>{t("preuves")}</h2>
                 {report.details.map((item, idx) => (
                   <div className="rapport-conseil" key={item.question_id}>
-                    <span
-                      style={
-                        item.correct
-                          ? {
-                              background: "rgba(34, 197, 94, 0.16)",
-                              color: "#4ade80",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                            }
-                          : {
-                              background: "rgba(239, 68, 68, 0.16)",
-                              color: "#f87171",
-                              display: "inline-flex",
-                              alignItems: "center",
-                              justifyContent: "center",
-                            }
-                      }
-                    >
-                      {item.correct ? (
-                        <Check size={16} strokeWidth={2.4} />
-                      ) : (
-                        <X size={16} strokeWidth={2.4} />
-                      )}
+                    <span style={item.correct ? { background: "rgba(34, 197, 94, 0.16)", color: "#4ade80", display: "inline-flex", alignItems: "center", justifyContent: "center" } : { background: "rgba(239, 68, 68, 0.16)", color: "#f87171", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+                      {item.correct ? <Check size={16} strokeWidth={2.4} /> : <X size={16} strokeWidth={2.4} />}
                     </span>
                     <div>
                       <h3>
-                        Question {idx + 1} — {item.target.file} ·{" "}
-                        <code>{item.target.function}()</code> (ligne{" "}
-                        {item.target.lineno})
+                        {t("question")} {idx + 1} — {item.target.file} · <code>{item.target.function}()</code> ({t("ligne")} {item.target.lineno})
                       </h3>
                       <p>
-                        Réponse donnée :{" "}
-                        <strong>{item.given || "Non répondue"}</strong>
-                        {item.expected ? (
-                          <>
-                            {" "}
-                            | Réponse attendue :{" "}
-                            <strong>{item.expected}</strong>
-                          </>
-                        ) : (
-                          " | Corrigé masqué tant que la question n'est pas répondue"
-                        )}
+                        {t("reponseDonnee")} <strong>{item.given || t("nonRepondue")}</strong>
+                        {item.expected ? <> | {t("reponseAttendue")} <strong>{item.expected}</strong></> : ` | ${t("corrigeMasque")}`}
                       </p>
-                      {item.evidence && (
-                        <p>
-                          Preuve d'exécution : <code>{item.evidence}</code>
-                        </p>
-                      )}
+                      {item.evidence && <p>{t("preuveExecution")} <code>{item.evidence}</code></p>}
                     </div>
                   </div>
                 ))}
@@ -371,53 +490,35 @@ function RapportPage() {
             )}
 
             <section className="rapport-conseils">
-              <h2>Conseils pour progresser</h2>
-
+              <h2>{t("conseils")}</h2>
               {report.refactor_suggestions.map((suggestion, idx) => (
                 <div className="rapport-conseil" key={idx}>
                   <span>{String(idx + 1).padStart(2, "0")}</span>
                   <div>
-                    <h3>Piste d'amélioration {idx + 1}</h3>
+                    <h3>{t("piste")} {idx + 1}</h3>
                     <p>{suggestion}</p>
                   </div>
                 </div>
               ))}
             </section>
 
-            {/* Fiche d'oral de 2 minutes (Etape 7 : 3 points concrets + reponses libres pour l'enseignant) */}
             {isTeacher && report.oral_sheet && (
               <section className="rapport-conseils">
                 <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
                   <ClipboardCheck size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
-                  <h2 style={{ margin: 0 }}>
-                    Fiche d'oral ({report.oral_sheet.duration_minutes} minutes)
-                  </h2>
+                  <h2 style={{ margin: 0 }}>{t("ficheOral")} ({report.oral_sheet.duration_minutes} {t("minutes")})</h2>
                 </div>
-                <p style={{ margin: "0 0 14px", fontSize: "14px", color: "var(--texte-secondaire)" }}>
-                  {report.oral_sheet.summary}
-                </p>
+                <p style={{ margin: "0 0 14px", fontSize: "14px", color: "var(--texte-secondaire)" }}>{report.oral_sheet.summary}</p>
 
                 {report.oral_sheet.points.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
                     {report.oral_sheet.points.map((pt, idx) => (
-                      <div
-                        key={`${pt.function}-${idx}`}
-                        style={{
-                          padding: "12px 14px",
-                          borderRadius: "10px",
-                          border: "1px solid var(--bordure)",
-                          background: "var(--fond-secondaire)",
-                        }}
-                      >
+                      <div key={`${pt.function}-${idx}`} style={{ padding: "12px 14px", borderRadius: "10px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
                         <div style={{ fontWeight: 600, fontSize: "14px", marginBottom: "4px" }}>
-                          Point {idx + 1} — {pt.file} · <code>{pt.function}()</code> (ligne {pt.lineno})
+                          {t("point")} {idx + 1} — {pt.file} · <code>{pt.function}()</code> ({t("ligne")} {pt.lineno})
                         </div>
-                        <p style={{ margin: "2px 0", fontSize: "13px", color: "var(--texte-secondaire)" }}>
-                          Preuve d'exécution : <code>{pt.evidence}</code>
-                        </p>
-                        <p style={{ margin: "4px 0", fontSize: "13px", color: "var(--texte)" }}>
-                          <strong>Question à poser :</strong> {pt.suggested_question}
-                        </p>
+                        <p style={{ margin: "2px 0", fontSize: "13px", color: "var(--texte-secondaire)" }}>{t("preuveExecution")} <code>{pt.evidence}</code></p>
+                        <p style={{ margin: "4px 0", fontSize: "13px", color: "var(--texte)" }}><strong>{t("questionPoser")}</strong> {pt.suggested_question}</p>
                       </div>
                     ))}
                   </div>
@@ -425,36 +526,14 @@ function RapportPage() {
 
                 {report.oral_sheet.free_text_answers.length > 0 && (
                   <div style={{ marginTop: "14px" }}>
-                    <h3
-                      style={{
-                        fontSize: "14px",
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "6px",
-                        marginBottom: "8px",
-                      }}
-                    >
-                      <MessageSquareText size={16} />
-                      Explications libres de l'étudiant (non auto-notées)
+                    <h3 style={{ fontSize: "14px", display: "inline-flex", alignItems: "center", gap: "6px", marginBottom: "8px" }}>
+                      <MessageSquareText size={16} /> {t("explicationsLibres")}
                     </h3>
                     <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
                       {report.oral_sheet.free_text_answers.map((ft, idx) => (
-                        <div
-                          key={idx}
-                          style={{
-                            padding: "10px 12px",
-                            borderRadius: "8px",
-                            border: "1px solid var(--bordure)",
-                            background: "var(--fond)",
-                            fontSize: "13px",
-                          }}
-                        >
-                          <div>
-                            <strong>{ft.function}()</strong> — {ft.question}
-                          </div>
-                          <div style={{ marginTop: "4px", color: "var(--texte-secondaire)" }}>
-                            Réponse / note : <strong>{ft.note || ft.answer}</strong>
-                          </div>
+                        <div key={idx} style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond)", fontSize: "13px" }}>
+                          <div><strong>{ft.function}()</strong> — {ft.question}</div>
+                          <div style={{ marginTop: "4px", color: "var(--texte-secondaire)" }}>{t("reponseNote")} <strong>{ft.note || ft.answer}</strong></div>
                         </div>
                       ))}
                     </div>
@@ -463,115 +542,33 @@ function RapportPage() {
               </section>
             )}
 
-            {/* Journal du systeme multi-agent (visible a l'enseignant) */}
             {isTeacher && agentTrace.length > 0 && (
               <section className="rapport-conseils">
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "12px",
-                    flexWrap: "wrap",
-                  }}
-                >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                     <Cpu size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
-                    <h2 style={{ margin: 0 }}>
-                      Journal du système multi-agent ({agentTrace.length} étapes)
-                    </h2>
+                    <h2 style={{ margin: 0 }}>{t("journal")} ({agentTrace.length} {t("etapes")})</h2>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowAgentTrace((v) => !v)}
-                    style={{
-                      padding: "7px 12px",
-                      borderRadius: "8px",
-                      border: "1px solid var(--bordure)",
-                      background: "var(--fond-secondaire)",
-                      color: "var(--texte)",
-                      cursor: "pointer",
-                      fontSize: "13px",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "6px",
-                    }}
-                  >
-                    {showAgentTrace ? (
-                      <>
-                        Masquer <ChevronUp size={15} />
-                      </>
-                    ) : (
-                      <>
-                        Afficher la trace <ChevronDown size={15} />
-                      </>
-                    )}
+                  <button type="button" onClick={() => setShowAgentTrace((v) => !v)} style={{ padding: "7px 12px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)", color: "var(--texte)", cursor: "pointer", fontSize: "13px", display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    {showAgentTrace ? <>{t("masquer")} <ChevronUp size={15} /></> : <>{t("afficherTrace")} <ChevronDown size={15} /></>}
                   </button>
                 </div>
 
                 {showAgentTrace && (
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "10px",
-                      marginTop: "14px",
-                    }}
-                  >
+                  <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "14px" }}>
                     {agentTrace.map((step, i) => (
-                      <div
-                        key={`${step.agent}-${step.action}-${i}`}
-                        style={{
-                          padding: "12px 14px",
-                          borderRadius: "10px",
-                          border: "1px solid var(--bordure)",
-                          background: "var(--fond-secondaire)",
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: "8px",
-                            flexWrap: "wrap",
-                            marginBottom: "4px",
-                          }}
-                        >
+                      <div key={`${step.agent}-${step.action}-${i}`} style={{ padding: "12px 14px", borderRadius: "10px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap", marginBottom: "4px" }}>
                           <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                             <strong>{step.agent}</strong>
-                            <span
-                              style={{
-                                fontSize: "11px",
-                                fontWeight: 600,
-                                padding: "2px 8px",
-                                borderRadius: "999px",
-                                border: "1px solid var(--bordure)",
-                                background: step.uses_llm
-                                  ? "rgba(38, 132, 255, 0.16)"
-                                  : "rgba(34, 197, 94, 0.14)",
-                                color: step.uses_llm ? "var(--bleu-clair)" : "#4ade80",
-                              }}
-                            >
-                              {step.uses_llm ? "Hybride (AST + LLM)" : "100% Déterministe"}
+                            <span style={{ fontSize: "11px", fontWeight: 600, padding: "2px 8px", borderRadius: "999px", border: "1px solid var(--bordure)", background: step.uses_llm ? "rgba(38, 132, 255, 0.16)" : "rgba(34, 197, 94, 0.14)", color: step.uses_llm ? "var(--bleu-clair)" : "#4ade80" }}>
+                              {step.uses_llm ? t("hybride") : t("deterministe")}
                             </span>
                           </div>
-                          <span style={{ fontSize: "12px", color: "var(--texte-secondaire)" }}>
-                            {step.duration_ms} ms
-                          </span>
+                          <span style={{ fontSize: "12px", color: "var(--texte-secondaire)" }}>{step.duration_ms} ms</span>
                         </div>
-                        <p style={{ margin: "2px 0", fontSize: "13px", color: "var(--texte)" }}>
-                          {step.summary}
-                        </p>
-                        <p
-                          style={{
-                            margin: 0,
-                            fontSize: "12px",
-                            color: "var(--texte-secondaire)",
-                          }}
-                        >
-                          Rôle : {step.role}
-                        </p>
+                        <p style={{ margin: "2px 0", fontSize: "13px", color: "var(--texte)" }}>{step.summary}</p>
+                        <p style={{ margin: 0, fontSize: "12px", color: "var(--texte-secondaire)" }}>{t("role")} {step.role}</p>
                       </div>
                     ))}
                   </div>
@@ -579,151 +576,48 @@ function RapportPage() {
               </section>
             )}
 
-            {/* Controle & validation enseignant : 2 options (Inspecter le code OU Valider la note) */}
             {isTeacher && (
               <section className="rapport-conseils">
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: "12px",
-                    flexWrap: "wrap",
-                    marginBottom: "14px",
-                  }}
-                >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap", marginBottom: "14px" }}>
                   <div>
-                    <h2 style={{ margin: "0 0 4px" }}>Décision & contrôle enseignant</h2>
-                    <p style={{ margin: 0, fontSize: "14px", color: "var(--texte-secondaire)" }}>
-                      Validez directement la note proposée ou inspectez manuellement le code cloné de l'étudiant.
-                    </p>
+                    <h2 style={{ margin: "0 0 4px" }}>{t("decisionControle")}</h2>
+                    <p style={{ margin: 0, fontSize: "14px", color: "var(--texte-secondaire)" }}>{t("decisionExplication")}</p>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setInspectorOpen(true)}
-                    style={{
-                      padding: "10px 16px",
-                      borderRadius: "10px",
-                      border: "1px solid var(--bleu)",
-                      background: "rgba(38, 132, 255, 0.16)",
-                      color: "var(--bleu-clair)",
-                      fontWeight: 600,
-                      fontSize: "14px",
-                      cursor: "pointer",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "8px",
-                    }}
-                  >
-                    <FileCode2 size={17} />
-                    Inspecter le code de l'étudiant
+                  <button type="button" onClick={() => setInspectorOpen(true)} style={{ padding: "10px 16px", borderRadius: "10px", border: "1px solid var(--bleu)", background: "rgba(38, 132, 255, 0.16)", color: "var(--bleu-clair)", fontWeight: 600, fontSize: "14px", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                    <FileCode2 size={17} /> {t("inspecter")}
                   </button>
                 </div>
 
                 {report.teacher_note && (
-                  <p style={{ marginBottom: "14px", color: "var(--texte-secondaire)" }}>
-                    <strong>Note actuelle :</strong> {report.teacher_note}
-                  </p>
+                  <p style={{ marginBottom: "14px", color: "var(--texte-secondaire)" }}><strong>{t("noteActuelle")}</strong> {report.teacher_note}</p>
                 )}
 
-                <form
-                  onSubmit={handleValidate}
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: "12px",
-                    marginTop: "12px",
-                  }}
-                >
-                  <label style={{ fontWeight: 600, fontSize: "14px" }}>
-                    Décision pédagogique
-                  </label>
-                  <select
-                    value={decision}
-                    onChange={(e) =>
-                      setDecision(e.target.value as TeacherDecision)
-                    }
-                    style={{
-                      padding: "10px 12px",
-                      border: "1px solid var(--bordure)",
-                      borderRadius: "8px",
-                      fontSize: "14px",
-                      background: "var(--fond-secondaire)",
-                      color: "var(--texte)",
-                    }}
-                  >
-                    <option value="approved">Valider la note (approuvé)</option>
-                    <option value="oral_review_needed">
-                      Échange oral nécessaire (2 min)
-                    </option>
-                    <option value="adjusted">Note ajustée après contrôle manuel</option>
+                <form onSubmit={handleValidate} style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px" }}>
+                  <label style={{ fontWeight: 600, fontSize: "14px" }}>{t("decisionPedagogique")}</label>
+                  <select value={decision} onChange={(e) => setDecision(e.target.value as TeacherDecision)} style={{ padding: "10px 12px", border: "1px solid var(--bordure)", borderRadius: "8px", fontSize: "14px", background: "var(--fond-secondaire)", color: "var(--texte)" }}>
+                    <option value="approved">{t("approuver")}</option>
+                    <option value="oral_review_needed">{t("oralNecessaire")}</option>
+                    <option value="adjusted">{t("ajuster")}</option>
                   </select>
 
-                  <label style={{ fontWeight: 600, fontSize: "14px" }}>
-                    Commentaire enseignant
-                  </label>
-                  <textarea
-                    rows={3}
-                    placeholder="Ex. : Code inspecté manuellement, note ajustée ou échange oral planifié..."
-                    value={teacherNote}
-                    onChange={(e) => setTeacherNote(e.target.value)}
-                    style={{
-                      padding: "10px 12px",
-                      border: "1px solid var(--bordure)",
-                      borderRadius: "8px",
-                      fontSize: "14px",
-                      fontFamily: "inherit",
-                      background: "var(--fond-secondaire)",
-                      color: "var(--texte)",
-                    }}
-                  />
+                  <label style={{ fontWeight: 600, fontSize: "14px" }}>{t("commentaire")}</label>
+                  <textarea rows={3} placeholder={t("commentairePlaceholder")} value={teacherNote} onChange={(e) => setTeacherNote(e.target.value)} style={{ padding: "10px 12px", border: "1px solid var(--bordure)", borderRadius: "8px", fontSize: "14px", fontFamily: "inherit", background: "var(--fond-secondaire)", color: "var(--texte)" }} />
 
                   <div>
-                    <button
-                      type="submit"
-                      className="rapport-bouton-principal"
-                      style={{ border: "none", cursor: "pointer" }}
-                      disabled={validating}
-                    >
-                      {validating
-                        ? "Enregistrement..."
-                        : "Enregistrer la décision"}
+                    <button type="submit" className="rapport-bouton-principal" style={{ border: "none", cursor: "pointer" }} disabled={validating}>
+                      {validating ? t("enregistrement") : t("enregistrerDecision")}
                     </button>
                   </div>
 
-                  {validationMsg && (
-                    <p
-                      style={{
-                        fontSize: "14px",
-                        color: "var(--bleu-clair)",
-                        margin: 0,
-                      }}
-                    >
-                      {validationMsg}
-                    </p>
-                  )}
+                  {validationMsg && <p style={{ fontSize: "14px", color: "var(--bleu-clair)", margin: 0 }}>{validationMsg}</p>}
                 </form>
               </section>
             )}
 
             <div className="rapport-actions">
-              <Link
-                to={`/suivi/${submissionId}`}
-                className="rapport-bouton-secondaire"
-              >
-                ← Voir le suivi
-              </Link>
-
-              {isTeacher && (
-                <Link to="/enseignant" className="rapport-bouton-secondaire">
-                  Retour au tableau de bord enseignant
-                </Link>
-              )}
-
-              <Link to="/" className="rapport-bouton-principal">
-                Nouvelle soumission →
-              </Link>
+              <Link to={`/suivi/${submissionId}`} className="rapport-bouton-secondaire">{t("suivi")}</Link>
+              {isTeacher && <Link to="/enseignant" className="rapport-bouton-secondaire">{t("tableauEnseignant")}</Link>}
+              <Link to="/" className="rapport-bouton-principal">{t("nouvelleSoumission")}</Link>
             </div>
           </>
         )}

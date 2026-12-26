@@ -60,6 +60,7 @@ from app.sandbox.image_builder import (
     make_tp_image_tag,
     validate_dependencies,
 )
+from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/api", tags=["CodeCheck"])
 
@@ -852,3 +853,76 @@ def validate_report(
         "teacher_note": report.teacher_note,
         "validated_at": report.validated_at.isoformat(),
     }
+# Assistant pédagogique : modèles de requête et de réponse
+
+class TutorChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class TutorChatRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    history: list[TutorChatMessage] = Field(default_factory=list)
+    language: str = "fr"
+
+
+class TutorChatResponse(BaseModel):
+    answer: str
+
+
+# Assistant pédagogique : conversation avec le tuteur IA
+@router.post("/tutor/chat", response_model=TutorChatResponse)
+def tutor_chat(payload: TutorChatRequest):
+    """
+    Reçoit le message de l'étudiant et l'historique de la conversation,
+    puis renvoie la réponse de l'assistant pédagogique.
+    """
+    message = payload.message.strip()
+
+    if not message:
+        raise HTTPException(
+            status_code=400,
+            detail="Le message ne peut pas être vide.",
+        )
+
+    try:
+        llm = get_llm_client()
+
+        # Vérifie si le client IA dispose d'une méthode de conversation.
+        chat_method = getattr(llm, "chat", None)
+
+        if not callable(chat_method):
+            raise HTTPException(
+                status_code=501,
+                detail=(
+                    "Le client IA ne possède pas encore de méthode chat(). "
+                    "L'intégration du tuteur doit être adaptée au client IA utilisé."
+                ),
+            )
+
+        history = [
+            {"role": item.role, "content": item.content}
+            for item in payload.history
+        ]
+
+        answer = chat_method(
+            message=message,
+            history=history,
+            language=payload.language,
+        )
+
+        if not isinstance(answer, str):
+            raise HTTPException(
+                status_code=502,
+                detail="Le client IA a renvoyé une réponse invalide.",
+            )
+
+        return TutorChatResponse(answer=answer)
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Erreur pendant la conversation avec le tuteur IA : {exc}",
+        ) from exc

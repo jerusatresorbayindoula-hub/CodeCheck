@@ -1,5 +1,7 @@
+
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 import { Check, Cpu, ListChecks, Loader2, X } from "lucide-react";
 import {
   getLastSubmissionId,
@@ -17,14 +19,207 @@ import type {
 } from "../types/api";
 import "./QuestionsPage.css";
 
+type Langue = "fr" | "en" | "wo";
+
+const traductions = {
+  fr: {
+    etiquette: "CODECHECK · COMPRÉHENSION",
+    titre: "Mini-soutenance de compréhension",
+    introduction:
+      "L'Agent Examinateur choisit des cas réels sur votre code, les exécute dans la sandbox et adapte chaque question suivante selon vos réponses.",
+    entretien: "Entretien adaptatif (Examinateur)",
+    qcm: "QCM classique (secours)",
+    aucuneSoumission: "Aucune soumission active",
+    aucuneSoumissionTexte:
+      "Soumettez d'abord votre dépôt GitHub pour lancer la vérification.",
+    soumettre: "Soumettre un TP →",
+    preparation: "Préparation de l'entretien...",
+    preparationTexte:
+      "L'Agent Examinateur exécute un premier cas sur votre code dans la sandbox.",
+    indisponibles: "Questions indisponibles",
+    retourSuivi: "← Retourner au suivi de l'analyse",
+    entretienTermine: "Entretien adaptatif terminé",
+    reponsesVerrouillees:
+      "Vos réponses sont enregistrées et verrouillées.",
+    question: "Question",
+    correct: "Correct",
+    revoir: "À revoir",
+    votreReponse: "Votre réponse :",
+    preuve: "Preuve d'exécution :",
+    defi: "Passer au défi de modification →",
+    minimum: "minimum",
+    etape: "Étape",
+    adaptation: "Adaptation :",
+    explication: "Expliquez avec vos propres mots...",
+    choixReponse: "Choix de réponse",
+    noteEnseignant:
+      "Explication courte pour l'enseignant (optionnel, transmise sans notation automatique) :",
+    exempleNote:
+      "Ex. : Car len(notes) vaut 0 donc Python lève ZeroDivisionError",
+    reponseDefinitive:
+      "Chaque réponse est définitive et guide la question suivante.",
+    analyseExaminateur: "L'examinateur analyse...",
+    validerContinuer: "Valider et continuer →",
+    reponsesEnregistrees: "Réponses enregistrées et verrouillées",
+    resultat: "Résultat sur les questions de compréhension :",
+    bonnesReponses: "bonne(s) réponse(s).",
+    impossiblesModifier: "Vos réponses ne peuvent plus être modifiées.",
+    dejaSoumis:
+      "Vous avez déjà soumis vos réponses pour cette évaluation. Elles sont verrouillées et ne peuvent plus être modifiées.",
+    sur: "sur",
+    precedente: "← Précédente",
+    enregistrement: "Enregistrement...",
+    validerDefinitivement: "Valider définitivement",
+    suivante: "Question suivante →",
+    retourAccueil: "← Retour à l'accueil",
+    extraitCode: "Extrait de votre code",
+    ligne: "ligne",
+    erreurChargement:
+      "Impossible de charger les questions pour cette soumission.",
+    erreurExaminateur:
+      "Impossible d'envoyer votre réponse à l'examinateur.",
+    erreurReponse:
+      "Veuillez sélectionner ou saisir votre réponse avant de valider.",
+    erreurChoix:
+      "Veuillez sélectionner une réponse avant de continuer.",
+    erreurEnregistrement:
+      "Erreur lors de l'enregistrement de vos réponses.",
+    erreurInconnue: "Une erreur inattendue est survenue.",
+  },
+  en: {
+    etiquette: "CODECHECK · UNDERSTANDING",
+    titre: "Code comprehension interview",
+    introduction:
+      "The Examiner Agent selects real cases from your code, runs them in the sandbox, and adapts each next question to your answers.",
+    entretien: "Adaptive interview (Examiner)",
+    qcm: "Classic multiple-choice quiz (fallback)",
+    aucuneSoumission: "No active submission",
+    aucuneSoumissionTexte:
+      "Submit your GitHub repository first to start the verification.",
+    soumettre: "Submit an assignment →",
+    preparation: "Preparing the interview...",
+    preparationTexte:
+      "The Examiner Agent is running an initial case against your code in the sandbox.",
+    indisponibles: "Questions unavailable",
+    retourSuivi: "← Back to analysis progress",
+    entretienTermine: "Adaptive interview completed",
+    reponsesVerrouillees: "Your answers have been saved and locked.",
+    question: "Question",
+    correct: "Correct",
+    revoir: "Review",
+    votreReponse: "Your answer:",
+    preuve: "Execution evidence:",
+    defi: "Continue to the code modification challenge →",
+    minimum: "minimum",
+    etape: "Step",
+    adaptation: "Adaptation:",
+    explication: "Explain in your own words...",
+    choixReponse: "Answer choices",
+    noteEnseignant:
+      "Short explanation for the teacher (optional; not automatically graded):",
+    exempleNote:
+      "E.g.: len(notes) is 0, so Python raises ZeroDivisionError",
+    reponseDefinitive:
+      "Each answer is final and guides the next question.",
+    analyseExaminateur: "The examiner is analyzing...",
+    validerContinuer: "Submit and continue →",
+    reponsesEnregistrees: "Answers saved and locked",
+    resultat: "Comprehension question result:",
+    bonnesReponses: "correct answer(s).",
+    impossiblesModifier: "Your answers can no longer be changed.",
+    dejaSoumis:
+      "You have already submitted your answers for this assessment. They are locked and cannot be changed.",
+    sur: "of",
+    precedente: "← Previous",
+    enregistrement: "Saving...",
+    validerDefinitivement: "Submit final answers",
+    suivante: "Next question →",
+    retourAccueil: "← Back to home",
+    extraitCode: "Code excerpt",
+    ligne: "line",
+    erreurChargement:
+      "Unable to load the questions for this submission.",
+    erreurExaminateur:
+      "Unable to send your answer to the examiner.",
+    erreurReponse:
+      "Please select or enter your answer before submitting.",
+    erreurChoix: "Please select an answer before continuing.",
+    erreurEnregistrement: "Error while saving your answers.",
+    erreurInconnue: "An unexpected error occurred.",
+  },
+  wo: {
+    etiquette: "CODECHECK · XAM-XAM",
+    titre: "Waxtaan ci xam-xam",
+    introduction:
+      "Agent Examinateur bi dafay tann ay misaal ci sa code, doxal leen ci sandbox, te soppi laaj yi ci sa tontu yi.",
+    entretien: "Waxtaan bu soppeeku (Examinateur)",
+    qcm: "Laaj yu tann tontu (secoors)",
+    aucuneSoumission: "Amul liggéey bu ñu tàmbali",
+    aucuneSoumissionTexte:
+      "Yónnee sa repository GitHub ngir tàmbali seetlu bi.",
+    soumettre: "Yónnee ab devoir →",
+    preparation: "Mi ngi waajal waxtaan bi...",
+    preparationTexte:
+      "Agent Examinateur bi mi ngi doxal njëkk misaal ci sa code ci sandbox.",
+    indisponibles: "Laaj yi kenn mënu leen a jot",
+    retourSuivi: "← Dellu ci toppatoo bi",
+    entretienTermine: "Waxtaan bi jeex na",
+    reponsesVerrouillees: "Sa tontu yiñ denc nañu leen te tëj nañu leen.",
+    question: "Laaj",
+    correct: "Dëgg na",
+    revoir: "Jàngaat",
+    votreReponse: "Sa tontu:",
+    preuve: "Misaal bu doxal gi:",
+    defi: "Demal ci défi soppi code bi →",
+    minimum: "lu néew",
+    etape: "Jàllukaay",
+    adaptation: "Soppi gi:",
+    explication: "Leeralal ak say wax...",
+    choixReponse: "Tànn tontu",
+    noteEnseignant:
+      "Leeral bu gàtt ngir jàngalekat bi (du lu war; duñu ko natt ci boppam):",
+    exempleNote:
+      "Misaal: len(notes) tollu na ci 0, moo tax Python génne ZeroDivisionError",
+    reponseDefinitive:
+      "Tontu bu nekk dafay aar laaj bi ci topp.",
+    analyseExaminateur: "Examinateur bi mi ngi seet...",
+    validerContinuer: "Wóotal te dem kanam →",
+    reponsesEnregistrees: "Tontu yiñ denc nañu leen te tëj nañu leen",
+    resultat: "Natt ci laaj yi:",
+    bonnesReponses: "tontu yu jub.",
+    impossiblesModifier: "Mënoo soppi sa tontu yi.",
+    dejaSoumis:
+      "Yónnee nga sa tontu yi ba noppi. Tëj nañu leen te mënoo leen soppi.",
+    sur: "ci",
+    precedente: "← Bi jiitu",
+    enregistrement: "Mi ngi denc...",
+    validerDefinitivement: "Wóotal tontu yi",
+    suivante: "Laaj bi ci topp →",
+    retourAccueil: "← Dellu ci dal bi",
+    extraitCode: "Wàll ci sa code",
+    ligne: "rënk",
+    erreurChargement: "Mënuñu yeb laaj yi.",
+    erreurExaminateur: "Mënuñu yónnee sa tontu ci examinateur bi.",
+    erreurReponse: "Tànnal walla bindal sa tontu bala ngay wóotal.",
+    erreurChoix: "Tànnal tontu bala ngay jàll.",
+    erreurEnregistrement: "Njumte ci denc tontu yi.",
+    erreurInconnue: "Am na njumte bu kenn xamul.",
+  },
+} as const;
+
+type CleTraduction = keyof typeof traductions.fr;
+
 function renderCodeBlock(
   file: string,
   funcName: string,
   lineno: number,
   snippet: string,
-  startLineno: number
+  startLineno: number,
+  labelExtrait: string,
+  labelLigne: string
 ) {
   if (!snippet) return null;
+
   return (
     <div
       style={{
@@ -48,11 +243,12 @@ function renderCodeBlock(
           fontFamily: 'Consolas, "Courier New", monospace',
         }}
       >
-        <span>Extrait de votre code — {file}</span>
+        <span>{labelExtrait} — {file}</span>
         <span>
-          def {funcName}() · ligne {lineno}
+          def {funcName}() · {labelLigne} {lineno}
         </span>
       </div>
+
       <pre
         style={{
           margin: 0,
@@ -67,9 +263,10 @@ function renderCodeBlock(
         {snippet.split("\n").map((line, lineIdx) => {
           const lineNum = (startLineno || 1) + lineIdx;
           const isTarget = lineNum === lineno;
+
           return (
             <div
-              key={lineNum}
+              key={`${lineNum}-${lineIdx}`}
               style={{
                 display: "flex",
                 gap: "14px",
@@ -100,20 +297,25 @@ function renderCodeBlock(
 }
 
 function QuestionsPage() {
+  const { i18n } = useTranslation();
   const { submissionId: paramId } = useParams();
+
+  const langueBrute = i18n.resolvedLanguage?.split("-")[0];
+  const langue: Langue =
+    langueBrute === "en" || langueBrute === "wo" ? langueBrute : "fr";
+
+  const t = (cle: CleTraduction): string => traductions[langue][cle];
+
   const submissionId = paramId || getLastSubmissionId() || "";
 
-  // Mode par defaut : Agent Examinateur adaptatif (avec secours QCM classique)
   const [mode, setMode] = useState<"examiner" | "classic">("examiner");
 
-  // Etat Examinateur adaptatif
   const [examinerState, setExaminerState] =
     useState<ExaminerStateResponse | null>(null);
   const [examAnswer, setExamAnswer] = useState("");
   const [examNote, setExamNote] = useState("");
   const [examSending, setExamSending] = useState(false);
 
-  // Etat QCM classique de secours
   const [questions, setQuestions] = useState<QuestionPublic[]>([]);
   const [indexQuestion, setIndexQuestion] = useState(0);
   const [reponses, setReponses] = useState<Record<string, string>>({});
@@ -121,15 +323,17 @@ function QuestionsPage() {
   const [envoi, setEnvoi] = useState(false);
   const [erreur, setErreur] = useState("");
   const [verrouille, setVerrouille] = useState(false);
-  const [resultat, setResultat] = useState<AnswersSubmittedResponse | null>(
-    null
-  );
+  const [resultat, setResultat] =
+    useState<AnswersSubmittedResponse | null>(null);
 
   useEffect(() => {
     if (!submissionId) {
       setChargement(false);
       return;
     }
+
+    let cancelled = false;
+
     setLastSubmissionId(submissionId);
     setChargement(true);
     setErreur("");
@@ -140,53 +344,85 @@ function QuestionsPage() {
       startExaminer(submissionId).catch(() => null),
     ])
       .then(([subState, classicQs, exam]) => {
+        if (cancelled) return;
+
         setQuestions(classicQs);
         setIndexQuestion(0);
+
         if (exam) {
           setExaminerState(exam);
+          setMode(exam.status === "concluded" ? "examiner" : "examiner");
         } else {
           setMode("classic");
         }
+
         if (subState.answers_locked) {
           setVerrouille(true);
         }
       })
-      .catch((err) => {
+      .catch((err: unknown) => {
+        if (cancelled) return;
+
         setErreur(
-          err instanceof Error
+          err instanceof Error && err.message
             ? err.message
-            : "Impossible de charger les questions pour cette soumission."
+            : "LOAD_QUESTIONS_ERROR"
         );
       })
-      .finally(() => setChargement(false));
+      .finally(() => {
+        if (!cancelled) setChargement(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [submissionId]);
 
   const questionActuelle = questions[indexQuestion];
+  const pendingExamQ = examinerState?.pending_question || null;
+
+  function afficherErreur(message: string): string {
+    const erreursTraduites: Record<string, CleTraduction> = {
+      LOAD_QUESTIONS_ERROR: "erreurChargement",
+      EXAMINER_SUBMIT_ERROR: "erreurExaminateur",
+      ANSWER_REQUIRED: "erreurReponse",
+      CHOICE_REQUIRED: "erreurChoix",
+      SAVE_ANSWERS_ERROR: "erreurEnregistrement",
+      UNKNOWN_ERROR: "erreurInconnue",
+    };
+
+    const cle = erreursTraduites[message];
+    return cle ? t(cle) : message;
+  }
 
   async function handleExaminerSubmit() {
     if (!examinerState?.pending_question || !examAnswer.trim()) {
-      setErreur("Veuillez sélectionner ou saisir votre réponse avant de valider.");
+      setErreur("ANSWER_REQUIRED");
       return;
     }
+
     setErreur("");
     setExamSending(true);
+
     try {
       const updated = await submitExaminerAnswer(
         submissionId,
         examAnswer.trim(),
         examNote.trim()
       );
+
       setExaminerState(updated);
       setExamAnswer("");
       setExamNote("");
+
       if (updated.status === "concluded") {
         setVerrouille(true);
       }
     } catch (err) {
       setErreur(
-        err instanceof Error
+        err instanceof Error && err.message
           ? err.message
-          : "Impossible d'envoyer votre réponse à l'examinateur."
+          : "EXAMINER_SUBMIT_ERROR"
       );
     } finally {
       setExamSending(false);
@@ -195,16 +431,20 @@ function QuestionsPage() {
 
   function choisirReponse(questionId: string, valeur: string) {
     if (verrouille) return;
+
     setReponses((prev) => ({ ...prev, [questionId]: valeur }));
   }
 
   async function questionSuivante() {
     if (!questionActuelle || verrouille) return;
+
     const choixCourant = reponses[questionActuelle.question_id] || "";
+
     if (!choixCourant.trim()) {
-      setErreur("Veuillez sélectionner une réponse avant de continuer.");
+      setErreur("CHOICE_REQUIRED");
       return;
     }
+
     setErreur("");
 
     if (indexQuestion < questions.length - 1) {
@@ -213,19 +453,21 @@ function QuestionsPage() {
     }
 
     setEnvoi(true);
+
     try {
       const payload = questions.map((q) => ({
         question_id: q.question_id,
         answer: reponses[q.question_id] || "",
       }));
+
       const res = await submitAnswers(submissionId, payload);
       setResultat(res);
       setVerrouille(true);
     } catch (err) {
       setErreur(
-        err instanceof Error
+        err instanceof Error && err.message
           ? err.message
-          : "Erreur lors de l'enregistrement de vos réponses."
+          : "SAVE_ANSWERS_ERROR"
       );
     } finally {
       setEnvoi(false);
@@ -234,128 +476,125 @@ function QuestionsPage() {
 
   function questionPrecedente() {
     setErreur("");
+
     if (indexQuestion > 0) {
       setIndexQuestion(indexQuestion - 1);
     }
   }
 
-  const pendingExamQ = examinerState?.pending_question || null;
-
   return (
     <main className="questions-page">
       <div className="questions-conteneur">
-        <p className="questions-etiquette">CODECHECK · COMPRÉHENSION</p>
+        <p className="questions-etiquette">{t("etiquette")}</p>
 
-        <h1>Mini-soutenance de compréhension</h1>
+        <h1>{t("titre")}</h1>
 
-        <p className="questions-introduction">
-          L'Agent Examinateur choisit des cas réels sur votre code, les exécute
-          dans la sandbox et adapte chaque question suivante selon vos réponses.
-        </p>
+        <p className="questions-introduction">{t("introduction")}</p>
 
-        {!verrouille && examinerState && examinerState.status !== "concluded" && (
-          <div
-            style={{
-              display: "flex",
-              gap: "10px",
-              marginBottom: "18px",
-              flexWrap: "wrap",
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => {
-                setMode("examiner");
-                setErreur("");
-              }}
+        {!verrouille &&
+          examinerState &&
+          examinerState.status !== "concluded" && (
+            <div
               style={{
-                padding: "8px 14px",
-                borderRadius: "8px",
-                border:
-                  mode === "examiner"
-                    ? "1px solid var(--bleu)"
-                    : "1px solid var(--bordure)",
-                background:
-                  mode === "examiner"
-                    ? "rgba(38, 132, 255, 0.16)"
-                    : "var(--fond-secondaire)",
-                color:
-                  mode === "examiner" ? "var(--bleu-clair)" : "var(--texte)",
-                fontSize: "13px",
-                fontWeight: 600,
-                cursor: "pointer",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
+                display: "flex",
+                gap: "10px",
+                marginBottom: "18px",
+                flexWrap: "wrap",
               }}
             >
-              <Cpu size={15} />
-              Entretien adaptatif (Examinateur)
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("examiner");
+                  setErreur("");
+                }}
+                style={{
+                  padding: "8px 14px",
+                  borderRadius: "8px",
+                  border:
+                    mode === "examiner"
+                      ? "1px solid var(--bleu)"
+                      : "1px solid var(--bordure)",
+                  background:
+                    mode === "examiner"
+                      ? "rgba(38, 132, 255, 0.16)"
+                      : "var(--fond-secondaire)",
+                  color:
+                    mode === "examiner"
+                      ? "var(--bleu-clair)"
+                      : "var(--texte)",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                }}
+              >
+                <Cpu size={15} />
+                {t("entretien")}
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setMode("classic");
-                setErreur("");
-              }}
-              style={{
-                padding: "8px 14px",
-                borderRadius: "8px",
-                border:
-                  mode === "classic"
-                    ? "1px solid var(--bleu)"
-                    : "1px solid var(--bordure)",
-                background:
-                  mode === "classic"
-                    ? "rgba(38, 132, 255, 0.16)"
-                    : "var(--fond-secondaire)",
-                color:
-                  mode === "classic" ? "var(--bleu-clair)" : "var(--texte)",
-                fontSize: "13px",
-                fontWeight: 600,
-                cursor: "pointer",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: "6px",
-              }}
-            >
-              <ListChecks size={15} />
-              QCM classique (secours)
-            </button>
-          </div>
-        )}
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("classic");
+                  setErreur("");
+                }}
+                style={{
+                  padding: "8px 14px",
+                  borderRadius: "8px",
+                  border:
+                    mode === "classic"
+                      ? "1px solid var(--bleu)"
+                      : "1px solid var(--bordure)",
+                  background:
+                    mode === "classic"
+                      ? "rgba(38, 132, 255, 0.16)"
+                      : "var(--fond-secondaire)",
+                  color:
+                    mode === "classic"
+                      ? "var(--bleu-clair)"
+                      : "var(--texte)",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                }}
+              >
+                <ListChecks size={15} />
+                {t("qcm")}
+              </button>
+            </div>
+          )}
 
         {!submissionId ? (
           <section className="questions-carte">
-            <h2>Aucune soumission active</h2>
-            <p className="questions-aide">
-              Soumettez d'abord votre dépôt GitHub pour lancer la vérification.
-            </p>
+            <h2>{t("aucuneSoumission")}</h2>
+            <p className="questions-aide">{t("aucuneSoumissionTexte")}</p>
             <Link
               to="/#soumission"
               className="questions-bouton-principal"
               style={{ textDecoration: "none", display: "inline-block" }}
             >
-              Soumettre un TP →
+              {t("soumettre")}
             </Link>
           </section>
         ) : chargement ? (
           <section className="questions-carte">
-            <h2>Préparation de l'entretien...</h2>
-            <p className="questions-aide">
-              L'Agent Examinateur exécute un premier cas sur votre code dans la
-              sandbox.
-            </p>
+            <h2>{t("preparation")}</h2>
+            <p className="questions-aide">{t("preparationTexte")}</p>
           </section>
         ) : erreur && !pendingExamQ && questions.length === 0 ? (
           <section className="questions-carte">
-            <h2>Questions indisponibles</h2>
+            <h2>{t("indisponibles")}</h2>
             <p className="questions-aide" style={{ color: "#f87171" }}>
-              {erreur}
+              {afficherErreur(erreur)}
             </p>
             <Link to={`/suivi/${submissionId}`} className="questions-lien-defi">
-              ← Retourner au suivi de l'analyse
+              {t("retourSuivi")}
             </Link>
           </section>
         ) : mode === "examiner" && examinerState ? (
@@ -365,8 +604,10 @@ function QuestionsPage() {
                 <Check size={28} strokeWidth={2.5} />
               </div>
 
-              <h2>Entretien adaptatif terminé</h2>
-              <p>{examinerState.bilan || "Vos réponses sont enregistrées et verrouillées."}</p>
+              <h2>{t("entretienTermine")}</h2>
+              <p>
+                {examinerState.bilan || t("reponsesVerrouillees")}
+              </p>
 
               {examinerState.history.length > 0 && (
                 <div className="questions-resume">
@@ -381,9 +622,11 @@ function QuestionsPage() {
                         }}
                       >
                         <strong>
-                          Question {idx + 1} — <code>{item.function}()</code>{" "}
-                          (ligne {item.lineno})
+                          {t("question")} {idx + 1} —{" "}
+                          <code>{item.function}()</code>{" "}
+                          ({t("ligne")} {item.lineno})
                         </strong>
+
                         {item.is_correct !== null &&
                           item.is_correct !== undefined && (
                             <span
@@ -393,28 +636,32 @@ function QuestionsPage() {
                                 gap: "4px",
                                 fontSize: "12px",
                                 fontWeight: 600,
-                                color: item.is_correct ? "#4ade80" : "#f87171",
+                                color: item.is_correct
+                                  ? "#4ade80"
+                                  : "#f87171",
                               }}
                             >
                               {item.is_correct ? (
                                 <>
-                                  <Check size={14} /> Correct
+                                  <Check size={14} /> {t("correct")}
                                 </>
                               ) : (
                                 <>
-                                  <X size={14} /> À revoir
+                                  <X size={14} /> {t("revoir")}
                                 </>
                               )}
                             </span>
                           )}
                       </div>
+
                       <p>{item.question}</p>
+
                       <p>
-                        Votre réponse : <code>{item.given}</code>
+                        {t("votreReponse")} <code>{item.given}</code>
                         {item.evidence ? (
                           <>
                             {" "}
-                            · Preuve d'exécution : <code>{item.evidence}</code>
+                            · {t("preuve")} <code>{item.evidence}</code>
                           </>
                         ) : null}
                       </p>
@@ -428,7 +675,7 @@ function QuestionsPage() {
                 className="questions-bouton-principal"
                 style={{ textDecoration: "none", display: "inline-block" }}
               >
-                Passer au défi de modification →
+                {t("defi")}
               </Link>
             </section>
           ) : pendingExamQ ? (
@@ -436,10 +683,12 @@ function QuestionsPage() {
               <div className="questions-progression">
                 <div className="questions-progression-texte">
                   <span>
-                    Question {examinerState.questions_answered + 1} (minimum{" "}
-                    {examinerState.min_questions}) · Étape{" "}
-                    {examinerState.step_count}/{examinerState.max_steps}
+                    {t("question")} {examinerState.questions_answered + 1} (
+                    {t("minimum")} {examinerState.min_questions}) ·{" "}
+                    {t("etape")} {examinerState.step_count}/
+                    {examinerState.max_steps}
                   </span>
+
                   <span>
                     {Math.min(
                       100,
@@ -452,6 +701,7 @@ function QuestionsPage() {
                     %
                   </span>
                 </div>
+
                 <div className="questions-barre">
                   <div
                     className="questions-barre-remplie"
@@ -469,8 +719,9 @@ function QuestionsPage() {
 
               <section className="questions-carte">
                 <span className="questions-numero">
-                  Examinateur · {pendingExamQ.file} → {pendingExamQ.function}()
-                  (ligne {pendingExamQ.lineno})
+                  Examinateur · {pendingExamQ.file} →{" "}
+                  {pendingExamQ.function}() ({t("ligne")}{" "}
+                  {pendingExamQ.lineno})
                 </span>
 
                 {pendingExamQ.reason && (
@@ -481,7 +732,7 @@ function QuestionsPage() {
                       color: "var(--bleu-clair)",
                     }}
                   >
-                    <strong>Adaptation :</strong> {pendingExamQ.reason}
+                    <strong>{t("adaptation")}</strong> {pendingExamQ.reason}
                   </p>
                 )}
 
@@ -490,15 +741,18 @@ function QuestionsPage() {
                   pendingExamQ.function,
                   pendingExamQ.lineno,
                   pendingExamQ.code_snippet,
-                  pendingExamQ.start_lineno
+                  pendingExamQ.start_lineno,
+                  t("extraitCode"),
+                  t("ligne")
                 )}
 
                 <h2>{pendingExamQ.question}</h2>
 
-                {pendingExamQ.free_text || pendingExamQ.choices.length === 0 ? (
+                {pendingExamQ.free_text ||
+                pendingExamQ.choices.length === 0 ? (
                   <textarea
                     rows={4}
-                    placeholder="Expliquez avec vos propres mots..."
+                    placeholder={t("explication")}
                     value={examAnswer}
                     onChange={(e) => setExamAnswer(e.target.value)}
                     style={{
@@ -515,7 +769,7 @@ function QuestionsPage() {
                 ) : (
                   <div
                     role="radiogroup"
-                    aria-label="Choix de réponse"
+                    aria-label={t("choixReponse")}
                     style={{
                       display: "flex",
                       flexDirection: "column",
@@ -525,6 +779,7 @@ function QuestionsPage() {
                   >
                     {pendingExamQ.choices.map((choice, idx) => {
                       const selected = examAnswer === choice;
+
                       return (
                         <label
                           key={`${pendingExamQ.id}-${idx}`}
@@ -570,13 +825,13 @@ function QuestionsPage() {
                       marginBottom: "6px",
                     }}
                   >
-                    Explication courte pour l'enseignant (optionnel, transmise
-                    sans notation automatique) :
+                    {t("noteEnseignant")}
                   </label>
+
                   <input
                     id="exam-note"
                     type="text"
-                    placeholder="Ex. : Car len(notes) vaut 0 donc Python lève ZeroDivisionError"
+                    placeholder={t("exempleNote")}
                     value={examNote}
                     onChange={(e) => setExamNote(e.target.value)}
                     style={{
@@ -599,7 +854,7 @@ function QuestionsPage() {
                       marginBottom: "12px",
                     }}
                   >
-                    {erreur}
+                    {afficherErreur(erreur)}
                   </p>
                 )}
 
@@ -610,8 +865,9 @@ function QuestionsPage() {
                       color: "var(--texte-secondaire)",
                     }}
                   >
-                    Chaque réponse est définitive et guide la question suivante.
+                    {t("reponseDefinitive")}
                   </span>
+
                   <button
                     type="button"
                     className="questions-bouton-principal"
@@ -625,10 +881,10 @@ function QuestionsPage() {
                   >
                     {examSending ? (
                       <>
-                        <Loader2 size={15} /> L'examinateur analyse...
+                        <Loader2 size={15} /> {t("analyseExaminateur")}
                       </>
                     ) : (
-                      "Valider et continuer →"
+                      t("validerContinuer")
                     )}
                   </button>
                 </div>
@@ -641,21 +897,18 @@ function QuestionsPage() {
               <Check size={28} strokeWidth={2.5} />
             </div>
 
-            <h2>Réponses enregistrées et verrouillées</h2>
+            <h2>{t("reponsesEnregistrees")}</h2>
 
             {resultat ? (
               <p>
-                Résultat sur les questions de compréhension :{" "}
+                {t("resultat")}{" "}
                 <strong>
                   {resultat.correct} / {resultat.total}
                 </strong>{" "}
-                bonne(s) réponse(s). Vos réponses ne peuvent plus être modifiées.
+                {t("bonnesReponses")} {t("impossiblesModifier")}
               </p>
             ) : (
-              <p>
-                Vous avez déjà soumis vos réponses pour cette évaluation. Elles
-                sont verrouillées et ne peuvent plus être modifiées.
-              </p>
+              <p>{t("dejaSoumis")}</p>
             )}
 
             <Link
@@ -663,7 +916,7 @@ function QuestionsPage() {
               className="questions-bouton-principal"
               style={{ textDecoration: "none", display: "inline-block" }}
             >
-              Passer au défi de modification →
+              {t("defi")}
             </Link>
           </section>
         ) : questionActuelle ? (
@@ -671,17 +924,25 @@ function QuestionsPage() {
             <div className="questions-progression">
               <div className="questions-progression-texte">
                 <span>
-                  Question {indexQuestion + 1} sur {questions.length}
+                  {t("question")} {indexQuestion + 1} {t("sur")}{" "}
+                  {questions.length}
                 </span>
+
                 <span>
-                  {Math.round(((indexQuestion + 1) / questions.length) * 100)}%
+                  {Math.round(
+                    ((indexQuestion + 1) / questions.length) * 100
+                  )}
+                  %
                 </span>
               </div>
+
               <div className="questions-barre">
                 <div
                   className="questions-barre-remplie"
                   style={{
-                    width: `${((indexQuestion + 1) / questions.length) * 100}%`,
+                    width: `${
+                      ((indexQuestion + 1) / questions.length) * 100
+                    }%`,
                   }}
                 />
               </div>
@@ -689,8 +950,9 @@ function QuestionsPage() {
 
             <section className="questions-carte">
               <span className="questions-numero">
-                Question {indexQuestion + 1} · {questionActuelle.target.file} →{" "}
-                {questionActuelle.target.function}() (ligne{" "}
+                {t("question")} {indexQuestion + 1} ·{" "}
+                {questionActuelle.target.file} →{" "}
+                {questionActuelle.target.function}() ({t("ligne")}{" "}
                 {questionActuelle.target.lineno})
               </span>
 
@@ -699,14 +961,16 @@ function QuestionsPage() {
                 questionActuelle.target.function,
                 questionActuelle.target.lineno,
                 questionActuelle.code_snippet || "",
-                questionActuelle.start_lineno || 1
+                questionActuelle.start_lineno || 1,
+                t("extraitCode"),
+                t("ligne")
               )}
 
               <h2>{questionActuelle.text}</h2>
 
               <div
                 role="radiogroup"
-                aria-label="Choix de réponse"
+                aria-label={t("choixReponse")}
                 style={{
                   display: "flex",
                   flexDirection: "column",
@@ -717,6 +981,7 @@ function QuestionsPage() {
                 {questionActuelle.choices.map((choice, idx) => {
                   const selected =
                     reponses[questionActuelle.question_id] === choice;
+
                   return (
                     <label
                       key={`${questionActuelle.question_id}-${idx}`}
@@ -744,7 +1009,10 @@ function QuestionsPage() {
                         value={choice}
                         checked={selected}
                         onChange={() =>
-                          choisirReponse(questionActuelle.question_id, choice)
+                          choisirReponse(
+                            questionActuelle.question_id,
+                            choice
+                          )
                         }
                       />
                       <code>{choice}</code>
@@ -754,8 +1022,14 @@ function QuestionsPage() {
               </div>
 
               {erreur && (
-                <p style={{ color: "#f87171", fontSize: "14px", marginBottom: "12px" }}>
-                  {erreur}
+                <p
+                  style={{
+                    color: "#f87171",
+                    fontSize: "14px",
+                    marginBottom: "12px",
+                  }}
+                >
+                  {afficherErreur(erreur)}
                 </p>
               )}
 
@@ -766,7 +1040,7 @@ function QuestionsPage() {
                   onClick={questionPrecedente}
                   disabled={indexQuestion === 0 || envoi}
                 >
-                  ← Précédente
+                  {t("precedente")}
                 </button>
 
                 <button
@@ -776,10 +1050,10 @@ function QuestionsPage() {
                   disabled={envoi}
                 >
                   {envoi
-                    ? "Enregistrement..."
+                    ? t("enregistrement")
                     : indexQuestion === questions.length - 1
-                      ? "Valider définitivement"
-                      : "Question suivante →"}
+                      ? t("validerDefinitivement")
+                      : t("suivante")}
                 </button>
               </div>
             </section>
@@ -787,7 +1061,7 @@ function QuestionsPage() {
         ) : null}
 
         <Link to="/" className="questions-retour">
-          ← Retour à l'accueil
+          {t("retourAccueil")}
         </Link>
       </div>
     </main>

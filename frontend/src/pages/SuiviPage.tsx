@@ -1,15 +1,201 @@
+
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { AlertTriangle, Check, CheckCircle2, Info, RefreshCw } from "lucide-react";
-import { getLastSubmissionId, getSubmission, setLastSubmissionId } from "../api/client";
+import { useTranslation } from "react-i18next";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Info,
+  RefreshCw,
+} from "lucide-react";
+import {
+  getLastSubmissionId,
+  getSubmission,
+  setLastSubmissionId,
+} from "../api/client";
 import type { SubmissionStateResponse } from "../types/api";
 import "./SuiviPage.css";
 
+type Langue = "fr" | "en" | "wo";
+
+const traductions = {
+  fr: {
+    etiquette: "CODECHECK",
+    titre: "Suivi de l'analyse",
+    introduction:
+      "Consultez en temps réel les étapes de traitement de votre travail de programmation.",
+    aucuneSoumission: "Aucune soumission sélectionnée",
+    descriptionAucuneSoumission:
+      "Soumettez d'abord votre dépôt GitHub depuis la page d'accueil pour suivre son analyse.",
+    soumettreTP: "Soumettre un TP",
+    chargement: "Chargement...",
+    analyseTerminee: "Analyse terminée — Prêt !",
+    analyseInterrompue: "Analyse interrompue",
+    analyseEnCours: "Analyse AST et préparation des questions...",
+    testsEnCours: "Exécution des tests en cours...",
+    fileAttente: "Soumission en file d'attente...",
+    inaccessible: "Le dépôt est inaccessible ou le code n'a pas pu être exécuté.",
+    testsPublics: "Tests publics",
+    passerQuestions: "Passez aux questions de compréhension.",
+    traitementEnCours:
+      "Votre travail est en cours de traitement. Cette page se met à jour automatiquement.",
+    pret: "Prêt",
+    echec: "Échec",
+    enCours: "En cours",
+    progression: "Progression",
+    etapesSurQuatre: (n: number) => `${n} étape${n > 1 ? "s" : ""} sur 4`,
+    progressionAnalyse: "Progression de l'analyse",
+    etapesAnalyse: "Étapes de l'analyse",
+    soumissionTP: "Soumission du TP",
+    depotRecu: (nom: string, id: string) =>
+      `Dépôt reçu pour ${nom} (${id}).`,
+    transmissionDepot: "Transmission de votre dépôt GitHub.",
+    executionTests: "Exécution des tests en sandbox",
+    testsTermines: (passes: number, total: number) =>
+      `Tests publics terminés : ${passes} / ${total} réussis.`,
+    echecTests: "Échec lors de l'exécution des tests.",
+    clonageTests:
+      "Clonage du dépôt et exécution isolée des tests publics.",
+    analyseQuestions: "Analyse AST et questions de compréhension",
+    questionsGenerees: "3 questions ciblées générées à partir de votre code.",
+    analyseStatique: "Analyse statique AST et calcul des réponses de référence.",
+    pretEvaluation: "Prêt pour l'évaluation",
+    accesEvaluation:
+      "Vous pouvez maintenant répondre aux questions puis réaliser le défi.",
+    accesQuestionsDefi:
+      "Accès aux questions, au défi pratique et au rapport final.",
+    etapeTerminee: "Étape terminée",
+    etapeEnCours: "Étape en cours",
+    etapeEnAttente: "Étape en attente",
+    termine: "Terminé",
+    retourAccueil: "← Retour à l'accueil",
+    accederQuestions: "Accéder aux questions →",
+    autreDepot: "Soumettre un autre dépôt",
+    retourErreur: "Impossible de récupérer l'état de la soumission.",
+  },
+  en: {
+    etiquette: "CODECHECK",
+    titre: "Analysis progress",
+    introduction:
+      "Follow the processing stages of your programming assignment in real time.",
+    aucuneSoumission: "No submission selected",
+    descriptionAucuneSoumission:
+      "First submit your GitHub repository from the home page to track its analysis.",
+    soumettreTP: "Submit an assignment",
+    chargement: "Loading...",
+    analyseTerminee: "Analysis complete — Ready!",
+    analyseInterrompue: "Analysis interrupted",
+    analyseEnCours: "AST analysis and question preparation...",
+    testsEnCours: "Running tests...",
+    fileAttente: "Submission queued...",
+    inaccessible: "The repository is inaccessible or the code could not be executed.",
+    testsPublics: "Public tests",
+    passerQuestions: "Continue to the comprehension questions.",
+    traitementEnCours:
+      "Your work is being processed. This page updates automatically.",
+    pret: "Ready",
+    echec: "Failed",
+    enCours: "In progress",
+    progression: "Progress",
+    etapesSurQuatre: (n: number) => `${n} of 4 steps`,
+    progressionAnalyse: "Analysis progress",
+    etapesAnalyse: "Analysis steps",
+    soumissionTP: "Assignment submission",
+    depotRecu: (nom: string, id: string) =>
+      `Repository received for ${nom} (${id}).`,
+    transmissionDepot: "Submitting your GitHub repository.",
+    executionTests: "Running tests in the sandbox",
+    testsTermines: (passes: number, total: number) =>
+      `Public tests completed: ${passes} / ${total} passed.`,
+    echecTests: "An error occurred while running the tests.",
+    clonageTests:
+      "Cloning the repository and running public tests in isolation.",
+    analyseQuestions: "AST analysis and comprehension questions",
+    questionsGenerees: "3 targeted questions generated from your code.",
+    analyseStatique: "AST static analysis and calculation of reference answers.",
+    pretEvaluation: "Ready for evaluation",
+    accesEvaluation:
+      "You can now answer the questions and complete the challenge.",
+    accesQuestionsDefi:
+      "Access the questions, practical challenge, and final report.",
+    etapeTerminee: "Step completed",
+    etapeEnCours: "Step in progress",
+    etapeEnAttente: "Step pending",
+    termine: "Completed",
+    retourAccueil: "← Back to home",
+    accederQuestions: "Go to questions →",
+    autreDepot: "Submit another repository",
+    retourErreur: "Unable to retrieve the submission status.",
+  },
+  wo: {
+    etiquette: "CODECHECK",
+    titre: "Toppatoo ci liggéey bi",
+    introduction:
+      "Xool ci waxtu wi ni sa liggéeyu programasyon di jaar.",
+    aucuneSoumission: "Amul benn liggéey buñu tann",
+    descriptionAucuneSoumission:
+      "Yónnee sa repository GitHub ci xët bu njëkk ngir toppatoo ko.",
+    soumettreTP: "Yónnee ab devoir",
+    chargement: "Mi ngi yeb...",
+    analyseTerminee: "Toppatoo bi jeex na — Pare na!",
+    analyseInterrompue: "Toppatoo bi taxaw na",
+    analyseEnCours: "Toppatoo AST ak waajal laaj yi...",
+    testsEnCours: "Test yi dañuy dox...",
+    fileAttente: "Sa liggéey mi ngi ci wet...",
+    inaccessible: "Mënuloo jot ci repository bi walla code bi mënul dox.",
+    testsPublics: "Test yi ñépp mën a gis",
+    passerQuestions: "Demal ci laaj yi.",
+    traitementEnCours:
+      "Sa liggéey mi ngi ci toppatoo. Xët wi dafay yeesal boppam.",
+    pret: "Pare na",
+    echec: "Laaj na",
+    enCours: "Mi ngi dox",
+    progression: "Jàllukaay yi",
+    etapesSurQuatre: (n: number) => `${n} ci 4 jàllukaay`,
+    progressionAnalyse: "Jàllukaayu toppatoo bi",
+    etapesAnalyse: "Jàllukaayi toppatoo bi",
+    soumissionTP: "Yónnee devoir bi",
+    depotRecu: (nom: string, id: string) =>
+      `Repository bi jot na ci ${nom} (${id}).`,
+    transmissionDepot: "Yónnee sa repository GitHub.",
+    executionTests: "Doxal test yi ci sandbox",
+    testsTermines: (passes: number, total: number) =>
+      `Test yi jeex nañu: ${passes} / ${total} antu nañu.`,
+    echecTests: "Am na njumte ci doxal test yi.",
+    clonageTests: "Dugal repository bi te doxal test yi ci kawara.",
+    analyseQuestions: "Toppatoo AST ak laaj yi",
+    questionsGenerees: "3 laaj yu aju ci sa code lañu defar.",
+    analyseStatique: "Toppatoo AST ak waajal tontu yi.",
+    pretEvaluation: "Pare nañu ngir natt",
+    accesEvaluation:
+      "Mën nga tontu laaj yi te def défi bi léegi.",
+    accesQuestionsDefi:
+      "Jot ci laaj yi, défi bi ak rapport bu mujj bi.",
+    etapeTerminee: "Jàllukaay bi jeex na",
+    etapeEnCours: "Jàllukaay bi mi ngi dox",
+    etapeEnAttente: "Jàllukaay bi mi ngi xaar",
+    termine: "Jeex na",
+    retourAccueil: "← Dellu ci dal bi",
+    accederQuestions: "Demal ci laaj yi →",
+    autreDepot: "Yónnee beneen repository",
+    retourErreur: "Mënuloo jot ci xaalisu liggéey bi.",
+  },
+} as const;
+
 function SuiviPage() {
+  const { i18n } = useTranslation();
   const { submissionId: paramId } = useParams();
+
+  const langueBrute = i18n.resolvedLanguage?.split("-")[0];
+  const langue: Langue =
+    langueBrute === "en" || langueBrute === "wo" ? langueBrute : "fr";
+
+  const t = traductions[langue];
   const submissionId = paramId || getLastSubmissionId() || "";
 
-  const [submission, setSubmission] = useState<SubmissionStateResponse | null>(null);
+  const [submission, setSubmission] =
+    useState<SubmissionStateResponse | null>(null);
   const [erreur, setErreur] = useState("");
   const [chargement, setChargement] = useState(Boolean(submissionId));
 
@@ -18,6 +204,7 @@ function SuiviPage() {
       setChargement(false);
       return;
     }
+
     setLastSubmissionId(submissionId);
 
     let cancelled = false;
@@ -26,7 +213,9 @@ function SuiviPage() {
     async function poll() {
       try {
         const data = await getSubmission(submissionId);
+
         if (cancelled) return;
+
         setSubmission(data);
         setErreur("");
         setChargement(false);
@@ -36,21 +225,26 @@ function SuiviPage() {
         }
       } catch (err) {
         if (cancelled) return;
+
         setErreur(
-          err instanceof Error
+          err instanceof Error && err.message
             ? err.message
-            : "Impossible de récupérer l'état de la soumission."
+            : t.retourErreur
         );
         setChargement(false);
       }
     }
 
-    poll();
+    void poll();
+
     return () => {
       cancelled = true;
-      if (timer) window.clearTimeout(timer);
+
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
     };
-  }, [submissionId]);
+  }, [submissionId, t.retourErreur]);
 
   const status = submission?.status;
 
@@ -81,21 +275,24 @@ function SuiviPage() {
   const etapes = [
     {
       numero: 1,
-      titre: "Soumission du TP",
+      titre: t.soumissionTP,
       description: submission
-        ? `Dépôt reçu pour ${submission.student_name} (${submission.assignment_id}).`
-        : "Transmission de votre dépôt GitHub.",
+        ? t.depotRecu(submission.student_name, submission.assignment_id)
+        : t.transmissionDepot,
       statut: submission ? "termine" : "en_attente",
     },
     {
       numero: 2,
-      titre: "Exécution des tests en sandbox",
+      titre: t.executionTests,
       description:
         status === "ready" || status === "analyzing"
-          ? `Tests publics terminés : ${submission?.tests_passed ?? 0} / ${submission?.tests_total ?? 0} réussis.`
+          ? t.testsTermines(
+              submission?.tests_passed ?? 0,
+              submission?.tests_total ?? 0
+            )
           : status === "failed"
-            ? submission?.error || "Échec lors de l'exécution des tests."
-            : "Clonage du dépôt et exécution isolée des tests publics.",
+            ? submission?.error || t.echecTests
+            : t.clonageTests,
       statut:
         status === "analyzing" || status === "ready"
           ? "termine"
@@ -105,11 +302,11 @@ function SuiviPage() {
     },
     {
       numero: 3,
-      titre: "Analyse AST & Questions de compréhension",
+      titre: t.analyseQuestions,
       description:
         status === "ready"
-          ? "3 questions ciblées générées à partir de votre code."
-          : "Analyse statique AST et calcul des réponses de référence.",
+          ? t.questionsGenerees
+          : t.analyseStatique,
       statut:
         status === "ready"
           ? "termine"
@@ -119,39 +316,64 @@ function SuiviPage() {
     },
     {
       numero: 4,
-      titre: "Prêt pour l'évaluation",
+      titre: t.pretEvaluation,
       description:
         status === "ready"
-          ? "Vous pouvez maintenant répondre aux questions puis réaliser le défi."
-          : "Accès aux questions, au défi pratique et au rapport final.",
+          ? t.accesEvaluation
+          : t.accesQuestionsDefi,
       statut: status === "ready" ? "termine" : "en_attente",
     },
   ];
 
+  const titreStatut = chargement
+    ? t.chargement
+    : status === "ready"
+      ? t.analyseTerminee
+      : status === "failed"
+        ? t.analyseInterrompue
+        : status === "analyzing"
+          ? t.analyseEnCours
+          : status === "testing"
+            ? t.testsEnCours
+            : t.fileAttente;
+
+  const descriptionStatut = erreur
+    ? erreur
+    : status === "failed"
+      ? submission?.error || t.inaccessible
+      : status === "ready"
+        ? `${t.testsPublics} : ${submission?.tests_passed ?? 0}/${submission?.tests_total ?? 0}. ${t.passerQuestions}`
+        : t.traitementEnCours;
+
+  const badgeStatut =
+    status === "ready"
+      ? t.pret
+      : status === "failed"
+        ? t.echec
+        : t.enCours;
+
   return (
     <main className="suivi-page">
       <div className="suivi-conteneur">
-        <p className="suivi-etiquette">CODECHECK</p>
+        <p className="suivi-etiquette">{t.etiquette}</p>
 
-        <h1>Suivi de l'analyse</h1>
+        <h1>{t.titre}</h1>
 
-        <p className="suivi-introduction">
-          Consultez en temps réel les étapes de traitement de votre travail de programmation.
-        </p>
+        <p className="suivi-introduction">{t.introduction}</p>
 
         {!submissionId ? (
           <section className="suivi-statut">
             <div className="suivi-statut-icone">
               <Info size={24} strokeWidth={1.8} />
             </div>
+
             <div>
-              <h2>Aucune soumission sélectionnée</h2>
-              <p>
-                Soumettez d'abord votre dépôt GitHub depuis la page d'accueil pour suivre son analyse.
-              </p>
+              <h2>{t.aucuneSoumission}</h2>
+              <p>{t.descriptionAucuneSoumission}</p>
             </div>
+
             <Link to="/#soumission" className="suivi-bouton-principal">
-              Soumettre un TP
+              {t.soumettreTP}
             </Link>
           </section>
         ) : (
@@ -168,50 +390,23 @@ function SuiviPage() {
               </div>
 
               <div>
-                <h2>
-                  {chargement
-                    ? "Chargement..."
-                    : status === "ready"
-                      ? "Analyse terminée — Prêt !"
-                      : status === "failed"
-                        ? "Analyse interrompue"
-                        : status === "analyzing"
-                          ? "Analyse AST et préparation des questions..."
-                          : status === "testing"
-                            ? "Exécution des tests en cours..."
-                            : "Soumission en file d'attente..."}
-                </h2>
-                <p>
-                  {erreur
-                    ? erreur
-                    : status === "failed"
-                      ? submission?.error ||
-                        "Le dépôt est inaccessible ou le code n'a pas pu être exécuté."
-                      : status === "ready"
-                        ? `Tests publics : ${submission?.tests_passed}/${submission?.tests_total}. Passez aux questions de compréhension.`
-                        : "Votre travail est en cours de traitement. Cette page se met à jour automatiquement."}
-                </p>
+                <h2>{titreStatut}</h2>
+                <p>{descriptionStatut}</p>
               </div>
 
-              <span className="suivi-badge">
-                {status === "ready"
-                  ? "Prêt"
-                  : status === "failed"
-                    ? "Échec"
-                    : "En cours"}
-              </span>
+              <span className="suivi-badge">{badgeStatut}</span>
             </section>
 
             <section className="suivi-progression">
               <div className="suivi-progression-titre">
-                <h2>Progression</h2>
-                <span>{stepsDoneCount} étapes sur 4</span>
+                <h2>{t.progression}</h2>
+                <span>{t.etapesSurQuatre(stepsDoneCount)}</span>
               </div>
 
               <div
                 className="suivi-barre"
                 role="progressbar"
-                aria-label="Progression de l'analyse"
+                aria-label={t.progressionAnalyse}
                 aria-valuemin={0}
                 aria-valuemax={100}
                 aria-valuenow={progressPct}
@@ -224,7 +419,7 @@ function SuiviPage() {
             </section>
 
             <section className="suivi-etapes">
-              <h2>Étapes de l'analyse</h2>
+              <h2>{t.etapesAnalyse}</h2>
 
               {etapes.map((etape) => (
                 <div className="suivi-etape" key={etape.numero}>
@@ -232,10 +427,10 @@ function SuiviPage() {
                     className={`suivi-numero ${etape.statut}`}
                     aria-label={
                       etape.statut === "termine"
-                        ? "Étape terminée"
+                        ? t.etapeTerminee
                         : etape.statut === "en_cours"
-                          ? "Étape en cours"
-                          : "Étape en attente"
+                          ? t.etapeEnCours
+                          : t.etapeEnAttente
                     }
                   >
                     {etape.statut === "termine" ? (
@@ -252,10 +447,10 @@ function SuiviPage() {
 
                   <span className={`suivi-etape-badge ${etape.statut}`}>
                     {etape.statut === "termine"
-                      ? "Terminé"
+                      ? t.termine
                       : etape.statut === "en_cours"
-                        ? "En cours"
-                        : "En attente"}
+                        ? t.enCours
+                        : t.etapeEnAttente}
                   </span>
                 </div>
               ))}
@@ -263,7 +458,7 @@ function SuiviPage() {
 
             <div className="suivi-actions">
               <Link to="/" className="suivi-bouton-secondaire">
-                ← Retour à l'accueil
+                {t.retourAccueil}
               </Link>
 
               {status === "ready" ? (
@@ -271,14 +466,14 @@ function SuiviPage() {
                   to={`/questions/${submissionId}`}
                   className="suivi-bouton-principal"
                 >
-                  Accéder aux questions →
+                  {t.accederQuestions}
                 </Link>
               ) : (
                 <Link
                   to="/#soumission"
                   className="suivi-bouton-secondaire"
                 >
-                  Soumettre un autre dépôt
+                  {t.autreDepot}
                 </Link>
               )}
             </div>

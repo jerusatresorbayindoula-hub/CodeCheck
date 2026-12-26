@@ -1,5 +1,7 @@
+
 import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
+import { useTranslation } from "react-i18next";
 import {
   Activity,
   AlertTriangle,
@@ -17,6 +19,7 @@ import {
   Plus,
   Share2,
 } from "lucide-react";
+
 import {
   getClassAnalytics,
   listAssignments,
@@ -31,9 +34,263 @@ import type {
 } from "../types/api";
 import "./EnseignantPage.css";
 
-function formatDate(iso: string): string {
+type Langue = "fr" | "en" | "wo";
+
+const traductions = {
+  fr: {
+    titre: "Espace enseignant",
+    etiquette: "CODECHECK · ESPACE PÉDAGOGIQUE",
+    introduction:
+      "Consultez les travaux soumis dans vos classes, inspectez le code cloné des étudiants, même en cas d'échec d'exécution, et validez les décisions finales.",
+    connexion: "Connexion enseignant",
+    inscription: "Créer un compte enseignant",
+    accesClasses:
+      "Chaque enseignant accède uniquement aux TP et soumissions de ses propres classes.",
+    creerCompte: "Créer un compte →",
+    dejaInscrit: "← Déjà inscrit ? Connexion",
+    nom: "Nom complet",
+    exempleNom: "Ex. : Prof. Ndiaye",
+    codeInvitation: "Code d'invitation enseignant",
+    invitationPlaceholder: "Code fourni par l'établissement",
+    codeClasse: "Code de classe (ex. L3GL-ISI)",
+    classePlaceholder: "Ex. : M1GL-ISI",
+    email: "Email",
+    motDePasse: "Mot de passe",
+    connexionEnCours: "Connexion...",
+    seConnecter: "Se connecter à l'espace enseignant",
+    creerMonCompte: "Créer mon compte enseignant",
+    bienvenue: "Bienvenue",
+    classesGerees: "Classes gérées",
+    messageBienvenue:
+      "Retrouvez ici les soumissions et rapports de vos étudiants.",
+    deconnexion: "Déconnexion",
+    travaux: "Travaux soumis",
+    dansClasses: "Dans vos classes",
+    analyses: "Analyses en cours",
+    fileSandbox: "En file ou sandbox",
+    rapports: "Rapports disponibles",
+    validation: "Prêts pour validation",
+    dernieresSoumissions: "Dernières soumissions",
+    descriptionSoumissions:
+      "Filtrez par TP, ouvrez un rapport ou inspectez directement le code cloné de chaque étudiant.",
+    tousTps: "Tous mes TP",
+    actualisation: "Actualisation...",
+    rendu: "rendu(s)",
+    lienCopie: "Lien étudiant copié",
+    partager: "Partager le lien",
+    imageDocker: "Image Docker du TP :",
+    buildEnCours: "Build en cours...",
+    imagePrete: "Image prête",
+    echecBuild: "Échec du build",
+    vueClasse: "Vue de classe — Cas les plus souvent ratés",
+    moyenne: "Moyenne",
+    orauxConseilles: "oral(aux) conseillé(s)",
+    echec: "échec(s)",
+    etudiant: "Étudiant",
+    tpClasse: "TP / Classe",
+    date: "Date",
+    tests: "Tests",
+    score: "Score",
+    statutSignal: "Statut / Signal",
+    actions: "Actions",
+    aucuneSoumission: "Aucune soumission à afficher",
+    travauxApparaitront:
+      "Les travaux soumis par vos étudiants apparaîtront ici automatiquement.",
+    echecExecution: "Échec d'exécution",
+    ecartComprehension: "Écart de compréhension",
+    inspecter: "Inspecter le code",
+    inspecterTitre: "Inspecter manuellement le code cloné",
+    rapport: "Rapport",
+    accesRapide: "Accès rapide",
+    creerTp: "Créer un TP",
+    creerTpDescription:
+      "Préparez un nouvel exercice et ses dépendances Docker.",
+    suivreAnalyse: "Suivre une analyse",
+    suivreDescription: "Consultez la dernière analyse en cours.",
+    dernierRapport: "Dernier rapport",
+    rapportDescription: "Ouvrez le dernier rapport consulté.",
+    retour: "← Retour à l'accueil",
+    erreurSoumissions: "Impossible de charger les soumissions.",
+    erreurAuthentification: "Échec de l'authentification.",
+    statutQueued: "En attente",
+    statutTesting: "Tests en cours",
+    statutAnalyzing: "Analyse en cours",
+    statutReady: "Terminé",
+    statutFailed: "Échec",
+    statutUnknown: "Statut inconnu",
+  },
+  en: {
+    titre: "Teacher dashboard",
+    etiquette: "CODECHECK · TEACHER DASHBOARD",
+    introduction:
+      "Review assignments submitted by your classes, inspect students' cloned code even when execution fails, and validate final decisions.",
+    connexion: "Teacher login",
+    inscription: "Create a teacher account",
+    accesClasses:
+      "Each teacher can only access assignments and submissions from their own classes.",
+    creerCompte: "Create an account →",
+    dejaInscrit: "← Already registered? Log in",
+    nom: "Full name",
+    exempleNom: "E.g. Professor Ndiaye",
+    codeInvitation: "Teacher invitation code",
+    invitationPlaceholder: "Code provided by your institution",
+    codeClasse: "Class code (e.g. L3GL-ISI)",
+    classePlaceholder: "E.g. M1GL-ISI",
+    email: "Email",
+    motDePasse: "Password",
+    connexionEnCours: "Signing in...",
+    seConnecter: "Sign in to the teacher dashboard",
+    creerMonCompte: "Create my teacher account",
+    bienvenue: "Welcome",
+    classesGerees: "Managed classes",
+    messageBienvenue:
+      "Find your students' submissions and reports here.",
+    deconnexion: "Log out",
+    travaux: "Submissions",
+    dansClasses: "Across your classes",
+    analyses: "Analyses in progress",
+    fileSandbox: "Queued or running in sandbox",
+    rapports: "Available reports",
+    validation: "Ready for review",
+    dernieresSoumissions: "Latest submissions",
+    descriptionSoumissions:
+      "Filter by assignment, open a report, or inspect each student's cloned code.",
+    tousTps: "All my assignments",
+    actualisation: "Refreshing...",
+    rendu: "submission(s)",
+    lienCopie: "Student link copied",
+    partager: "Share link",
+    imageDocker: "Assignment Docker image:",
+    buildEnCours: "Building image...",
+    imagePrete: "Image ready",
+    echecBuild: "Build failed",
+    vueClasse: "Class overview — Most frequently missed cases",
+    moyenne: "Average",
+    orauxConseilles: "recommended oral review(s)",
+    echec: "failure(s)",
+    etudiant: "Student",
+    tpClasse: "Assignment / Class",
+    date: "Date",
+    tests: "Tests",
+    score: "Score",
+    statutSignal: "Status / Flag",
+    actions: "Actions",
+    aucuneSoumission: "No submissions to display",
+    travauxApparaitront:
+      "Your students' submissions will automatically appear here.",
+    echecExecution: "Execution failed",
+    ecartComprehension: "Understanding gap",
+    inspecter: "Inspect code",
+    inspecterTitre: "Manually inspect cloned code",
+    rapport: "Report",
+    accesRapide: "Quick access",
+    creerTp: "Create an assignment",
+    creerTpDescription:
+      "Prepare a new exercise and its Docker dependencies.",
+    suivreAnalyse: "Track an analysis",
+    suivreDescription: "Check the latest analysis in progress.",
+    dernierRapport: "Latest report",
+    rapportDescription: "Open the most recently viewed report.",
+    retour: "← Back to home",
+    erreurSoumissions: "Unable to load submissions.",
+    erreurAuthentification: "Authentication failed.",
+    statutQueued: "Queued",
+    statutTesting: "Testing",
+    statutAnalyzing: "Analyzing",
+    statutReady: "Completed",
+    statutFailed: "Failed",
+    statutUnknown: "Unknown status",
+  },
+  wo: {
+    titre: "Espace jàngalekat",
+    etiquette: "CODECHECK · ESPACE JÀNGALEKAT",
+    introduction:
+      "Seetal liggéey yi ñu yónnee ci seen klase yi, xool kodu jàngalekat yi, te dëggal dogal yi.",
+    connexion: "Duggal jàngalekat",
+    inscription: "Sos konto jàngalekat",
+    accesClasses:
+      "Jàngalekat bu nekk mën na seet liggéey yi ak yónnee yi ci ay klaseem rekk.",
+    creerCompte: "Sos konto →",
+    dejaInscrit: "← Am nga konto ba noppi? Duggal",
+    nom: "Tur ak sant",
+    exempleNom: "Misaal: Prof. Ndiaye",
+    codeInvitation: "Kod bu ñu la woo",
+    invitationPlaceholder: "Kod bu ekool bi la jox",
+    codeClasse: "Kod bu klase bi",
+    classePlaceholder: "Misaal: M1GL-ISI",
+    email: "Email",
+    motDePasse: "Baatu jàll",
+    connexionEnCours: "Mi ngi duggal...",
+    seConnecter: "Duggal ci espace jàngalekat",
+    creerMonCompte: "Sos sama konto jàngalekat",
+    bienvenue: "Dalal ak jàmm",
+    classesGerees: "Klase yi nga saytu",
+    messageBienvenue:
+      "Seetal fii yónnee yi ak rapooru say jàngalekat.",
+    deconnexion: "Génn",
+    travaux: "Liggéey yi ñu yónnee",
+    dansClasses: "Ci say klase",
+    analyses: "Seetlu yi ci dox",
+    fileSandbox: "Ci xaar walla sandbox",
+    rapports: "Rapoor yi am",
+    validation: "Ñu ngi xaar dëggal",
+    dernieresSoumissions: "Yónnee yi mujj",
+    descriptionSoumissions:
+      "Tànn TP, ubbi rapoor, walla seetal kodu jàngalekat bi.",
+    tousTps: "Samay TP yépp",
+    actualisation: "Mi ngi yeesal...",
+    rendu: "yónnee",
+    lienCopie: "Lien bi ñu kopiye",
+    partager: "Séddoo lien bi",
+    imageDocker: "Image Docker bu TP bi:",
+    buildEnCours: "Mi ngi defar image bi...",
+    imagePrete: "Image bi pare na",
+    echecBuild: "Defar image bi antuwul",
+    vueClasse: "Xool klase — Li ñu gën a juum",
+    moyenne: "Diggante",
+    orauxConseilles: "waxtaan yu ñu digle",
+    echec: "juum",
+    etudiant: "Jàngalekat",
+    tpClasse: "TP / Klase",
+    date: "Bés",
+    tests: "Teste yi",
+    score: "Njariñ",
+    statutSignal: "Nekkin / Màndarga",
+    actions: "Jëf yi",
+    aucuneSoumission: "Amul yónnee bu ñu wara wone",
+    travauxApparaitront:
+      "Yónnee yu say jàngalekat dinañu feeñ fii.",
+    echecExecution: "Doxal bi antuwul",
+    ecartComprehension: "Am na jafe-jafe ci xam-xam bi",
+    inspecter: "Xool kod bi",
+    inspecterTitre: "Seetal kod bi ci lu ñu defar",
+    rapport: "Rapoor",
+    accesRapide: "Yoon yu gaaw",
+    creerTp: "Sos ab TP",
+    creerTpDescription:
+      "Waajal ab njàngat bu bees ak Docker.",
+    suivreAnalyse: "Toppatoo seetlu",
+    suivreDescription: "Seetal seetlu bi ci dox.",
+    dernierRapport: "Rapoor bu mujj",
+    rapportDescription: "Ubbi rapoor bi nga seetoon mujj.",
+    retour: "← Dellu ci dal bi",
+    erreurSoumissions: "Mënul a yeb yónnee yi.",
+    erreurAuthentification: "Duggal bi antuwul.",
+    statutQueued: "Mi ngi xaar",
+    statutTesting: "Teste yi ci dox",
+    statutAnalyzing: "Seetlu bi ci dox",
+    statutReady: "Jeex na",
+    statutFailed: "Antuwul",
+    statutUnknown: "Nekkin bu ñu xamul",
+  },
+} as const;
+
+function formatDate(iso: string, langue: Langue): string {
   try {
-    return new Date(iso).toLocaleString("fr-FR", {
+    const locale =
+      langue === "en" ? "en-GB" : langue === "wo" ? "fr-FR" : "fr-FR";
+
+    return new Date(iso).toLocaleString(locale, {
       day: "2-digit",
       month: "2-digit",
       year: "numeric",
@@ -46,10 +303,18 @@ function formatDate(iso: string): string {
 }
 
 function EnseignantPage() {
+  const { i18n } = useTranslation();
+
+  const langue: Langue =
+    i18n.resolvedLanguage === "en" || i18n.resolvedLanguage === "wo"
+      ? i18n.resolvedLanguage
+      : "fr";
+
+  const t = traductions[langue];
+
   const { user, signInTeacher, signUpTeacher, logout } = useAuth();
   const isTeacher = user?.role === "teacher";
 
-  // Formulaire de connexion / inscription enseignant (aucun identifiant prerempli)
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -59,7 +324,6 @@ function EnseignantPage() {
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
 
-  // Donnees du tableau de bord
   const [assignments, setAssignments] = useState<AssignmentOut[]>([]);
   const [selectedTp, setSelectedTp] = useState("");
   const [copiedTpLink, setCopiedTpLink] = useState("");
@@ -74,6 +338,7 @@ function EnseignantPage() {
 
   function copyStudentLink(tpId: string) {
     const url = `${window.location.origin}/?tp=${encodeURIComponent(tpId)}#soumission`;
+
     navigator.clipboard?.writeText(url).catch(() => {});
     setCopiedTpLink(url);
     window.setTimeout(() => setCopiedTpLink(""), 4000);
@@ -81,6 +346,7 @@ function EnseignantPage() {
 
   useEffect(() => {
     if (!isTeacher) return;
+
     setLoadingData(true);
     setDataError("");
 
@@ -96,18 +362,17 @@ function EnseignantPage() {
       })
       .catch((err) => {
         setDataError(
-          err instanceof Error
-            ? err.message
-            : "Impossible de charger les soumissions."
+          err instanceof Error ? err.message : t.erreurSoumissions
         );
       })
       .finally(() => setLoadingData(false));
-  }, [isTeacher, selectedTp]);
+  }, [isTeacher, selectedTp, t.erreurSoumissions]);
 
   async function handleAuthSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setAuthError("");
     setAuthLoading(true);
+
     try {
       if (mode === "login") {
         await signInTeacher(email.trim(), password);
@@ -122,7 +387,7 @@ function EnseignantPage() {
       }
     } catch (err) {
       setAuthError(
-        err instanceof Error ? err.message : "Échec de l'authentification."
+        err instanceof Error ? err.message : t.erreurAuthentification
       );
     } finally {
       setAuthLoading(false);
@@ -130,40 +395,48 @@ function EnseignantPage() {
   }
 
   const totalCount = submissions.length;
+
   const runningCount = submissions.filter(
-    (s) => s.status === "queued" || s.status === "testing" || s.status === "analyzing"
+    (s) =>
+      s.status === "queued" ||
+      s.status === "testing" ||
+      s.status === "analyzing"
   ).length;
+
   const readyCount = submissions.filter((s) => s.status === "ready").length;
+
   const activeAssignment =
     assignments.find((a) => a.id === selectedTp) || null;
+
+  function traduireStatut(statut: string): string {
+    const statuts: Record<string, string> = {
+      queued: t.statutQueued,
+      testing: t.statutTesting,
+      analyzing: t.statutAnalyzing,
+      ready: t.statutReady,
+      failed: t.statutFailed,
+    };
+
+    return statuts[statut] || t.statutUnknown;
+  }
 
   return (
     <main className="enseignant-page">
       <div className="enseignant-conteneur">
-        <p className="enseignant-etiquette">CODECHECK · ESPACE PÉDAGOGIQUE</p>
+        <p className="enseignant-etiquette">{t.etiquette}</p>
 
-        <h1>Espace enseignant</h1>
+        <h1>{t.titre}</h1>
 
-        <p className="enseignant-introduction">
-          Consultez les travaux soumis dans vos classes, inspectez le code
-          cloné des étudiants (y compris en cas d'échec d'exécution) et validez
-          les décisions finales.
-        </p>
+        <p className="enseignant-introduction">{t.introduction}</p>
 
         {!isTeacher ? (
           <section className="enseignant-soumissions">
             <div className="enseignant-section-entete">
               <div>
-                <h2>
-                  {mode === "login"
-                    ? "Connexion enseignant"
-                    : "Créer un compte enseignant"}
-                </h2>
-                <p>
-                  Chaque enseignant accède uniquement aux TP et soumissions de
-                  ses propres classes.
-                </p>
+                <h2>{mode === "login" ? t.connexion : t.inscription}</h2>
+                <p>{t.accesClasses}</p>
               </div>
+
               <button
                 type="button"
                 className="enseignant-badge"
@@ -173,9 +446,7 @@ function EnseignantPage() {
                   setAuthError("");
                 }}
               >
-                {mode === "login"
-                  ? "Créer un compte →"
-                  : "← Déjà inscrit ? Connexion"}
+                {mode === "login" ? t.creerCompte : t.dejaInscrit}
               </button>
             </div>
 
@@ -191,11 +462,11 @@ function EnseignantPage() {
               {mode === "register" && (
                 <>
                   <label style={{ fontWeight: 600, fontSize: "14px" }}>
-                    Nom complet
+                    {t.nom}
                   </label>
                   <input
                     type="text"
-                    placeholder="Ex. : Prof. Ndiaye"
+                    placeholder={t.exempleNom}
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
                     required
@@ -209,11 +480,11 @@ function EnseignantPage() {
                   />
 
                   <label style={{ fontWeight: 600, fontSize: "14px" }}>
-                    Code d'invitation enseignant
+                    {t.codeInvitation}
                   </label>
                   <input
                     type="password"
-                    placeholder="Code fourni par l'établissement"
+                    placeholder={t.invitationPlaceholder}
                     value={inviteCode}
                     onChange={(e) => setInviteCode(e.target.value)}
                     required
@@ -227,11 +498,11 @@ function EnseignantPage() {
                   />
 
                   <label style={{ fontWeight: 600, fontSize: "14px" }}>
-                    Code de classe (ex. L3GL-ISI)
+                    {t.codeClasse}
                   </label>
                   <input
                     type="text"
-                    placeholder="Ex. : M1GL-ISI"
+                    placeholder={t.classePlaceholder}
                     value={classCode}
                     onChange={(e) => setClassCode(e.target.value)}
                     style={{
@@ -245,7 +516,9 @@ function EnseignantPage() {
                 </>
               )}
 
-              <label style={{ fontWeight: 600, fontSize: "14px" }}>Email</label>
+              <label style={{ fontWeight: 600, fontSize: "14px" }}>
+                {t.email}
+              </label>
               <input
                 type="email"
                 placeholder="prof@isi.sn"
@@ -262,7 +535,7 @@ function EnseignantPage() {
               />
 
               <label style={{ fontWeight: 600, fontSize: "14px" }}>
-                Mot de passe
+                {t.motDePasse}
               </label>
               <input
                 type="password"
@@ -290,10 +563,10 @@ function EnseignantPage() {
                 disabled={authLoading}
               >
                 {authLoading
-                  ? "Connexion..."
+                  ? t.connexionEnCours
                   : mode === "login"
-                    ? "Se connecter à l'espace enseignant"
-                    : "Créer mon compte enseignant"}
+                    ? t.seConnecter
+                    : t.creerMonCompte}
               </button>
             </form>
           </section>
@@ -301,18 +574,27 @@ function EnseignantPage() {
           <>
             <section className="enseignant-bienvenue">
               <div>
-                <h2>Bienvenue, {user.full_name}</h2>
+                <h2>
+                  {t.bienvenue}, {user.full_name}
+                </h2>
                 <p>
                   {user.classes.length > 0
-                    ? `Classes gérées : ${user.classes.map((c) => c.code).join(", ")}.`
-                    : "Retrouvez ici les soumissions et rapports de vos étudiants."}
+                    ? `${t.classesGerees} : ${user.classes.map((c) => c.code).join(", ")}.`
+                    : t.messageBienvenue}
                 </p>
               </div>
 
-              <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "12px",
+                }}
+              >
                 <span className="enseignant-illustration">
                   <GraduationCap size={30} strokeWidth={1.7} />
                 </span>
+
                 <button
                   type="button"
                   onClick={logout}
@@ -330,7 +612,7 @@ function EnseignantPage() {
                   }}
                 >
                   <LogOut size={14} />
-                  Déconnexion
+                  {t.deconnexion}
                 </button>
               </div>
             </section>
@@ -340,38 +622,35 @@ function EnseignantPage() {
                 <span className="enseignant-stat-icone">
                   <FileText size={22} strokeWidth={1.8} />
                 </span>
-                <p className="enseignant-stat-label">Travaux soumis</p>
+                <p className="enseignant-stat-label">{t.travaux}</p>
                 <h2>{totalCount}</h2>
-                <span>Dans vos classes</span>
+                <span>{t.dansClasses}</span>
               </article>
 
               <article className="enseignant-statistique">
                 <span className="enseignant-stat-icone">
                   <Clock size={22} strokeWidth={1.8} />
                 </span>
-                <p className="enseignant-stat-label">Analyses en cours</p>
+                <p className="enseignant-stat-label">{t.analyses}</p>
                 <h2>{runningCount}</h2>
-                <span>En file ou sandbox</span>
+                <span>{t.fileSandbox}</span>
               </article>
 
               <article className="enseignant-statistique">
                 <span className="enseignant-stat-icone">
                   <CheckCircle2 size={22} strokeWidth={1.8} />
                 </span>
-                <p className="enseignant-stat-label">Rapports disponibles</p>
+                <p className="enseignant-stat-label">{t.rapports}</p>
                 <h2>{readyCount}</h2>
-                <span>Prêts pour validation</span>
+                <span>{t.validation}</span>
               </article>
             </section>
 
             <section className="enseignant-soumissions">
               <div className="enseignant-section-entete">
                 <div>
-                  <h2>Dernières soumissions</h2>
-                  <p>
-                    Filtrez par TP, ouvrez un rapport ou inspectez directement
-                    le code cloné de chaque étudiant.
-                  </p>
+                  <h2>{t.dernieresSoumissions}</h2>
+                  <p>{t.descriptionSoumissions}</p>
                 </div>
 
                 <div
@@ -383,7 +662,7 @@ function EnseignantPage() {
                   }}
                 >
                   <select
-                    aria-label="Filtrer par TP"
+                    aria-label={t.tpClasse}
                     value={selectedTp}
                     onChange={(e) => setSelectedTp(e.target.value)}
                     style={{
@@ -395,13 +674,16 @@ function EnseignantPage() {
                       color: "var(--texte)",
                     }}
                   >
-                    <option value="">Tous mes TP ({assignments.length})</option>
+                    <option value="">
+                      {t.tousTps} ({assignments.length})
+                    </option>
                     {assignments.map((tp) => (
                       <option key={tp.id} value={tp.id}>
                         {tp.id} ({tp.class_code})
                       </option>
                     ))}
                   </select>
+
                   {(selectedTp || assignments[0]?.id) && (
                     <button
                       type="button"
@@ -424,18 +706,21 @@ function EnseignantPage() {
                     >
                       {copiedTpLink ? (
                         <>
-                          <Check size={14} /> Lien élève copié
+                          <Check size={14} /> {t.lienCopie}
                         </>
                       ) : (
                         <>
-                          <Share2 size={14} /> Partager le lien (
+                          <Share2 size={14} /> {t.partager} (
                           {selectedTp || assignments[0].id})
                         </>
                       )}
                     </button>
                   )}
+
                   <span className="enseignant-badge">
-                    {loadingData ? "Actualisation..." : `${totalCount} rendu(s)`}
+                    {loadingData
+                      ? t.actualisation
+                      : `${totalCount} ${t.rendu}`}
                   </span>
                 </div>
               </div>
@@ -458,12 +743,22 @@ function EnseignantPage() {
                       flexWrap: "wrap",
                     }}
                   >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                      <Package size={15} style={{ color: "var(--bleu-clair)" }} />
-                      <strong>Image Docker du TP :</strong>{" "}
+                    <span
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "8px",
+                      }}
+                    >
+                      <Package
+                        size={15}
+                        style={{ color: "var(--bleu-clair)" }}
+                      />
+                      <strong>{t.imageDocker}</strong>{" "}
                       <code>{activeAssignment.docker_image}</code> (
                       {activeAssignment.dependencies.join(", ")})
                     </span>
+
                     <span
                       style={{
                         display: "inline-flex",
@@ -480,122 +775,145 @@ function EnseignantPage() {
                     >
                       {activeAssignment.image_status === "building" && (
                         <>
-                          <Loader2 size={14} /> Build en cours...
+                          <Loader2 size={14} /> {t.buildEnCours}
                         </>
                       )}
                       {activeAssignment.image_status === "ready" && (
                         <>
-                          <CheckCircle2 size={14} /> Image prête
+                          <CheckCircle2 size={14} /> {t.imagePrete}
                         </>
                       )}
                       {activeAssignment.image_status === "failed" && (
                         <>
-                          <AlertTriangle size={14} /> Échec build
+                          <AlertTriangle size={14} /> {t.echecBuild}
                         </>
                       )}
                     </span>
                   </div>
                 )}
 
-              {classAnalytics && classAnalytics.most_missed_cases.length > 0 && (
-                <div
-                  style={{
-                    marginBottom: "16px",
-                    padding: "14px 16px",
-                    borderRadius: "10px",
-                    border: "1px solid var(--bordure)",
-                    background: "var(--fond-secondaire)",
-                  }}
-                >
+              {classAnalytics &&
+                classAnalytics.most_missed_cases.length > 0 && (
                   <div
                     style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      flexWrap: "wrap",
-                      gap: "8px",
-                      marginBottom: "8px",
+                      marginBottom: "16px",
+                      padding: "14px 16px",
+                      borderRadius: "10px",
+                      border: "1px solid var(--bordure)",
+                      background: "var(--fond-secondaire)",
                     }}
                   >
-                    <strong style={{ fontSize: "14px" }}>
-                      Vue classe — Cas les plus souvent ratés
-                    </strong>
-                    <span style={{ fontSize: "12px", color: "var(--texte-secondaire)" }}>
-                      {classAnalytics.average_score !== null &&
-                      classAnalytics.average_score !== undefined
-                        ? `Moyenne : ${classAnalytics.average_score}/100 · `
-                        : ""}
-                      {classAnalytics.oral_review_recommended_count} oral(aux) conseillé(s)
-                    </span>
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: "8px" }}>
-                    {classAnalytics.most_missed_cases.map((item, idx) => (
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: "8px",
+                        marginBottom: "8px",
+                      }}
+                    >
+                      <strong style={{ fontSize: "14px" }}>
+                        {t.vueClasse}
+                      </strong>
+
                       <span
-                        key={idx}
                         style={{
                           fontSize: "12px",
-                          padding: "5px 10px",
-                          borderRadius: "8px",
-                          border: "1px solid var(--bordure)",
-                          background: "var(--fond)",
-                          color: "var(--texte)",
+                          color: "var(--texte-secondaire)",
                         }}
                       >
-                        <code>{item.case}</code> —{" "}
-                        <strong style={{ color: "#f87171" }}>
-                          {item.missed_count} échec(s)
-                        </strong>
+                        {classAnalytics.average_score !== null &&
+                        classAnalytics.average_score !== undefined
+                          ? `${t.moyenne} : ${classAnalytics.average_score}/100 · `
+                          : ""}
+                        {classAnalytics.oral_review_recommended_count}{" "}
+                        {t.orauxConseilles}
                       </span>
-                    ))}
+                    </div>
+
+                    <div
+                      style={{
+                        display: "flex",
+                        flexWrap: "wrap",
+                        gap: "8px",
+                      }}
+                    >
+                      {classAnalytics.most_missed_cases.map((item, idx) => (
+                        <span
+                          key={idx}
+                          style={{
+                            fontSize: "12px",
+                            padding: "5px 10px",
+                            borderRadius: "8px",
+                            border: "1px solid var(--bordure)",
+                            background: "var(--fond)",
+                            color: "var(--texte)",
+                          }}
+                        >
+                          <code>{item.case}</code> —{" "}
+                          <strong style={{ color: "#f87171" }}>
+                            {item.missed_count} {t.echec}
+                          </strong>
+                        </span>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
 
               {dataError && (
-                <p style={{ color: "#f87171", fontSize: "14px" }}>{dataError}</p>
+                <p style={{ color: "#f87171", fontSize: "14px" }}>
+                  {dataError}
+                </p>
               )}
 
               <div className="enseignant-table-conteneur">
                 <table className="enseignant-table">
                   <thead>
                     <tr>
-                      <th>Étudiant</th>
-                      <th>TP / Classe</th>
-                      <th>Date</th>
-                      <th>Tests</th>
-                      <th>Score</th>
-                      <th>Statut / Signal</th>
-                      <th>Actions</th>
+                      <th>{t.etudiant}</th>
+                      <th>{t.tpClasse}</th>
+                      <th>{t.date}</th>
+                      <th>{t.tests}</th>
+                      <th>{t.score}</th>
+                      <th>{t.statutSignal}</th>
+                      <th>{t.actions}</th>
                     </tr>
                   </thead>
 
                   <tbody>
                     {submissions.length === 0 ? (
                       <tr>
-                        <td colSpan={7} className="enseignant-table-vide">
+                        <td
+                          colSpan={7}
+                          className="enseignant-table-vide"
+                        >
                           <span>
                             <FolderOpen size={28} strokeWidth={1.6} />
                           </span>
-                          <strong>Aucune soumission à afficher</strong>
-                          <p>
-                            Les travaux soumis par vos étudiants apparaîtront
-                            ici automatiquement.
-                          </p>
+                          <strong>{t.aucuneSoumission}</strong>
+                          <p>{t.travauxApparaitront}</p>
                         </td>
                       </tr>
                     ) : (
                       submissions.map((sub) => (
                         <tr
                           key={sub.submission_id}
-                          style={{ borderBottom: "1px solid var(--bordure)" }}
+                          style={{
+                            borderBottom: "1px solid var(--bordure)",
+                          }}
                         >
-                          <td style={{ padding: "14px", fontWeight: 600 }}>
+                          <td
+                            style={{ padding: "14px", fontWeight: 600 }}
+                          >
                             {sub.student_name}
                           </td>
+
                           <td style={{ padding: "14px" }}>
                             {sub.assignment_id}
                             {sub.class_code ? ` (${sub.class_code})` : ""}
                           </td>
+
                           <td
                             style={{
                               padding: "14px",
@@ -603,11 +921,13 @@ function EnseignantPage() {
                               color: "var(--texte-secondaire)",
                             }}
                           >
-                            {formatDate(sub.created_at)}
+                            {formatDate(sub.created_at, langue)}
                           </td>
+
                           <td style={{ padding: "14px" }}>
                             {sub.tests_passed} / {sub.tests_total}
                           </td>
+
                           <td
                             style={{
                               padding: "14px",
@@ -620,35 +940,39 @@ function EnseignantPage() {
                               ? `${sub.score_total} / 100`
                               : "--"}
                           </td>
+
                           <td style={{ padding: "14px" }}>
                             <span
                               className="enseignant-badge"
                               style={
                                 sub.status === "failed" ||
-                                sub.flags.includes("tests_ok_but_low_understanding")
+                                sub.flags.includes(
+                                  "tests_ok_but_low_understanding"
+                                )
                                   ? {
                                       background: "rgba(239, 68, 68, 0.16)",
                                       color: "#f87171",
                                     }
                                   : sub.status === "ready"
                                     ? {
-                                        background: "rgba(34, 197, 94, 0.16)",
+                                        background:
+                                          "rgba(34, 197, 94, 0.16)",
                                         color: "#4ade80",
                                       }
                                     : undefined
                               }
                             >
                               {sub.status === "failed"
-                                ? "Échec exécution"
+                                ? t.echecExecution
                                 : sub.flags.includes(
                                       "tests_ok_but_low_understanding"
                                     )
-                                  ? "Écart compréhension"
-                                  : sub.teacher_validation
-                                    ? sub.teacher_validation
-                                    : sub.status}
+                                  ? t.ecartComprehension
+                                  : sub.teacher_validation ||
+                                    traduireStatut(sub.status)}
                             </span>
                           </td>
+
                           <td style={{ padding: "14px" }}>
                             <div
                               style={{
@@ -676,10 +1000,10 @@ function EnseignantPage() {
                                   alignItems: "center",
                                   gap: "5px",
                                 }}
-                                title="Inspecter manuellement le code cloné"
+                                title={t.inspecterTitre}
                               >
                                 <Code2 size={14} />
-                                Inspecter le code
+                                {t.inspecter}
                               </button>
 
                               <Link
@@ -691,7 +1015,7 @@ function EnseignantPage() {
                                   textDecoration: "none",
                                 }}
                               >
-                                Rapport →
+                                {t.rapport} →
                               </Link>
                             </div>
                           </td>
@@ -704,7 +1028,7 @@ function EnseignantPage() {
             </section>
 
             <section className="enseignant-actions">
-              <h2>Accès rapide</h2>
+              <h2>{t.accesRapide}</h2>
 
               <div className="enseignant-actions-grille">
                 <Link to="/creer-tp" className="enseignant-action">
@@ -712,10 +1036,8 @@ function EnseignantPage() {
                     <Plus size={20} strokeWidth={2} />
                   </span>
                   <div>
-                    <h3>Créer un TP</h3>
-                    <p>
-                      Préparez un nouvel exercice et ses dépendances Docker.
-                    </p>
+                    <h3>{t.creerTp}</h3>
+                    <p>{t.creerTpDescription}</p>
                   </div>
                   <span className="enseignant-fleche">→</span>
                 </Link>
@@ -725,8 +1047,8 @@ function EnseignantPage() {
                     <Activity size={20} strokeWidth={1.8} />
                   </span>
                   <div>
-                    <h3>Suivre une analyse</h3>
-                    <p>Consultez la dernière analyse en cours.</p>
+                    <h3>{t.suivreAnalyse}</h3>
+                    <p>{t.suivreDescription}</p>
                   </div>
                   <span className="enseignant-fleche">→</span>
                 </Link>
@@ -736,8 +1058,8 @@ function EnseignantPage() {
                     <FileBarChart2 size={20} strokeWidth={1.8} />
                   </span>
                   <div>
-                    <h3>Dernier rapport</h3>
-                    <p>Ouvrez le dernier rapport consulté.</p>
+                    <h3>{t.dernierRapport}</h3>
+                    <p>{t.rapportDescription}</p>
                   </div>
                   <span className="enseignant-fleche">→</span>
                 </Link>
@@ -747,7 +1069,7 @@ function EnseignantPage() {
         )}
 
         <div className="enseignant-retour">
-          <Link to="/">← Retour à l'accueil</Link>
+          <Link to="/">{t.retour}</Link>
         </div>
       </div>
 
