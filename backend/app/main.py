@@ -105,6 +105,16 @@ def _ensure_schema_columns() -> None:
     if "assignments" in tables:
         a_cols = {c["name"] for c in insp.get_columns("assignments")}
         with engine.begin() as conn:
+            
+            if "class_id" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN class_id VARCHAR(36) NULL"))
+            if "teacher_id" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN teacher_id VARCHAR(36) NULL"))
+            if "description" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN description TEXT NULL"))
+            if "instructions" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN instructions TEXT NULL"))
+
             if "public_test_cases_json" not in a_cols:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN public_test_cases_json TEXT NULL"))
             if "hidden_test_cases_json" not in a_cols:
@@ -121,6 +131,9 @@ def _ensure_schema_columns() -> None:
     if "submissions" in tables:
         s_cols = {c["name"] for c in insp.get_columns("submissions")}
         with engine.begin() as conn:
+            if "student_id" not in s_cols:
+                conn.execute(text("ALTER TABLE submissions ADD COLUMN student_id VARCHAR(36) NULL"))
+                
             if "challenge_started_at" not in s_cols:
                 conn.execute(text("ALTER TABLE submissions ADD COLUMN challenge_started_at DATETIME NULL"))
             if "challenge_attempts" not in s_cols:
