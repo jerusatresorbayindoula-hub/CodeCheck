@@ -323,3 +323,13 @@ export interface TeacherValidationResponse {
   teacher_note: string;
   validated_at: string;
 }
+
+export interface TutorStatusResponse {
+  allowed: boolean;
+  reason: string;
+  submission_id: string;
+  assignment_id: string;
+  assignment_title: string;
+  score_total?: number | null;
+  evaluation_complete: boolean;
+}

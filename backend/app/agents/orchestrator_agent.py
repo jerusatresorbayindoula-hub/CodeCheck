@@ -66,9 +66,19 @@ class OrchestratorAgent:
                 transition_status(sub, "testing")
                 db.commit()
 
-                repo_dir, files, target_snapshot, capture_trace = (
+                # Parse les cas publics avant la capture pour permettre l'auto-detection multi-dossiers
+                try:
+                    public_cases = json.loads(assignment.public_test_cases_json or "[]")
+                    if not isinstance(public_cases, list):
+                        public_cases = []
+                except json.JSONDecodeError:
+                    public_cases = []
+
+                repo_dir, files, target_snapshot, resolved_target_file, capture_trace = (
                     self.sandbox_agent.checkout_and_capture(
-                        sub.repo_url, assignment.challenge_target_file
+                        sub.repo_url,
+                        assignment.challenge_target_file,
+                        public_test_cases=public_cases,
                     )
                 )
                 sub.files_snapshot_json = json.dumps(files, ensure_ascii=False)
@@ -78,19 +88,13 @@ class OrchestratorAgent:
                 db.commit()
 
                 # Etape 2 : SandboxTestAgent execute les tests publics (comparaison serveur via run_probe si cas definis)
-                try:
-                    public_cases = json.loads(assignment.public_test_cases_json or "[]")
-                    if not isinstance(public_cases, list):
-                        public_cases = []
-                except json.JSONDecodeError:
-                    public_cases = []
-
                 test_res, test_trace = self.sandbox_agent.run_public_tests(
                     repo_dir,
                     Path(assignment.public_tests_path),
-                    target_file=assignment.challenge_target_file,
+                    target_file=resolved_target_file,
                     public_test_cases=public_cases,
                 )
+                test_res["resolved_target_file"] = resolved_target_file
                 sub.tests_passed = test_res.get("passed", 0)
                 sub.tests_total = test_res.get("total", 0)
                 sub.tests_raw_json = json.dumps(test_res, ensure_ascii=False)
@@ -105,21 +109,24 @@ class OrchestratorAgent:
                     db.commit()
                     return
 
-                # Etape 3 : ASTQuestionAgent analyse le fichier cible et genere les 3 QLC
+                # Etape 3 : ASTQuestionAgent analyse tous les fichiers Python du depot et genere les 3 QLC
                 transition_status(sub, "analyzing")
                 db.commit()
 
                 if target_snapshot is None:
                     raise FileNotFoundError(
-                        f"Fichier `{assignment.challenge_target_file}` introuvable dans le dépôt."
+                        "Aucun fichier Python analysable trouvé dans le dépôt."
+                        if assignment.challenge_target_file.strip().lower() == "auto"
+                        else f"Fichier `{assignment.challenge_target_file}` introuvable dans le dépôt."
                     )
 
                 generated, q_trace = self.question_agent.analyze_and_generate(
                     repo_dir=repo_dir,
-                    target_file=assignment.challenge_target_file,
+                    target_file=resolved_target_file,
                     source_code=target_snapshot,
                     assignment_id=assignment.id,
                     public_test_cases=public_cases,
+                    repo_files=files,
                 )
                 record_agent_trace(sub, q_trace)
 

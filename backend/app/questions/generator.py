@@ -47,6 +47,7 @@ def generate_qlc_questions(
     llm: LLMClient,
     assignment_id: str | None = None,
     public_test_cases: list[dict] | None = None,
+    sources_by_file: dict[str, str] | None = None,
 ) -> list[dict]:
     if not functions:
         return []
@@ -63,8 +64,9 @@ def generate_qlc_questions(
         for spec in configured_probes[:3]:
             fn_name = spec["function"]
             target_fn = by_name.get(fn_name, primary)
+            fn_file = target_fn.get("file") or target_file
             probe_args = spec["args"]
-            probe_res = adapter.call_function(repo_dir, target_file, fn_name, probe_args)
+            probe_res = adapter.call_function(repo_dir, fn_file, fn_name, probe_args)
             ans = probe_res["value"] if probe_res["ok"] else probe_res["exception"]
             args_txt = ", ".join(repr(a) for a in probe_args)
             raw_items.append(
@@ -82,15 +84,16 @@ def generate_qlc_questions(
         for spec in public_test_cases[:3]:
             fn_name = str(spec.get("function") or fname)
             target_fn = by_name.get(fn_name, primary)
+            fn_file = target_fn.get("file") or target_file
             probe_args = spec.get("args") if isinstance(spec.get("args"), list) else []
-            probe_res = adapter.call_function(repo_dir, target_file, fn_name, probe_args)
+            probe_res = adapter.call_function(repo_dir, fn_file, fn_name, probe_args)
             ans = probe_res["value"] if probe_res["ok"] else probe_res["exception"]
             args_txt = ", ".join(repr(a) for a in probe_args)
             raw_items.append(
                 {
                     "type": "edge_case" if spec.get("is_exception") else "predict_output",
                     "target": target_fn,
-                    "raw_prompt": f"Dans votre fichier {target_file}, que renvoie (ou quelle exception lève) `{fn_name}({args_txt})` ?",
+                    "raw_prompt": f"Dans votre fichier {fn_file}, que renvoie (ou quelle exception lève) `{fn_name}({args_txt})` ?",
                     "correct_answer": str(ans),
                     "evidence": probe_res.get("evidence", f"{fn_name}({args_txt}) -> {ans}"),
                     "computed_by": "execution",
@@ -98,10 +101,12 @@ def generate_qlc_questions(
             )
     else:
         # Sondes par defaut pour TP1 (stats.py : moyenne + filtrer_valides)
-        probe_normal = adapter.call_function(repo_dir, target_file, fname, [[10, 14, 16]])
-        probe_edge = adapter.call_function(repo_dir, target_file, fname, [[]])
+        primary_file = primary.get("file") or target_file
+        secondary_file = secondary.get("file") or target_file
+        probe_normal = adapter.call_function(repo_dir, primary_file, fname, [[10, 14, 16]])
+        probe_edge = adapter.call_function(repo_dir, primary_file, fname, [[]])
         probe_filter = adapter.call_function(
-            repo_dir, target_file, secondary["name"], [[-2, 10, 25, 15]]
+            repo_dir, secondary_file, secondary["name"], [[-2, 10, 25, 15]]
         )
 
         ans_normal = probe_normal["value"] if probe_normal["ok"] else probe_normal["exception"]
@@ -112,7 +117,7 @@ def generate_qlc_questions(
             {
                 "type": "predict_output",
                 "target": primary,
-                "raw_prompt": f"Dans votre fichier {target_file}, que renvoie `{fname}([10, 14, 16])` ?",
+                "raw_prompt": f"Dans votre fichier {primary_file}, que renvoie `{fname}([10, 14, 16])` ?",
                 "correct_answer": str(ans_normal),
                 "evidence": probe_normal.get("evidence", f"{fname}([10, 14, 16]) -> {ans_normal}"),
                 "computed_by": "execution",
@@ -128,7 +133,7 @@ def generate_qlc_questions(
             {
                 "type": "predict_output",
                 "target": secondary,
-                "raw_prompt": f"Dans votre fichier {target_file}, que renvoie `{secondary['name']}([-2, 10, 25, 15])` ?",
+                "raw_prompt": f"Dans votre fichier {secondary_file}, que renvoie `{secondary['name']}([-2, 10, 25, 15])` ?",
                 "correct_answer": str(ans_filter),
                 "evidence": probe_filter.get(
                     "evidence", f"{secondary['name']}([-2, 10, 25, 15]) -> {ans_filter}"
@@ -139,7 +144,9 @@ def generate_qlc_questions(
 
     questions: list[dict] = []
     for item in raw_items:
-        formatted = llm.format_question(source_code, item["raw_prompt"], item["correct_answer"])
+        target_fn = item["target"]
+        fn_source = (sources_by_file or {}).get(target_fn["file"], source_code)
+        formatted = llm.format_question(fn_source, item["raw_prompt"], item["correct_answer"])
         # On s'assure que la bonne reponse calculee est toujours presente dans les choix
         choices = list(dict.fromkeys(formatted["choices"]))
         if item["correct_answer"] not in choices:

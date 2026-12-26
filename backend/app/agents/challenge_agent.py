@@ -21,6 +21,7 @@ class ChallengeEvaluatorAgent:
         target_file: str,
         hidden_tests_dir: Path,
         hidden_test_cases: list[dict] | None = None,
+        files_snapshot_json: str | None = None,
     ) -> tuple[dict, AgentStepTrace]:
         from app.sandbox.case_evaluator import evaluate_hidden_cases_server_side
 
@@ -34,6 +35,7 @@ class ChallengeEvaluatorAgent:
                 modified_code=modified_code,
                 target_file=target_file,
                 hidden_cases=hidden_test_cases or [],
+                files_snapshot_json=files_snapshot_json,
             )
             mode_label = "comparaison serveur infalsifiable"
         else:
@@ -41,6 +43,7 @@ class ChallengeEvaluatorAgent:
                 modified_code=modified_code,
                 target_file=target_file,
                 hidden_tests_dir=hidden_tests_dir,
+                files_snapshot_json=files_snapshot_json,
             )
             mode_label = "tests cachés sandbox"
         duration_ms = int((time.perf_counter() - t0) * 1000)

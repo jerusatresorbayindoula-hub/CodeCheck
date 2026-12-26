@@ -68,13 +68,19 @@ def test_teacher_login_and_isolation_and_assignment_creation():
         assert tp_res.status_code == 201
         assert tp_res.json()["id"] == "tp2-m1"
 
-        # 5. Soumission sur tp1 (Prof 1) et tp2-m1 (Prof 2)
+        # 5. Soumission sur tp1 (Prof 1) et tp2-m1 (Prof 2) par des etudiants connectes
+        from tests.conftest import make_student_headers
+
+        headers_s1 = make_student_headers("Fatou L3")
+        headers_s2 = make_student_headers("Ibrahima M1")
         s1 = client.post(
             "/api/submissions",
+            headers=headers_s1,
             json={"assignment_id": "tp1", "repo_url": "local://bon", "student_name": "Fatou L3"},
         ).json()["submission_id"]
         s2 = client.post(
             "/api/submissions",
+            headers=headers_s2,
             json={"assignment_id": "tp2-m1", "repo_url": "local://copie_ia", "student_name": "Ibrahima M1"},
         ).json()["submission_id"]
 
@@ -87,7 +93,7 @@ def test_teacher_login_and_isolation_and_assignment_creation():
         assert s2 in ids_t2 and s1 not in ids_t2
 
         # 7. Validation croisee interdite (Prof 2 ne peut pas valider un rapport de Prof 1)
-        rep1 = client.get(f"/api/submissions/{s1}/report").json()
+        rep1 = client.get(f"/api/submissions/{s1}/report", headers=headers_t1).json()
         forbidden = client.post(
             f"/api/reports/{rep1['report_id']}/validate",
             headers=headers_t2,

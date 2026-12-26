@@ -6,6 +6,7 @@ Usage interne :
     python /opt/codecheck/probe.py /workspace/stats.py moyenne "[[10, 14, 16]]" 3
 """
 import contextlib
+import importlib
 import importlib.util
 import io
 import json
@@ -56,14 +57,33 @@ def main() -> None:
 
     captured_stdout = io.StringIO()
     try:
+        # Support multi-dossiers : ajoute /workspace et le dossier parent du fichier cible dans sys.path
+        if str(workspace_root) not in sys.path:
+            sys.path.insert(0, str(workspace_root))
+        parent_str = str(module_path.parent)
+        if parent_str not in sys.path:
+            sys.path.insert(0, parent_str)
+
         # On capture les print() eventuels de l'etudiant pour ne pas casser notre sortie JSON
         with contextlib.redirect_stdout(captured_stdout):
-            spec = importlib.util.spec_from_file_location("student_module", str(module_path))
-            if spec is None or spec.loader is None:
-                _emit({"ok": False, "value": None, "exception": "ModuleLoadError"})
-                return
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
+            mod = None
+            try:
+                rel = module_path.relative_to(workspace_root)
+                rel_parts = list(rel.with_suffix("").parts)
+                # Import par nom de package complet si tous les segments sont des identifiants Python valides
+                # (permet les imports relatifs `from .helper import ...` et absolus `from src.utils import ...`)
+                if rel_parts and all(part.isidentifier() for part in rel_parts):
+                    mod = importlib.import_module(".".join(rel_parts))
+            except Exception:
+                mod = None
+
+            if mod is None:
+                spec = importlib.util.spec_from_file_location("student_module", str(module_path))
+                if spec is None or spec.loader is None:
+                    _emit({"ok": False, "value": None, "exception": "ModuleLoadError"})
+                    return
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
 
             if not hasattr(mod, func_name):
                 _emit({"ok": False, "value": None, "exception": "AttributeError"})

@@ -22,12 +22,13 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentStepTrace, record_agent_trace
-from app.analysis.ast_analyzer import analyze_python_source
+from app.agents.question_agent import analyze_repo_python_files
 from app.db.models import Answer, Assignment, Question, Submission
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
 from app.llm.fallback import FallbackLLMClient
 from app.sandbox.case_evaluator import values_match
+from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
 ALLOWED_TOOLS = {"executer", "interroger", "conclure"}
 MAX_STEPS = 8
@@ -74,24 +75,59 @@ def _execute_in_temp_workspace(
     target_file: str,
     func_name: str,
     args: list,
+    files_snapshot_json: str | None = None,
 ) -> dict:
-    """Execute la sonde sur le snapshot du code etudiant dans un dossier temporaire isole."""
-    safe_name = Path(target_file).name
+    """Execute la sonde sur le snapshot complet du depot etudiant (mono ou multi-dossiers) dans un dossier isole."""
+    safe_rel = normalize_safe_relpath(target_file, require_py=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_exam_"))
     try:
-        try:
-            os.chmod(tmp_dir, 0o755)
-        except OSError:
-            pass
-        target_path = tmp_dir / safe_name
-        target_path.write_text(source_code, encoding="utf-8")
-        try:
-            os.chmod(target_path, 0o644)
-        except OSError:
-            pass
-        return adapter.call_function(tmp_dir, safe_name, func_name, args)
+        materialize_workspace_files(
+            tmp_dir,
+            files_snapshot_json=files_snapshot_json,
+            override_relpath=safe_rel if not files_snapshot_json else None,
+            override_content=source_code if not files_snapshot_json else None,
+        )
+        # S'assure que le fichier cible existe meme si files_snapshot_json etait partiel
+        if not (tmp_dir / safe_rel).exists() and source_code:
+            materialize_workspace_files(
+                tmp_dir,
+                override_relpath=safe_rel,
+                override_content=source_code,
+            )
+        return adapter.call_function(tmp_dir, safe_rel, func_name, args)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _parse_repo_files(files_snapshot_json: str | None) -> list[dict]:
+    if not files_snapshot_json:
+        return []
+    try:
+        parsed = json.loads(files_snapshot_json)
+        if isinstance(parsed, list):
+            return [e for e in parsed if isinstance(e, dict) and e.get("path")]
+        if isinstance(parsed, dict):
+            return [{"path": str(k), "content": str(v)} for k, v in parsed.items()]
+    except json.JSONDecodeError:
+        pass
+    return []
+
+
+def _format_multi_file_context(sources_by_file: dict[str, str], max_chars: int = 4000) -> str:
+    if len(sources_by_file) <= 1:
+        return next(iter(sources_by_file.values()), "")[:max_chars]
+    parts: list[str] = []
+    used = 0
+    for rel_path, content in sources_by_file.items():
+        block = f"# === Fichier : {rel_path} ===\n{content}\n"
+        if used + len(block) > max_chars:
+            remaining = max(0, max_chars - used)
+            if remaining > 80:
+                parts.append(block[:remaining])
+            break
+        parts.append(block)
+        used += len(block)
+    return "\n".join(parts)
 
 
 def _default_state() -> dict:
@@ -180,8 +216,25 @@ class ExaminerAgent:
 
         source_code = submission.source_code_snapshot or ""
         target_file = assignment.challenge_target_file
-        functions = analyze_python_source(source_code, target_file)
+        if not target_file or target_file.strip().lower() == "auto":
+            if submission.tests_raw_json:
+                try:
+                    raw_t = json.loads(submission.tests_raw_json)
+                    if isinstance(raw_t, dict) and raw_t.get("resolved_target_file"):
+                        target_file = str(raw_t["resolved_target_file"])
+                except json.JSONDecodeError:
+                    pass
+        repo_files = _parse_repo_files(submission.files_snapshot_json)
+        if not target_file or target_file.strip().lower() == "auto":
+            first_py = next((e["path"] for e in repo_files if str(e.get("path", "")).endswith(".py")), "main.py")
+            target_file = str(first_py)
+        functions, sources_by_file = analyze_repo_python_files(
+            target_file=target_file,
+            target_source=source_code,
+            repo_files=repo_files,
+        )
         fn_map = {f["name"]: f for f in functions}
+        combined_code = _format_multi_file_context(sources_by_file) or source_code
 
         if not fn_map:
             state["status"] = "concluded"
@@ -198,7 +251,7 @@ class ExaminerAgent:
             if consecutive_errors >= 2:
                 # Si le LLM echoue 2 fois de suite (outil invalide/hallucination), bascule proprement
                 choix = self._fallback_llm.decide_examiner_step(
-                    code=source_code,
+                    code=combined_code,
                     functions=functions,
                     journal=state["journal"],
                     proofs=state["proofs"],
@@ -207,7 +260,7 @@ class ExaminerAgent:
                 )
             else:
                 choix = self._safe_decide(
-                    code=source_code,
+                    code=combined_code,
                     functions=functions,
                     journal=state["journal"],
                     proofs=state["proofs"],
@@ -239,13 +292,21 @@ class ExaminerAgent:
 
                 raw_args = choix.get("args")
                 args = raw_args if isinstance(raw_args, list) else []
+                fn_file = fn_map[fn_name].get("file") or target_file
+                fn_source = sources_by_file.get(fn_file, source_code)
                 probe = _execute_in_temp_workspace(
-                    self.adapter, source_code, target_file, fn_name, args
+                    self.adapter,
+                    fn_source,
+                    fn_file,
+                    fn_name,
+                    args,
+                    files_snapshot_json=submission.files_snapshot_json,
                 )
                 result_val = str(probe["value"]) if probe.get("ok") else str(probe.get("exception") or "Error")
                 pkey = f"p{len(state['proofs']) + 1}"
                 state["proofs"][pkey] = {
                     "function": fn_name,
+                    "file": fn_file,
                     "args": args,
                     "ok": bool(probe.get("ok")),
                     "result": result_val,
@@ -276,6 +337,8 @@ class ExaminerAgent:
                     continue
 
                 proof = state["proofs"][pkey]
+                proof_file = proof.get("file") or target_file
+                proof_source = sources_by_file.get(proof_file, source_code)
                 free_text = bool(choix.get("free_text", False))
                 question_text = str(choix.get("question") or "").strip()
                 if not question_text:
@@ -283,14 +346,14 @@ class ExaminerAgent:
                     question_text = f"Dans votre code, que renvoie `{proof['function']}({args_str})` ?"
 
                 choices = [] if free_text else _ensure_choices_include_answer(proof["result"], choix.get("choices"))
-                snippet, start_line = _extract_snippet(source_code, proof["function"], proof.get("lineno", 1))
+                snippet, start_line = _extract_snippet(proof_source, proof["function"], proof.get("lineno", 1))
                 q_id = f"exam-{len(state['history']) + 1}"
 
                 state["pending_question"] = {
                     "id": q_id,
                     "proof_key": pkey,
                     "function": proof["function"],
-                    "file": target_file,
+                    "file": proof_file,
                     "lineno": proof.get("lineno", 1),
                     "question": question_text,
                     "choices": choices,

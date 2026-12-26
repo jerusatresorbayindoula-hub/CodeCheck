@@ -41,6 +41,9 @@ from app.api.schemas import (
     SubmissionListItem,
     SubmissionStateResponse,
     TeacherValidationRequest,
+    TutorChatRequest,
+    TutorChatResponse,
+    TutorStatusResponse,
 )
 from app.auth.security import get_optional_user, require_teacher, require_user
 from app.config import (
@@ -52,15 +55,15 @@ from app.config import (
 from app.db.database import get_db
 from app.db.models import Answer, Assignment, ClassRoom, Question, Report, Submission, User
 from app.orchestrator import get_language_adapter, get_llm_client, process_submission_pipeline
-from app.reports.builder import is_evaluation_complete
+from app.reports.builder import extract_test_errors, is_evaluation_complete
 from app.reports.oral_sheet import build_class_analytics, build_oral_sheet
+from app.sandbox.docker_runner import normalize_safe_relpath
 from app.sandbox.image_builder import (
     DependencyValidationError,
     build_assignment_image,
     make_tp_image_tag,
     validate_dependencies,
 )
-from pydantic import BaseModel, Field
 
 router = APIRouter(prefix="/api", tags=["CodeCheck"])
 
@@ -103,6 +106,37 @@ def _serialize_assignment(a: Assignment) -> AssignmentOut:
         image_status=a.image_status or "ready",
         image_build_log=a.image_build_log,
     )
+
+
+def _require_submission_access(
+    sub: Submission,
+    current_user: User,
+    db: Session,
+) -> tuple[Assignment | None, bool]:
+    """Verifie l'autorisation d'acces a une soumission (anti-IDOR strict).
+    Autorise uniquement :
+    - l'etudiant proprietaire (`sub.student_id == current_user.id`)
+    - ou l'enseignant proprietaire du TP (`assignment.teacher_id == current_user.id`).
+    """
+    assignment = db.get(Assignment, sub.assignment_id)
+    if current_user.role == "teacher":
+        is_owner = not assignment or not assignment.teacher_id or assignment.teacher_id == current_user.id
+        if not is_owner:
+            raise HTTPException(
+                status_code=403,
+                detail="Cette soumission n'appartient pas à vos classes.",
+            )
+        return assignment, True
+
+    if current_user.role == "student":
+        if not sub.student_id or sub.student_id != current_user.id:
+            raise HTTPException(
+                status_code=403,
+                detail="Vous ne pouvez accéder qu'à vos propres soumissions.",
+            )
+        return assignment, False
+
+    raise HTTPException(status_code=403, detail="Rôle non autorisé.")
 
 
 def _parse_agent_trace(raw_json: str | None) -> list[AgentTraceItem]:
@@ -161,6 +195,27 @@ def create_assignment(
     except DependencyValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    raw_target = (payload.challenge_target_file or "auto").strip() or "auto"
+    if raw_target.lower() == "auto":
+        safe_target_file = "auto"
+    else:
+        try:
+            safe_target_file = normalize_safe_relpath(raw_target, require_py=True)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Chemin du fichier cible invalide (`{raw_target}`). Laissez vide (auto) ou saisissez ex. `stats.py` / `src/panier.py`.",
+            ) from exc
+
+    if safe_target_file != "stats.py" and len(payload.public_test_cases) == 0:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Ajoutez au moins un cas de test public pour ce TP personnalisé "
+                "(sinon le serveur ne peut pas évaluer vos propres fonctions)."
+            ),
+        )
+
     code_norm = payload.class_code.strip().upper()
     classroom = db.scalar(select(ClassRoom).where(ClassRoom.code == code_norm))
     if classroom is None:
@@ -206,7 +261,7 @@ def create_assignment(
             or payload.instructions.strip()
             or "Modifiez la fonction principale selon les consignes du TP."
         ),
-        challenge_target_file=payload.challenge_target_file.strip() or "stats.py",
+        challenge_target_file=safe_target_file,
         public_test_cases_json=json.dumps(
             [c.model_dump() for c in payload.public_test_cases], ensure_ascii=False
         ),
@@ -228,21 +283,62 @@ def create_assignment(
     return _serialize_assignment(assignment)
 
 
-# L'etudiant soumet son repo GitHub -> on lance le pipeline multi-agent en arriere-plan
+# Relance manuelle du build Docker d'un TP si un build precedent a echoue (reserve au prof proprietaire)
+@router.post("/assignments/{assignment_id}/rebuild-image", response_model=AssignmentOut)
+def rebuild_assignment_image(
+    assignment_id: str,
+    background_tasks: BackgroundTasks,
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    assignment = db.get(Assignment, assignment_id)
+    if not assignment:
+        raise HTTPException(status_code=404, detail=f"TP introuvable : {assignment_id}")
+    if assignment.teacher_id and assignment.teacher_id != teacher.id:
+        raise HTTPException(status_code=403, detail="Vous ne pouvez reconstruire que vos propres TP.")
+
+    deps = _parse_json_list(assignment.dependencies_json)
+    if not deps:
+        assignment.docker_image = SANDBOX_DOCKER_IMAGE
+        assignment.image_status = "ready"
+        assignment.image_build_log = "Image sandbox standard prête."
+        db.commit()
+        db.refresh(assignment)
+        return _serialize_assignment(assignment)
+
+    assignment.docker_image = make_tp_image_tag(assignment.id)
+    assignment.image_status = "building"
+    assignment.image_build_log = f"Reconstruction de l'image Docker en cours ({', '.join(deps)})..."
+    db.commit()
+    db.refresh(assignment)
+    background_tasks.add_task(build_assignment_image, assignment.id, deps)
+    return _serialize_assignment(assignment)
+
+
+# L'etudiant (connecte) soumet son repo GitHub -> on lance le pipeline multi-agent en arriere-plan
 @router.post("/submissions", response_model=SubmissionCreated)
 def create_submission(
     payload: SubmissionCreate,
     background_tasks: BackgroundTasks,
-    current_user: User | None = Depends(get_optional_user),
+    current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     assignment = db.get(Assignment, payload.assignment_id)
     if not assignment:
         raise HTTPException(status_code=404, detail=f"TP introuvable : {payload.assignment_id}")
 
-    student_name = payload.student_name.strip()
-    if not student_name and current_user:
-        student_name = current_user.full_name
+    if assignment.image_status == "building":
+        raise HTTPException(
+            status_code=409,
+            detail="L'environnement Docker de ce TP est encore en cours de construction. Réessayez dans quelques instants.",
+        )
+    if assignment.image_status == "failed":
+        raise HTTPException(
+            status_code=409,
+            detail="La construction de l'environnement Docker de ce TP a échoué. Contactez votre enseignant.",
+        )
+
+    student_name = payload.student_name.strip() or current_user.full_name
     if not student_name:
         raise HTTPException(status_code=400, detail="Le nom de l'étudiant est requis.")
 
@@ -250,7 +346,7 @@ def create_submission(
     submission = Submission(
         id=sub_id,
         assignment_id=payload.assignment_id,
-        student_id=current_user.id if (current_user and current_user.role == "student") else None,
+        student_id=current_user.id if current_user.role == "student" else None,
         student_name=student_name,
         repo_url=str(payload.repo_url),
         status="queued",
@@ -314,10 +410,15 @@ def list_submissions(
 
 # Route appelee en polling par le front pour suivre l'avancement de l'analyse
 @router.get("/submissions/{submission_id}", response_model=SubmissionStateResponse)
-def get_submission(submission_id: str, db: Session = Depends(get_db)):
+def get_submission(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    _require_submission_access(sub, current_user, db)
     return SubmissionStateResponse(
         submission_id=sub.id,
         assignment_id=sub.assignment_id,
@@ -351,7 +452,7 @@ def get_submission_files(
             detail="Vous ne pouvez inspecter que le code des TP de vos propres classes.",
         )
 
-    target_file = assignment.challenge_target_file if assignment else "main.py"
+    target_file = _effective_target_file(sub, assignment)
     raw_files: dict[str, str] = {}
     if sub.files_snapshot_json:
         try:
@@ -418,19 +519,67 @@ def _extract_function_snippet(
     return "\n".join(lines[start - 1 : end]), start
 
 
+def _effective_target_file(sub: Submission, assignment: Assignment | None) -> str:
+    configured = (assignment.challenge_target_file if assignment else "") or ""
+    if configured.strip() and configured.strip().lower() != "auto":
+        return configured.strip()
+    if sub.tests_raw_json:
+        try:
+            parsed = json.loads(sub.tests_raw_json)
+            if isinstance(parsed, dict) and parsed.get("resolved_target_file"):
+                rt = str(parsed["resolved_target_file"]).strip()
+                if rt and rt.lower() != "auto":
+                    return rt
+        except json.JSONDecodeError:
+            pass
+    if sub.files_snapshot_json:
+        try:
+            parsed = json.loads(sub.files_snapshot_json)
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    p = str(entry.get("path", "")) if isinstance(entry, dict) else ""
+                    if p.endswith(".py") and not Path(p).name.startswith("test_"):
+                        return p
+        except json.JSONDecodeError:
+            pass
+    return "main.py"
+
+
+def _resolve_file_source(sub: Submission, target_file: str) -> str | None:
+    if sub.files_snapshot_json:
+        try:
+            parsed = json.loads(sub.files_snapshot_json)
+            norm = target_file.replace("\\", "/").lstrip("./")
+            if isinstance(parsed, list):
+                for entry in parsed:
+                    if isinstance(entry, dict) and str(entry.get("path", "")).replace("\\", "/").lstrip("./") == norm:
+                        return str(entry.get("content", ""))
+            elif isinstance(parsed, dict) and norm in parsed:
+                return str(parsed[norm])
+        except json.JSONDecodeError:
+            pass
+    return sub.source_code_snapshot
+
+
 # Renvoie les 3 questions a l'etudiant (avec l'extrait exact du code, sans jamais envoyer correct_answer !)
 @router.get("/submissions/{submission_id}/questions", response_model=list[QuestionPublic])
-def get_questions(submission_id: str, db: Session = Depends(get_db)):
+def get_questions(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    _require_submission_access(sub, current_user, db)
     if sub.status != "ready":
         raise HTTPException(status_code=409, detail=f"Questions non disponibles (statut : {sub.status}).")
 
     result: list[QuestionPublic] = []
     for q in sub.questions:
+        file_src = _resolve_file_source(sub, q.target_file)
         snippet, start_line = _extract_function_snippet(
-            sub.source_code_snapshot, q.target_function, q.target_lineno
+            file_src, q.target_function, q.target_lineno
         )
         result.append(
             QuestionPublic(
@@ -451,10 +600,16 @@ def get_questions(submission_id: str, db: Session = Depends(get_db)):
 
 # Enregistre les reponses de l'etudiant (verrouille definitivement apres soumission : modification interdite)
 @router.post("/submissions/{submission_id}/answers", response_model=AnswersSubmittedResponse)
-def submit_answers(submission_id: str, payload: AnswersSubmit, db: Session = Depends(get_db)):
+def submit_answers(
+    submission_id: str,
+    payload: AnswersSubmit,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    _require_submission_access(sub, current_user, db)
     if sub.status != "ready":
         raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
 
@@ -507,11 +662,15 @@ def _compute_challenge_remaining_seconds(started_at: datetime | None) -> int:
 
 # Recupere l'enonce du defi, le code de depart et demarre/renvoie le chronometre serveur
 @router.get("/submissions/{submission_id}/challenge", response_model=ChallengeResponse)
-def get_challenge(submission_id: str, db: Session = Depends(get_db)):
+def get_challenge(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    assignment = db.get(Assignment, sub.assignment_id)
+    assignment, _ = _require_submission_access(sub, current_user, db)
     if not assignment:
         raise HTTPException(status_code=404, detail="TP introuvable.")
 
@@ -522,9 +681,10 @@ def get_challenge(submission_id: str, db: Session = Depends(get_db)):
 
     remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
 
+    effective_target = _effective_target_file(sub, assignment)
     return ChallengeResponse(
         prompt=assignment.challenge_prompt,
-        target_file=assignment.challenge_target_file,
+        target_file=effective_target,
         starter_code=sub.challenge_submitted_code or sub.source_code_snapshot or "",
         time_limit_seconds=CHALLENGE_TIME_LIMIT_SECONDS,
         remaining_seconds=remaining,
@@ -536,10 +696,16 @@ def get_challenge(submission_id: str, db: Session = Depends(get_db)):
 
 # Soumission du code modifie -> exige l'ouverture prealable du defi + limite les essais + lance tests caches
 @router.post("/submissions/{submission_id}/challenge", response_model=ChallengeResult)
-def submit_challenge(submission_id: str, payload: ChallengeSubmit, db: Session = Depends(get_db)):
+def submit_challenge(
+    submission_id: str,
+    payload: ChallengeSubmit,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    assignment, _ = _require_submission_access(sub, current_user, db)
     if sub.status != "ready":
         raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
 
@@ -563,7 +729,6 @@ def submit_challenge(submission_id: str, payload: ChallengeSubmit, db: Session =
             detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}) pour ce défi.",
         )
 
-    assignment = db.get(Assignment, sub.assignment_id)
     if not assignment:
         raise HTTPException(status_code=404, detail="TP introuvable.")
 
@@ -572,13 +737,15 @@ def submit_challenge(submission_id: str, payload: ChallengeSubmit, db: Session =
         if (assignment.image_status == "ready" and assignment.docker_image)
         else None
     )
+    effective_target = _effective_target_file(sub, assignment)
     hidden_cases = _parse_json_list(getattr(assignment, "hidden_test_cases_json", None))
     challenge_agent = ChallengeEvaluatorAgent(get_language_adapter(docker_image=target_image))
     res, trace = challenge_agent.evaluate(
         modified_code=payload.code,
-        target_file=assignment.challenge_target_file,
+        target_file=effective_target,
         hidden_tests_dir=Path(assignment.hidden_tests_path),
         hidden_test_cases=hidden_cases,
+        files_snapshot_json=sub.files_snapshot_json,
     )
 
     passed_count = res.get("passed", 0)
@@ -597,43 +764,18 @@ def submit_challenge(submission_id: str, payload: ChallengeSubmit, db: Session =
     )
 
 
-# Genere et renvoie le rapport complet (masque strictement expected & evidence avant reponse de l'etudiant !)
+# Genere et renvoie le rapport complet (authentification obligatoire + masque expected/evidence avant reponse)
 @router.get("/submissions/{submission_id}/report", response_model=ReportResponse)
 def get_report(
     submission_id: str,
-    current_user: User | None = Depends(get_optional_user),
+    current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
 
-    assignment = db.get(Assignment, sub.assignment_id)
-    is_owning_teacher = bool(
-        current_user is not None
-        and current_user.role == "teacher"
-        and (not assignment or not assignment.teacher_id or assignment.teacher_id == current_user.id)
-    )
-    if current_user is not None and current_user.role == "teacher" and not is_owning_teacher:
-        raise HTTPException(
-            status_code=403,
-            detail="Ce rapport n'appartient pas à vos classes.",
-        )
-    if sub.student_id is not None and current_user is None:
-        raise HTTPException(
-            status_code=401,
-            detail="Authentification requise pour consulter le rapport d'un étudiant connecté.",
-        )
-    if (
-        current_user is not None
-        and current_user.role == "student"
-        and sub.student_id
-        and sub.student_id != current_user.id
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail="Vous ne pouvez consulter que vos propres rapports.",
-        )
+    _assignment, is_owning_teacher = _require_submission_access(sub, current_user, db)
 
     diagnostic_agent = DiagnosticScoringAgent(get_llm_client())
     report = diagnostic_agent.build_report(db, sub)
@@ -731,15 +873,19 @@ def _get_examiner_lock(submission_id: str) -> threading.Lock:
 
 # Etape 5 : demarre (ou reprend) l'entretien adaptatif de l'Agent Examinateur (protege contre double appel concurrent)
 @router.post("/submissions/{submission_id}/examiner/start", response_model=ExaminerStateResponse)
-def start_examiner(submission_id: str, db: Session = Depends(get_db)):
+def start_examiner(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
     with _get_examiner_lock(submission_id):
         db.expire_all()
         sub = db.get(Submission, submission_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        assignment, _ = _require_submission_access(sub, current_user, db)
         if sub.status != "ready":
             raise HTTPException(status_code=409, detail=f"Entretien indisponible (statut : {sub.status}).")
-        assignment = db.get(Assignment, sub.assignment_id)
         if not assignment:
             raise HTTPException(status_code=404, detail="TP introuvable.")
 
@@ -757,10 +903,15 @@ def start_examiner(submission_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/submissions/{submission_id}/examiner", response_model=ExaminerStateResponse)
-def get_examiner_state(submission_id: str, db: Session = Depends(get_db)):
+def get_examiner_state(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    _require_submission_access(sub, current_user, db)
     state = load_examiner_state(sub)
     return _serialize_examiner_state(sub.id, state)
 
@@ -769,14 +920,15 @@ def get_examiner_state(submission_id: str, db: Session = Depends(get_db)):
 def submit_examiner_answer(
     submission_id: str,
     payload: ExaminerAnswerSubmit,
+    current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
     sub = db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    assignment, _ = _require_submission_access(sub, current_user, db)
     if sub.status != "ready":
         raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
-    assignment = db.get(Assignment, sub.assignment_id)
     if not assignment:
         raise HTTPException(status_code=404, detail="TP introuvable.")
 
@@ -853,71 +1005,200 @@ def validate_report(
         "teacher_note": report.teacher_note,
         "validated_at": report.validated_at.isoformat(),
     }
-# Assistant pédagogique : modèles de requête et de réponse
-
-class TutorChatMessage(BaseModel):
-    role: str
-    content: str
-
-
-class TutorChatRequest(BaseModel):
-    message: str = Field(..., min_length=1)
-    history: list[TutorChatMessage] = Field(default_factory=list)
-    language: str = "fr"
-
-
-class TutorChatResponse(BaseModel):
-    answer: str
-
-
-# Assistant pédagogique : conversation avec le tuteur IA
-@router.post("/tutor/chat", response_model=TutorChatResponse)
-def tutor_chat(payload: TutorChatRequest):
+def _check_tutor_eligibility(
+    db: Session,
+    sub: Submission,
+    current_user: User,
+) -> tuple[bool, str, Assignment | None]:
+    """Verifie strictement qu'un etudiant ne peut JAMAIS utiliser le Tuteur IA pour tricher :
+    1) Reserve strictement aux etudiants authentifies (proprietaire de la soumission)
+    2) Le TP vise est entierement termine (`is_evaluation_complete`)
+    3) L'etudiant n'a AUCUNE autre evaluation active non terminee en cours !
     """
-    Reçoit le message de l'étudiant et l'historique de la conversation,
-    puis renvoie la réponse de l'assistant pédagogique.
+    assignment, is_teacher = _require_submission_access(sub, current_user, db)
+    if is_teacher or current_user.role != "student":
+        return (
+            False,
+            "Le Tuteur IA post-TP est réservé uniquement aux étudiants après la fin de leur TP.",
+            assignment,
+        )
+
+    if not is_evaluation_complete(sub):
+        return (
+            False,
+            "Le Tuteur IA est verrouillé tant que votre TP (entretien de compréhension et défi de modification) n'est pas entièrement terminé.",
+            assignment,
+        )
+
+    active_others = db.scalars(
+        select(Submission).where(
+            Submission.student_id == current_user.id,
+            Submission.id != sub.id,
+            Submission.status.in_(["queued", "testing", "analyzing", "ready"]),
+        )
+    ).all()
+    for other in active_others:
+        if not is_evaluation_complete(other):
+            return (
+                False,
+                f"Le Tuteur IA est temporairement verrouillé car vous avez une évaluation en cours sur le TP « {other.assignment_id} ». Terminez-la d'abord.",
+                assignment,
+            )
+
+    return True, "", assignment
+
+
+def _build_tutor_tp_context(sub: Submission, assignment: Assignment | None) -> dict:
+    """Assemble le contexte pedagogique post-TP pour Gemini (sans JAMAIS exposer les tests caches)."""
+    files_excerpt: list[dict] = []
+    if sub.files_snapshot_json:
+        try:
+            parsed = json.loads(sub.files_snapshot_json)
+            if isinstance(parsed, list):
+                for entry in parsed[:5]:
+                    if isinstance(entry, dict) and entry.get("path"):
+                        files_excerpt.append(
+                            {
+                                "path": str(entry["path"]),
+                                "content": str(entry.get("content", ""))[:2200],
+                            }
+                        )
+        except json.JSONDecodeError:
+            pass
+    if not files_excerpt and sub.source_code_snapshot:
+        files_excerpt.append(
+            {
+                "path": assignment.challenge_target_file if assignment else "main.py",
+                "content": sub.source_code_snapshot[:3000],
+            }
+        )
+
+    questions_summary = [
+        {
+            "file": q.target_file,
+            "function": q.target_function,
+            "question": q.prompt_text,
+            "student_answer": q.answer.given_answer if q.answer else "",
+            "expected_answer": q.correct_answer,
+            "is_correct": bool(q.answer.is_correct) if q.answer else False,
+            "evidence": q.execution_evidence,
+        }
+        for q in sub.questions
+    ]
+
+    examiner_bilan = ""
+    if sub.examiner_state_json:
+        try:
+            ex_state = json.loads(sub.examiner_state_json)
+            if isinstance(ex_state, dict):
+                examiner_bilan = str(ex_state.get("bilan") or "")
+        except json.JSONDecodeError:
+            pass
+
+    rep = sub.report
+    return {
+        "assignment_id": sub.assignment_id,
+        "assignment_title": assignment.title if assignment else sub.assignment_id,
+        "assignment_description": (assignment.description or "")[:600] if assignment else "",
+        "assignment_instructions": (assignment.instructions or "")[:1200] if assignment else "",
+        "challenge_prompt": (assignment.challenge_prompt or "")[:600] if assignment else "",
+        "target_file": assignment.challenge_target_file if assignment else "main.py",
+        "student_files": files_excerpt,
+        "challenge_submitted_code": (sub.challenge_submitted_code or "")[:2000],
+        "tests_passed": sub.tests_passed,
+        "tests_total": sub.tests_total,
+        "public_test_errors": extract_test_errors(sub.tests_raw_json)[:6],
+        "questions_summary": questions_summary,
+        "examiner_bilan": examiner_bilan,
+        "scores": (
+            {
+                "tests": rep.score_tests,
+                "questions": rep.score_questions,
+                "challenge": rep.score_challenge,
+                "total": rep.score_total,
+            }
+            if rep
+            else None
+        ),
+    }
+
+
+# Verifie si l'etudiant peut acceder au Tuteur IA post-TP pour cette soumission
+@router.get("/tutor/status/{submission_id}", response_model=TutorStatusResponse)
+def get_tutor_status(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    sub = db.get(Submission, submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    allowed, reason, assignment = _check_tutor_eligibility(db, sub, current_user)
+    return TutorStatusResponse(
+        allowed=allowed,
+        reason=reason,
+        submission_id=sub.id,
+        assignment_id=sub.assignment_id,
+        assignment_title=assignment.title if assignment else sub.assignment_id,
+        score_total=sub.report.score_total if sub.report else None,
+        evaluation_complete=is_evaluation_complete(sub),
+    )
+
+
+# Assistant pedagogique post-TP : conversation securisee avec Gemini sur le TP termine
+@router.post("/tutor/chat", response_model=TutorChatResponse)
+def tutor_chat(
+    payload: TutorChatRequest,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Tuteur IA strictement post-TP : bloque pendant toute evaluation active,
+    injecte le contexte reel du TP termine cote serveur et appelle Gemini.
     """
     message = payload.message.strip()
-
     if not message:
-        raise HTTPException(
-            status_code=400,
-            detail="Le message ne peut pas être vide.",
-        )
+        raise HTTPException(status_code=400, detail="Le message ne peut pas être vide.")
+
+    sub = db.get(Submission, payload.submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Soumission introuvable.")
+
+    allowed, reason, assignment = _check_tutor_eligibility(db, sub, current_user)
+    if not allowed:
+        raise HTTPException(status_code=403, detail=reason)
 
     try:
         llm = get_llm_client()
-
-        # Vérifie si le client IA dispose d'une méthode de conversation.
         chat_method = getattr(llm, "chat", None)
-
         if not callable(chat_method):
             raise HTTPException(
                 status_code=501,
-                detail=(
-                    "Le client IA ne possède pas encore de méthode chat(). "
-                    "L'intégration du tuteur doit être adaptée au client IA utilisé."
-                ),
+                detail="Le client IA ne possède pas de méthode chat().",
             )
 
         history = [
             {"role": item.role, "content": item.content}
-            for item in payload.history
+            for item in payload.history[-20:]
         ]
+        tp_context = _build_tutor_tp_context(sub, assignment)
 
         answer = chat_method(
             message=message,
             history=history,
             language=payload.language,
+            tp_context=tp_context,
         )
 
-        if not isinstance(answer, str):
+        if not isinstance(answer, str) or not answer.strip():
             raise HTTPException(
                 status_code=502,
                 detail="Le client IA a renvoyé une réponse invalide.",
             )
 
-        return TutorChatResponse(answer=answer)
+        return TutorChatResponse(
+            answer=answer,
+            used_remote_llm=bool(getattr(llm, "last_chat_used_remote", False)),
+        )
 
     except HTTPException:
         raise

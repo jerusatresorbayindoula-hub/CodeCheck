@@ -142,7 +142,7 @@ class ChallengeResponse(BaseModel):
 
 
 class ChallengeSubmit(BaseModel):
-    code: str
+    code: str = Field(max_length=200_000)
 
 
 class ChallengeResult(BaseModel):
@@ -302,4 +302,31 @@ class SubmissionFilesResponse(BaseModel):
 
 class TeacherValidationRequest(BaseModel):
     decision: Literal["approved", "oral_review_needed", "adjusted"]
-    teacher_note: str = ""
+    teacher_note: str = Field(default="", max_length=2000)
+
+
+class TutorChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=8000)
+
+
+class TutorChatRequest(BaseModel):
+    submission_id: str = Field(min_length=1, max_length=64)
+    message: str = Field(min_length=1, max_length=4000)
+    history: list[TutorChatMessage] = Field(default_factory=list, max_length=20)
+    language: Literal["fr", "en", "wo"] = "fr"
+
+
+class TutorChatResponse(BaseModel):
+    answer: str
+    used_remote_llm: bool = True
+
+
+class TutorStatusResponse(BaseModel):
+    allowed: bool
+    reason: str = ""
+    submission_id: str
+    assignment_id: str
+    assignment_title: str = ""
+    score_total: float | None = None
+    evaluation_complete: bool = False

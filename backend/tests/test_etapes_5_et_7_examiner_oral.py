@@ -8,6 +8,7 @@ from app.db.database import SessionLocal
 from app.db.models import Assignment, Submission
 from app.languages.mock_python import MockPythonAdapter
 from app.main import app
+from tests.conftest import make_student_headers
 
 
 def _login_teacher(client: TestClient) -> dict[str, str]:
@@ -42,8 +43,10 @@ def test_examiner_guardrails_block_unknown_tool_missing_function_missing_proof_a
             raise RuntimeError("Erreur LLM simulee")
 
     with TestClient(app) as client:
+        student_headers = make_student_headers("Guardrail Test")
         sub_id = client.post(
             "/api/submissions",
+            headers=student_headers,
             json={"assignment_id": "tp1", "repo_url": "local://bon", "student_name": "Guardrail Test"},
         ).json()["submission_id"]
 
@@ -67,18 +70,22 @@ def test_examiner_adapts_on_wrong_answer_and_varies_between_students():
     """Deux etudiants recoivent des cas differents, et une mauvaise reponse provoque une relance plus simple."""
     with TestClient(app) as client:
         teacher_headers = _login_teacher(client)
+        headers_a = make_student_headers("Etudiant A")
+        headers_b = make_student_headers("Etudiant B")
 
         s1 = client.post(
             "/api/submissions",
+            headers=headers_a,
             json={"assignment_id": "tp1", "repo_url": "local://bon", "student_name": "Etudiant A"},
         ).json()["submission_id"]
         s2 = client.post(
             "/api/submissions",
+            headers=headers_b,
             json={"assignment_id": "tp1", "repo_url": "local://bon", "student_name": "Etudiant B"},
         ).json()["submission_id"]
 
-        st1 = client.post(f"/api/submissions/{s1}/examiner/start").json()
-        st2 = client.post(f"/api/submissions/{s2}/examiner/start").json()
+        st1 = client.post(f"/api/submissions/{s1}/examiner/start", headers=headers_a).json()
+        st2 = client.post(f"/api/submissions/{s2}/examiner/start", headers=headers_b).json()
         assert st1["status"] == "in_progress"
         assert st1["pending_question"] is not None
         assert st2["pending_question"] is not None
@@ -88,6 +95,7 @@ def test_examiner_adapts_on_wrong_answer_and_varies_between_students():
         # Etudiant A repond FAUX a la 1re question (avec note libre pour le prof)
         st1_after_wrong = client.post(
             f"/api/submissions/{s1}/examiner/answer",
+            headers=headers_a,
             json={
                 "answer": "REPONSE_VOLONTAIREMENT_FAUSSE",
                 "free_text_note": "Je pense que la fonction renvoie toujours 0.",
@@ -108,6 +116,7 @@ def test_examiner_adapts_on_wrong_answer_and_varies_between_students():
             choice = current["pending_question"]["choices"][0]
             current = client.post(
                 f"/api/submissions/{s1}/examiner/answer",
+                headers=headers_a,
                 json={"answer": choice},
             ).json()
 
@@ -115,9 +124,9 @@ def test_examiner_adapts_on_wrong_answer_and_varies_between_students():
         assert current["questions_answered"] >= 3
         assert current["bilan"]
 
-        # Fiche d'oral 2 min + reponses libres presentes pour l'enseignant (masquees pour anonyme)
-        anon_rep = client.get(f"/api/submissions/{s1}/report").json()
-        assert anon_rep["oral_sheet"] is None
+        # Fiche d'oral 2 min + reponses libres presentes pour l'enseignant (masquees pour l'etudiant)
+        student_rep = client.get(f"/api/submissions/{s1}/report", headers=headers_a).json()
+        assert student_rep["oral_sheet"] is None
 
         prof_rep = client.get(f"/api/submissions/{s1}/report", headers=teacher_headers).json()
         assert prof_rep["oral_sheet"] is not None
