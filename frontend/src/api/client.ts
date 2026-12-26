@@ -29,6 +29,18 @@ const API_BASE =
 const BACKEND_ROOT = API_BASE.replace(/\/api$/, "");
 const TOKEN_STORAGE_KEY = "codecheck_auth_token";
 const LAST_SUBMISSION_KEY = "codecheck_last_submission_id";
+// --- Tuteur IA ---
+
+export type TutorChatMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
+export type TutorChatResponse = {
+  answer: string;
+};
+
+export type TutorLanguage = "fr" | "en" | "wo";
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_STORAGE_KEY);
@@ -295,4 +307,21 @@ export function validateReport(
       body: JSON.stringify(payload),
     }
   );
+}
+// --- Tuteur IA ---
+
+
+export function sendTutorChat(
+  message: string,
+  history: TutorChatMessage[],
+  language: TutorLanguage = "fr"
+): Promise<TutorChatResponse> {
+  return request<TutorChatResponse>("/tutor/chat", {
+    method: "POST",
+    body: JSON.stringify({
+      message,
+      history,
+      language,
+    }),
+  });
 }

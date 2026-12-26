@@ -1,6 +1,8 @@
+
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { Clock } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import {
   getChallenge,
   getLastSubmissionId,
@@ -10,15 +12,145 @@ import {
 import type { ChallengeResponse, ChallengeResult } from "../types/api";
 import "./DefiPage.css";
 
+type Langue = "fr" | "en" | "wo";
+
+const traductions = {
+  fr: {
+    etiquette: "CODECHECK · DÉFI DE MODIFICATION",
+    titre: "Défi de programmation",
+    introduction:
+      "Adaptez votre propre code dans le temps imparti pour répondre à cette nouvelle consigne. Des tests cachés vérifient automatiquement votre modification.",
+    aucuneSoumission: "Aucune soumission active",
+    soumettreExplication:
+      "Soumettez d'abord un dépôt GitHub afin d'accéder à votre défi personnalisé.",
+    soumettreTp: "Soumettre un TP →",
+    chargement: "Chargement du défi...",
+    defiPratique: "Défi pratique",
+    tempsEcoule: "Temps écoulé (00:00)",
+    tempsRestant: "Temps restant",
+    modificationDemandee: "Modification demandée sur votre code",
+    consigneParDefaut:
+      "Modifiez votre code selon les consignes du TP.",
+    conseil: "Conseil : modifiez directement votre fichier",
+    conseilSuite:
+      "ci-dessous avant la fin du chronomètre, puis cliquez sur « Vérifier mon code ».",
+    votreSolution: "Votre solution",
+    reinitialiser: "Réinitialiser",
+    executionTests: "Exécution des tests...",
+    verifierCode: "Vérifier mon code →",
+    tempsImpartiEcoule: "Temps imparti écoulé",
+    limiteTemps:
+      "La limite de temps pour ce défi est atteinte. Vous pouvez maintenant consulter votre rapport final.",
+    erreur: "Erreur",
+    defiReussi: "Défi réussi !",
+    defiNonValide: "Défi partiellement ou non validé",
+    testsValides: "Tests cachés validés :",
+    questions: "← Questions de compréhension",
+    consulterRapport: "Consulter le rapport →",
+    retourAccueil: "← Retour à l'accueil",
+    erreurChargement:
+      "Impossible de charger le défi pour cette soumission.",
+    erreurCode: "Veuillez écrire du code avant de vérifier.",
+    erreurTests: "Erreur lors de l'exécution des tests du défi.",
+    editeur: "Éditeur de code Python",
+  },
+  en: {
+    etiquette: "CODECHECK · CODE MODIFICATION CHALLENGE",
+    titre: "Programming challenge",
+    introduction:
+      "Adapt your own code within the time limit to meet the new requirements. Hidden tests automatically check your changes.",
+    aucuneSoumission: "No active submission",
+    soumettreExplication:
+      "Submit a GitHub repository first to access your personalized challenge.",
+    soumettreTp: "Submit an assignment →",
+    chargement: "Loading challenge...",
+    defiPratique: "Practical challenge",
+    tempsEcoule: "Time is up (00:00)",
+    tempsRestant: "Time remaining",
+    modificationDemandee: "Required code modification",
+    consigneParDefaut:
+      "Modify your code according to the assignment instructions.",
+    conseil: "Tip: edit your file",
+    conseilSuite:
+      'below before the timer runs out, then click "Check my code".',
+    votreSolution: "Your solution",
+    reinitialiser: "Reset",
+    executionTests: "Running tests...",
+    verifierCode: "Check my code →",
+    tempsImpartiEcoule: "Time is up",
+    limiteTemps:
+      "The time limit for this challenge has been reached. You can now view your final report.",
+    erreur: "Error",
+    defiReussi: "Challenge passed!",
+    defiNonValide: "Challenge partially passed or not passed",
+    testsValides: "Hidden tests passed:",
+    questions: "← Comprehension questions",
+    consulterRapport: "View report →",
+    retourAccueil: "← Back to home",
+    erreurChargement:
+      "Unable to load the challenge for this submission.",
+    erreurCode: "Please write some code before checking it.",
+    erreurTests: "An error occurred while running the challenge tests.",
+    editeur: "Python code editor",
+  },
+  wo: {
+    etiquette: "CODECHECK · JËFE JU SOPPI KOD BI",
+    titre: "Jëfandikoo kod bi",
+    introduction:
+      "Soppi sa kod ci waxtu wi ñu la jox ngir matal li ñu la sant. Test yi nëbbu dañuy seet sa coppite ci anam bu automatik.",
+    aucuneSoumission: "Amul benn jëfandikoo bu ñu tambalee",
+    soumettreExplication:
+      "Yónnee sa dépôt GitHub njëkk ngir jot ci sa défi bu ñu la waajal.",
+    soumettreTp: "Yónnee TP bi →",
+    chargement: "Mi ngi yebbi défi bi...",
+    defiPratique: "Défi bu jëf",
+    tempsEcoule: "Waxtu wi jeex na (00:00)",
+    tempsRestant: "Waxtu wi des",
+    modificationDemandee: "Coppite bi ñu la laaj ci sa kod",
+    consigneParDefaut:
+      "Soppi sa kod ni li ñu la sant ci TP bi.",
+    conseil: "Ndigal : soppi sa fichier",
+    conseilSuite:
+      'ci suuf bala waxtu wi jeex, ba noppi nga bës "Seetal sama kod".',
+    votreSolution: "Sa tontu",
+    reinitialiser: "Delloo ci ndoorte",
+    executionTests: "Mi ngi doxal test yi...",
+    verifierCode: "Seetal sama kod →",
+    tempsImpartiEcoule: "Waxtu wi jeex na",
+    limiteTemps:
+      "Waxtu bi ñu jagleel défi bi jeex na. Léegi mën nga xool sa rapport bu mujj.",
+    erreur: "Njuumte",
+    defiReussi: "Défi bi am na ndam!",
+    defiNonValide: "Défi bi matul walla mat na ci genn wàll",
+    testsValides: "Test yi nëbbu te am ndam:",
+    questions: "← Laaj yi ci xam-xam",
+    consulterRapport: "Xool rapport bi →",
+    retourAccueil: "← Dellu ci xët wu njëkk",
+    erreurChargement:
+      "Mëneesul yebbi défi bi ci jëfandikoo bii.",
+    erreurCode: "Bindal kod bala ngay seet ko.",
+    erreurTests: "Njuumte am na bi test yi di dox.",
+    editeur: "Béréb bu ñuy bind kod Python",
+  },
+} as const;
+
 function formatTimer(totalSeconds: number): string {
   const safe = Math.max(0, totalSeconds);
   const minutes = Math.floor(safe / 60);
   const seconds = safe % 60;
+
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
 function DefiPage() {
+  const { i18n } = useTranslation();
   const { submissionId: paramId } = useParams();
+
+  const langueBrute = i18n.resolvedLanguage?.split("-")[0];
+  const langue: Langue =
+    langueBrute === "en" || langueBrute === "wo" ? langueBrute : "fr";
+  const t = traductions[langue];
+
   const submissionId = paramId || getLastSubmissionId() || "";
 
   const [challenge, setChallenge] = useState<ChallengeResponse | null>(null);
@@ -34,6 +166,7 @@ function DefiPage() {
       setChargement(false);
       return;
     }
+
     setLastSubmissionId(submissionId);
     setChargement(true);
     setErreur("");
@@ -50,23 +183,23 @@ function DefiPage() {
       })
       .catch((err) => {
         setErreur(
-          err instanceof Error
-            ? err.message
-            : "Impossible de charger le défi pour cette soumission."
+          err instanceof Error ? err.message : t.erreurChargement
         );
       })
       .finally(() => setChargement(false));
   }, [submissionId]);
 
-  // Compte a rebours local synchronise avec remaining_seconds du serveur
+  // Décompte local du temps restant, synchronisé au chargement avec le serveur.
   useEffect(() => {
     if (remainingSeconds === null || remainingSeconds <= 0) return;
+
     const interval = window.setInterval(() => {
       setRemainingSeconds((prev) => {
         if (prev === null || prev <= 1) return 0;
         return prev - 1;
       });
     }, 1000);
+
     return () => window.clearInterval(interval);
   }, [remainingSeconds !== null && remainingSeconds > 0]);
 
@@ -74,22 +207,20 @@ function DefiPage() {
 
   async function verifierCode() {
     if (!submissionId || timeExpired) return;
+
     if (code.trim() === "") {
-      setErreur("Veuillez écrire du code avant de vérifier.");
+      setErreur(t.erreurCode);
       return;
     }
 
     setErreur("");
     setVerification(true);
+
     try {
       const res = await submitChallenge(submissionId, code);
       setResultat(res);
     } catch (err) {
-      setErreur(
-        err instanceof Error
-          ? err.message
-          : "Erreur lors de l'exécution des tests du défi."
-      );
+      setErreur(err instanceof Error ? err.message : t.erreurTests);
     } finally {
       setVerification(false);
     }
@@ -97,6 +228,7 @@ function DefiPage() {
 
   function reinitialiserCode() {
     if (timeExpired) return;
+
     setCode(challenge?.starter_code || "");
     setResultat(null);
     setErreur("");
@@ -109,37 +241,41 @@ function DefiPage() {
         ? { background: "#fef3c7", color: "#92400e" }
         : { background: "#eef2ff", color: "#3730a3" };
 
+  const fichierCible = challenge?.target_file || "stats.py";
+
   return (
     <main className="defi-page">
       <div className="defi-conteneur">
-        <p className="defi-etiquette">CODECHECK · DÉFI DE MODIFICATION</p>
+        <p className="defi-etiquette">{t.etiquette}</p>
 
-        <h1>Défi de programmation</h1>
+        <h1>{t.titre}</h1>
 
-        <p className="defi-introduction">
-          Adaptez votre propre code dans le temps imparti pour répondre à cette
-          nouvelle consigne. Des tests cachés vérifient automatiquement votre
-          modification.
-        </p>
+        <p className="defi-introduction">{t.introduction}</p>
 
         {!submissionId ? (
           <section className="defi-carte">
-            <h2>Aucune soumission active</h2>
-            <p>
-              Soumettez d'abord un dépôt GitHub afin d'accéder à votre défi personnalisé.
-            </p>
-            <Link to="/#soumission">Soumettre un TP →</Link>
+            <h2>{t.aucuneSoumission}</h2>
+            <p>{t.soumettreExplication}</p>
+            <Link to="/#soumission">{t.soumettreTp}</Link>
           </section>
         ) : chargement ? (
           <section className="defi-carte">
-            <h2>Chargement du défi...</h2>
+            <h2>{t.chargement}</h2>
           </section>
         ) : (
           <>
             <section className="defi-carte">
               <div className="defi-carte-entete">
-                <span className="defi-badge">Défi pratique</span>
-                <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+                <span className="defi-badge">{t.defiPratique}</span>
+
+                <div
+                  style={{
+                    display: "flex",
+                    gap: "8px",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                  }}
+                >
                   {remainingSeconds !== null && (
                     <span
                       className="defi-difficulte"
@@ -153,27 +289,21 @@ function DefiPage() {
                     >
                       <Clock size={14} strokeWidth={2} />
                       {timeExpired
-                        ? "Temps écoulé (00:00)"
-                        : `Temps restant : ${formatTimer(remainingSeconds)}`}
+                        ? t.tempsEcoule
+                        : `${t.tempsRestant} : ${formatTimer(remainingSeconds)}`}
                     </span>
                   )}
-                  <span className="defi-difficulte">
-                    {challenge?.target_file || "stats.py"}
-                  </span>
+
+                  <span className="defi-difficulte">{fichierCible}</span>
                 </div>
               </div>
 
-              <h2>Modification demandée sur votre code</h2>
+              <h2>{t.modificationDemandee}</h2>
 
-              <p>
-                {challenge?.prompt ||
-                  "Modifiez votre code selon les consignes du TP."}
-              </p>
+              <p>{challenge?.prompt || t.consigneParDefaut}</p>
 
               <p className="defi-conseil">
-                Conseil : modifiez directement votre fichier{" "}
-                <code>{challenge?.target_file || "stats.py"}</code> ci-dessous
-                avant la fin du chronomètre, puis cliquez sur « Vérifier mon code ».
+                {t.conseil} <code>{fichierCible}</code> {t.conseilSuite}
               </p>
             </section>
 
@@ -184,11 +314,12 @@ function DefiPage() {
                   <span className="defi-point defi-point-jaune" />
                   <span className="defi-point defi-point-vert" />
                 </div>
-                <span>{challenge?.target_file || "stats.py"}</span>
+
+                <span>{fichierCible}</span>
                 <span>Python</span>
               </div>
 
-              <label htmlFor="code-solution">Votre solution</label>
+              <label htmlFor="code-solution">{t.votreSolution}</label>
 
               <textarea
                 id="code-solution"
@@ -204,7 +335,7 @@ function DefiPage() {
                 autoCapitalize="off"
                 autoComplete="off"
                 autoCorrect="off"
-                aria-label="Éditeur de code Python"
+                aria-label={t.editeur}
               />
 
               <div className="defi-actions">
@@ -214,7 +345,7 @@ function DefiPage() {
                   onClick={reinitialiserCode}
                   disabled={verification || timeExpired}
                 >
-                  Réinitialiser
+                  {t.reinitialiser}
                 </button>
 
                 <button
@@ -224,26 +355,23 @@ function DefiPage() {
                   disabled={verification || timeExpired}
                 >
                   {timeExpired
-                    ? "Temps écoulé"
+                    ? t.tempsEcoule
                     : verification
-                      ? "Exécution des tests..."
-                      : "Vérifier mon code →"}
+                      ? t.executionTests
+                      : t.verifierCode}
                 </button>
               </div>
 
               {timeExpired && (
                 <div className="defi-resultat" role="alert">
-                  <h3>Temps imparti écoulé</h3>
-                  <p style={{ color: "#b91c1c" }}>
-                    La limite de temps pour ce défi est atteinte. Vous pouvez
-                    maintenant consulter votre rapport final.
-                  </p>
+                  <h3>{t.tempsImpartiEcoule}</h3>
+                  <p style={{ color: "#b91c1c" }}>{t.limiteTemps}</p>
                 </div>
               )}
 
               {erreur && (
                 <div className="defi-resultat" role="alert">
-                  <h3>Erreur</h3>
+                  <h3>{t.erreur}</h3>
                   <p style={{ color: "#b91c1c" }}>{erreur}</p>
                 </div>
               )}
@@ -251,12 +379,11 @@ function DefiPage() {
               {resultat && (
                 <div className="defi-resultat" role="status">
                   <h3>
-                    {resultat.passed
-                      ? "Défi réussi !"
-                      : "Défi partiellement ou non validé"}
+                    {resultat.passed ? t.defiReussi : t.defiNonValide}
                   </h3>
+
                   <p>
-                    Tests cachés validés :{" "}
+                    {t.testsValides}{" "}
                     <strong>
                       {resultat.tests_passed} / {resultat.tests_total}
                     </strong>
@@ -267,18 +394,16 @@ function DefiPage() {
             </section>
 
             <div className="defi-navigation">
-              <Link to={`/questions/${submissionId}`}>
-                ← Questions de compréhension
-              </Link>
+              <Link to={`/questions/${submissionId}`}>{t.questions}</Link>
               <Link to={`/rapport/${submissionId}`}>
-                Consulter le rapport →
+                {t.consulterRapport}
               </Link>
             </div>
           </>
         )}
 
         <Link to="/" className="defi-retour">
-          ← Retour à l'accueil
+          {t.retourAccueil}
         </Link>
       </div>
     </main>
