@@ -19,6 +19,7 @@ import type {
   SubmissionStateResponse,
   TeacherValidationRequest,
   TeacherValidationResponse,
+  TutorStatusResponse,
   UserPublic,
 } from "../types/api";
 
@@ -38,6 +39,7 @@ export type TutorChatMessage = {
 
 export type TutorChatResponse = {
   answer: string;
+  used_remote_llm?: boolean;
 };
 
 export type TutorLanguage = "fr" | "en" | "wo";
@@ -308,10 +310,27 @@ export function validateReport(
     }
   );
 }
-// --- Tuteur IA ---
+export function rebuildAssignmentImage(
+  assignmentId: string
+): Promise<AssignmentOut> {
+  return request<AssignmentOut>(
+    `/assignments/${encodeURIComponent(assignmentId)}/rebuild-image`,
+    { method: "POST" }
+  );
+}
 
+// --- Tuteur IA post-TP ---
+
+export function getTutorStatus(
+  submissionId: string
+): Promise<TutorStatusResponse> {
+  return request<TutorStatusResponse>(
+    `/tutor/status/${encodeURIComponent(submissionId)}`
+  );
+}
 
 export function sendTutorChat(
+  submissionId: string,
   message: string,
   history: TutorChatMessage[],
   language: TutorLanguage = "fr"
@@ -319,6 +338,7 @@ export function sendTutorChat(
   return request<TutorChatResponse>("/tutor/chat", {
     method: "POST",
     body: JSON.stringify({
+      submission_id: submissionId,
       message,
       history,
       language,

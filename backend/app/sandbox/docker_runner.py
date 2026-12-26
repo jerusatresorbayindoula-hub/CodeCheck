@@ -18,12 +18,102 @@ MODULE_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s+No module named ['\"](
 SYNTAX_ERROR_RE = re.compile(r"SyntaxError:\s*(.+)")
 
 
-def _safe_filename(filename: str) -> str:
-    # Bloque tout chemin dangereux type ../../etc/passwd
-    name = Path(filename).name
-    if name != filename or not name.endswith(".py"):
+_RELPATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def normalize_safe_relpath(filename: str, *, require_py: bool = True) -> str:
+    """Valide un chemin relatif sur dans le depot (ex: 'stats.py' ou 'src/panier.py').
+    Bloque strictement '..', chemins absolus, lecteurs Windows, backslashes malveillants et noms vides.
+    """
+    raw = (filename or "").strip().replace("\\", "/")
+    while raw.startswith("./"):
+        raw = raw[2:]
+    if not raw or raw.startswith("/") or ":" in raw or "\x00" in raw:
         raise ValueError(f"Nom de fichier cible invalide : {filename}")
-    return name
+
+    parts = [p for p in raw.split("/") if p]
+    if not parts or any(p in {".", ".."} or not _RELPATH_SEGMENT_RE.match(p) for p in parts):
+        raise ValueError(f"Nom de fichier cible invalide : {filename}")
+
+    normalized = "/".join(parts)
+    if require_py and not normalized.endswith(".py"):
+        raise ValueError(f"Nom de fichier cible invalide : {filename}")
+    return normalized
+
+
+def _safe_filename(filename: str) -> str:
+    return normalize_safe_relpath(filename, require_py=True)
+
+
+def materialize_workspace_files(
+    tmp_dir: Path,
+    files_snapshot_json: str | None = None,
+    override_relpath: str | None = None,
+    override_content: str | None = None,
+) -> None:
+    """Reconstruit l'arborescence complete du depot etudiant dans tmp_dir (multi-dossiers/multi-fichiers).
+    Permissions 0755/0644 pour que Docker --user 1000:1000 puisse tout lire sous Linux/WSL2.
+    """
+    try:
+        os.chmod(tmp_dir, 0o755)
+    except OSError:
+        pass
+
+    tmp_root = tmp_dir.resolve()
+    entries: list[tuple[str, str]] = []
+    if files_snapshot_json:
+        try:
+            parsed = json.loads(files_snapshot_json)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, dict) and item.get("path"):
+                        entries.append((str(item["path"]), str(item.get("content", ""))))
+            elif isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    entries.append((str(k), str(v)))
+        except json.JSONDecodeError:
+            entries = []
+
+    for rel_raw, content in entries:
+        try:
+            rel_clean = normalize_safe_relpath(rel_raw, require_py=False)
+        except ValueError:
+            continue
+        dest = (tmp_root / rel_clean).resolve()
+        if not dest.is_relative_to(tmp_root):
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        for parent in dest.parents:
+            if parent == tmp_root or not parent.is_relative_to(tmp_root):
+                break
+            try:
+                os.chmod(parent, 0o755)
+            except OSError:
+                pass
+        dest.write_text(content, encoding="utf-8")
+        try:
+            os.chmod(dest, 0o644)
+        except OSError:
+            pass
+
+    if override_relpath is not None and override_content is not None:
+        safe_override = normalize_safe_relpath(override_relpath, require_py=True)
+        dest = (tmp_root / safe_override).resolve()
+        if not dest.is_relative_to(tmp_root):
+            raise ValueError(f"Chemin cible hors workspace : {override_relpath}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        for parent in dest.parents:
+            if parent == tmp_root or not parent.is_relative_to(tmp_root):
+                break
+            try:
+                os.chmod(parent, 0o755)
+            except OSError:
+                pass
+        dest.write_text(override_content, encoding="utf-8")
+        try:
+            os.chmod(dest, 0o644)
+        except OSError:
+            pass
 
 
 def _extract_test_errors(report: dict) -> list[dict]:
@@ -198,24 +288,20 @@ class DockerSandboxRunner:
         modified_code: str,
         target_file: str,
         hidden_tests_dir: Path,
+        files_snapshot_json: str | None = None,
     ) -> dict:
-        """Execute les tests caches sur le code modifie.
+        """Execute les tests caches sur le code modifie (avec toute l'arborescence multi-fichiers).
         SECURITE : renvoie UNIQUEMENT {status, passed, total} (jamais les logs ou assertions pytest !).
         """
-        safe_name = _safe_filename(target_file)
+        safe_rel = _safe_filename(target_file)
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_challenge_"))
         try:
-            # Sous Linux, mkdtemp cree un dossier 0700 illisible par --user 1000:1000 dans Docker
-            try:
-                os.chmod(tmp_dir, 0o755)
-            except OSError:
-                pass
-            target_path = tmp_dir / safe_name
-            target_path.write_text(modified_code, encoding="utf-8")
-            try:
-                os.chmod(target_path, 0o644)
-            except OSError:
-                pass
+            materialize_workspace_files(
+                tmp_dir,
+                files_snapshot_json=files_snapshot_json,
+                override_relpath=safe_rel,
+                override_content=modified_code,
+            )
             container_name = f"codecheck-chal-{uuid.uuid4().hex[:10]}"
             report_file = f"/tmp/cc_chal_{uuid.uuid4().hex[:12]}.json"
             inner_cmd = (

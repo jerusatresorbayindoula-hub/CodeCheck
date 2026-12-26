@@ -78,17 +78,38 @@ class SandboxTestAgent:
         self.adapter = adapter
 
     def checkout_and_capture(
-        self, repo_url: str, target_file: str
-    ) -> tuple[Path, list[dict], str | None, AgentStepTrace]:
+        self,
+        repo_url: str,
+        target_file: str,
+        public_test_cases: list[dict] | None = None,
+    ) -> tuple[Path, list[dict], str | None, str, AgentStepTrace]:
+        from app.sandbox.case_evaluator import resolve_target_file_in_repo
+
         t0 = time.perf_counter()
         repo_dir = self.adapter.checkout_repo(repo_url)
         files = capture_repo_files(repo_dir)
 
+        resolved_target = target_file
+        if not target_file or target_file.strip().lower() == "auto":
+            detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
+            resolved_target = detected or "auto"
+
         target_snapshot: str | None = None
-        try:
-            target_snapshot = self.adapter.fetch_source_snapshot(repo_dir, target_file)
-        except FileNotFoundError:
-            target_snapshot = None
+        if resolved_target and resolved_target.lower() != "auto":
+            try:
+                target_snapshot = self.adapter.fetch_source_snapshot(repo_dir, resolved_target)
+            except FileNotFoundError:
+                # Si le fichier explicite n'etait pas a la racine, tente l'auto-detection multi-dossiers si des cas existent
+                if public_test_cases:
+                    detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
+                    if detected:
+                        resolved_target = detected
+                        try:
+                            target_snapshot = self.adapter.fetch_source_snapshot(repo_dir, resolved_target)
+                        except FileNotFoundError:
+                            target_snapshot = None
+                else:
+                    target_snapshot = None
 
         duration_ms = int((time.perf_counter() - t0) * 1000)
         trace = AgentStepTrace(
@@ -97,10 +118,13 @@ class SandboxTestAgent:
             action="checkout_and_capture",
             status="ok",
             duration_ms=duration_ms,
-            summary=f"Dépôt cloné et {len(files)} fichier(s) capturé(s) pour inspection.",
+            summary=(
+                f"Dépôt cloné et {len(files)} fichier(s) capturé(s) pour inspection "
+                f"(fichier principal : {resolved_target})."
+            ),
             uses_llm=False,
         )
-        return repo_dir, files, target_snapshot, trace
+        return repo_dir, files, target_snapshot, resolved_target, trace
 
     def run_public_tests(
         self,

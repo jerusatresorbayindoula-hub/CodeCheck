@@ -7,7 +7,7 @@ import {
   useNavigate,
   useSearchParams,
 } from "react-router-dom";
-import { Sun, Moon, Sparkles, Globe } from "lucide-react";
+import { Sun, Moon, Globe, Lock } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import "./App.css";
 
@@ -31,7 +31,6 @@ import RapportPage from "./pages/RapportPage";
 import EnseignantPage from "./pages/EnseignantPage";
 import CreerTpPage from "./pages/CreerTpPage";
 import TuteurIAPage from "./pages/outils-ia/TuteurIAPage";
-import DiagrammesPage from "./pages/outils-ia/DiagrammesPage";
 
 /* =========================================================
    TRADUCTIONS DE L'APPLICATION PRINCIPALE
@@ -88,17 +87,9 @@ const traductions = {
     erreurServeur:
       "Impossible de contacter le serveur. Vérifiez que le backend est démarré.",
     piedPage: "Projet Hackathon Agents IA ISI",
-    titreOutils: "Des outils pour mieux apprendre",
-    descriptionOutils:
-      "Découvrez nos assistants intelligents pour comprendre votre code et visualiser les concepts de programmation.",
-    tuteurIA: "Tuteur IA vocal",
-    descriptionTuteur:
-      "Posez vos questions et écoutez les explications pour mieux comprendre la programmation.",
-    decouvrirTuteur: "Découvrir le tuteur IA →",
-    generateurDiagrammes: "Générateur de diagrammes",
-    descriptionDiagrammes:
-      "Préparez des diagrammes UML et des organigrammes à partir de votre description.",
-    creerDiagramme: "Créer un diagramme →",
+    connexionRequiseSoumission: "Connexion GitHub requise pour soumettre un TP",
+    explicationConnexionSoumission:
+      "Connectez-vous avec votre compte GitHub afin d'identifier votre copie, lier vos dépôts et sécuriser votre évaluation.",
     pageIntrouvable: "Page introuvable",
     descriptionPageIntrouvable: "La page demandée n'existe pas.",
     retourAccueil: "Retour à l'accueil",
@@ -154,17 +145,9 @@ const traductions = {
     erreurServeur:
       "Could not contact the server. Make sure the backend is running.",
     piedPage: "ISI AI Agents Hackathon Project",
-    titreOutils: "Tools to help you learn",
-    descriptionOutils:
-      "Discover intelligent assistants to help you understand code and visualize programming concepts.",
-    tuteurIA: "AI voice tutor",
-    descriptionTuteur:
-      "Ask questions and listen to explanations to better understand programming.",
-    decouvrirTuteur: "Explore the AI tutor →",
-    generateurDiagrammes: "Diagram generator",
-    descriptionDiagrammes:
-      "Create UML diagrams and flowcharts from your description.",
-    creerDiagramme: "Create a diagram →",
+    connexionRequiseSoumission: "GitHub sign-in required to submit an assignment",
+    explicationConnexionSoumission:
+      "Sign in with your GitHub account to identify your work, list your repositories, and secure your evaluation.",
     pageIntrouvable: "Page not found",
     descriptionPageIntrouvable: "The requested page does not exist.",
     retourAccueil: "Back to home",
@@ -183,12 +166,12 @@ const traductions = {
     deconnexion: "Génn",
     connexionGithub: "Dugg ci GitHub",
     connexionCours: "Mi ngi dugg...",
-    connexionEtudiant: "Duggug jàngalekat ci GitHub:",
+    connexionEtudiant: "Duggug taalibe ci GitHub :",
     pseudoGithub: "Sa turu GitHub (misal: papi343)",
     nomComplet: "Sa tur ak sa sant (bu la neexee)",
     continuer: "Jall",
     fermer: "Tëj",
-    erreurGithub: "Mëneesul seet xaalisu GitHub. Jéemaatal.",
+    erreurGithub: "Mëneesul seet configuration GitHub bi. Jéemaatal.",
     erreurIdentifiant: "Bindal sa turu GitHub.",
     erreurConnexion: "Dugg bi antuwul. Jéemaatal.",
     apprentissage: "NDIMBALU JÀNG AK XEL MU DOOLE",
@@ -208,7 +191,7 @@ const traductions = {
       "Dugal sa xibaar ngir tambali seet sa devoir.",
     identifiantTP: "Turu devoir bi",
     exempleTP: "Misal: tp1",
-    nomEtudiant: "Turu jàngalekat bi",
+    nomEtudiant: "Turu taalibe bi",
     exempleNom: "Misal: Aminata Diallo",
     urlDepot: "Adreesu dépôt GitHub",
     aideDepot:
@@ -220,17 +203,9 @@ const traductions = {
     erreurServeur:
       "Mëneesul jokkoo ak serveur bi. Seetal ndax backend bi dox na.",
     piedPage: "Porose Hackathon Agents IA ISI",
-    titreOutils: "Jumtukaay yi ngir gën a jàng",
-    descriptionOutils:
-      "Gis ay ndimbal yu xel ngir xam sa kod te gis ni porogaraam yi di doxee.",
-    tuteurIA: "Ndimbal IA bu wax",
-    descriptionTuteur:
-      "Laajal sa laaj te déglu tontu yi ngir gën a xam porogaraam.",
-    decouvrirTuteur: "Xool ndimbal IA bi →",
-    generateurDiagrammes: "Defarkat diagramme",
-    descriptionDiagrammes:
-      "Defar diagramme UML ak organigramme ci sa leeral.",
-    creerDiagramme: "Defar diagramme →",
+    connexionRequiseSoumission: "Danga war a dugg ci GitHub ngir yónnee TP",
+    explicationConnexionSoumission:
+      "Duggal ak sa kont GitHub ngir xam sa liggéey, gis sa dépôt yi te aar sa natt.",
     pageIntrouvable: "Gisuñu xët wi",
     descriptionPageIntrouvable: "Xët wi nga seet amul.",
     retourAccueil: "Dellusi ci dal bi",
@@ -394,18 +369,6 @@ function Layout({ children }: { children: ReactNode }) {
           <Link to="/">{texte.accueil}</Link>
 
           <Link to="/#soumission">{texte.soumettreTP}</Link>
-
-          <Link
-            to="/outils-ia"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "6px",
-            }}
-          >
-            <Sparkles size={17} strokeWidth={1.8} />
-            {texte.outilsIA}
-          </Link>
 
           <Link to="/enseignant">{texte.enseignant}</Link>
 
@@ -780,7 +743,41 @@ function AccueilPage() {
 
           <p>{texte.descriptionSoumission}</p>
 
-          <form className="formulaire" onSubmit={gererSoumission}>
+          {!user ? (
+            <div
+              style={{
+                padding: "24px",
+                borderRadius: "14px",
+                border: "1px solid var(--bordure)",
+                background: "var(--fond-secondaire)",
+                textAlign: "left",
+                display: "flex",
+                flexDirection: "column",
+                gap: "12px",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                <Lock size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
+                <strong>{texte.connexionRequiseSoumission}</strong>
+              </div>
+              <p style={{ margin: 0, color: "var(--texte-secondaire)", fontSize: "14px" }}>
+                {texte.explicationConnexionSoumission}
+              </p>
+              <div>
+                <button
+                  type="button"
+                  className="bouton-principal"
+                  style={{ border: "none", cursor: "pointer" }}
+                  onClick={() => {
+                    window.location.href = getGithubLoginUrl();
+                  }}
+                >
+                  {texte.connexionGithub}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <form className="formulaire" onSubmit={gererSoumission}>
             <label htmlFor="assignment">{texte.identifiantTP}</label>
 
             {assignments.length > 0 ? (
@@ -895,6 +892,7 @@ function AccueilPage() {
               {chargement ? texte.envoiCours : texte.soumettreMonTP}
             </button>
           </form>
+          )}
 
           {erreur && (
             <p
@@ -923,48 +921,6 @@ function AccueilPage() {
         © {new Date().getFullYear()} CodeCheck — {texte.piedPage}
       </footer>
     </div>
-  );
-}
-
-/* =========================================================
-   PAGE DES OUTILS IA
-========================================================= */
-
-function OutilsIAPage() {
-  const { i18n } = useTranslation();
-  const langue = obtenirLangue(i18n.resolvedLanguage || i18n.language);
-  const texte = traductions[langue];
-
-  return (
-    <main className="accueil">
-      <p className="etiquette">{texte.outilsIA.toUpperCase()}</p>
-
-      <h1>{texte.titreOutils}</h1>
-
-      <p className="description">{texte.descriptionOutils}</p>
-
-      <div className="informations">
-        <div>
-          <h2>{texte.tuteurIA}</h2>
-
-          <p>{texte.descriptionTuteur}</p>
-
-          <Link to="/outils-ia/tuteur" className="bouton-principal">
-            {texte.decouvrirTuteur}
-          </Link>
-        </div>
-
-        <div>
-          <h2>{texte.generateurDiagrammes}</h2>
-
-          <p>{texte.descriptionDiagrammes}</p>
-
-          <Link to="/outils-ia/diagrammes" className="bouton-principal">
-            {texte.creerDiagramme}
-          </Link>
-        </div>
-      </div>
-    </main>
   );
 }
 
@@ -1097,10 +1053,10 @@ function App() {
         />
 
         <Route
-          path="/outils-ia"
+          path="/tuteur/:submissionId"
           element={
             <Layout>
-              <OutilsIAPage />
+              <TuteurIAPage />
             </Layout>
           }
         />
@@ -1110,15 +1066,6 @@ function App() {
           element={
             <Layout>
               <TuteurIAPage />
-            </Layout>
-          }
-        />
-
-        <Route
-          path="/outils-ia/diagrammes"
-          element={
-            <Layout>
-              <DiagrammesPage />
             </Layout>
           }
         />

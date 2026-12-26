@@ -44,7 +44,7 @@ i18n.use(initReactI18next).init({
   },
 });
 
-i18n.on("languageChanged", (langue) => {
+i18n.on("languageChanged", (langue: string) => {
   if (typeof window !== "undefined") {
     localStorage.setItem("codecheck-langue", langue);
   }

@@ -1,5 +1,6 @@
 ﻿
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Link, useParams } from "react-router-dom";
 import {
   Volume2,
   Send,
@@ -18,9 +19,14 @@ import {
   Plus,
   History,
   MessageSquare,
+  Lock,
+  Loader2,
+  ArrowLeft,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { sendTutorChat } from "../../api/client";
+import { getTutorStatus, sendTutorChat } from "../../api/client";
+import { useAuth } from "../../context/AuthContext";
+import type { TutorStatusResponse } from "../../types/api";
 
 type Message = {
   role: "assistant" | "user";
@@ -52,8 +58,16 @@ type ReconnaissanceVocale = {
 type ConstructeurVocal = new () => ReconnaissanceVocale;
 type Langue = "fr" | "en" | "wo";
 
-const CLE_CONVERSATION = "codecheck-tuteur-messages";
-const CLE_HISTORIQUE = "codecheck-tuteur-historique";
+const CLE_CONVERSATION_PREFIX = "codecheck-tuteur-messages-";
+const CLE_HISTORIQUE_PREFIX = "codecheck-tuteur-historique-";
+
+function cleConversation(submissionId: string): string {
+  return `${CLE_CONVERSATION_PREFIX}${submissionId}`;
+}
+
+function cleHistorique(submissionId: string): string {
+  return `${CLE_HISTORIQUE_PREFIX}${submissionId}`;
+}
 
 type Conversation = {
   id: string;
@@ -292,9 +306,9 @@ function verifierMessages(donnees: unknown): donnees is Message[] {
   );
 }
 
-function recupererMessages(langue: Langue): Message[] {
+function recupererMessages(langue: Langue, submissionId: string): Message[] {
   try {
-    const sauvegarde = localStorage.getItem(CLE_CONVERSATION);
+    const sauvegarde = localStorage.getItem(cleConversation(submissionId));
 
     if (sauvegarde) {
       const donnees: unknown = JSON.parse(sauvegarde);
@@ -362,9 +376,9 @@ function verifierConversation(donnee: unknown): donnee is Conversation {
   );
 }
 
-function recupererHistorique(langue: Langue): HistoriqueConversations {
+function recupererHistorique(langue: Langue, submissionId: string): HistoriqueConversations {
   try {
-    const sauvegarde = localStorage.getItem(CLE_HISTORIQUE);
+    const sauvegarde = localStorage.getItem(cleHistorique(submissionId));
 
     if (sauvegarde) {
       const donnees: unknown = JSON.parse(sauvegarde);
@@ -400,7 +414,7 @@ function recupererHistorique(langue: Langue): HistoriqueConversations {
       }
     }
 
-    const anciensMessages = recupererMessages(langue);
+    const anciensMessages = recupererMessages(langue, submissionId);
     const premiereConversation = creerConversation(anciensMessages, langue);
 
     return {
@@ -459,9 +473,17 @@ function obtenirConstructeurVocal(): ConstructeurVocal | undefined {
 }
 
 export default function TuteurIAPage() {
+  const { submissionId = "" } = useParams<{ submissionId?: string }>();
+  const { user } = useAuth();
   const { i18n } = useTranslation();
   const langue = obtenirLangue(i18n.resolvedLanguage || i18n.language);
   const t: Textes = textes[langue];
+
+  const storageKeyId = submissionId || "locked";
+
+  const [tutorStatus, setTutorStatus] = useState<TutorStatusResponse | null>(null);
+  const [statusLoading, setStatusLoading] = useState(Boolean(submissionId));
+  const [statusError, setStatusError] = useState("");
 
   const [question, setQuestion] = useState("");
   const [chargement, setChargement] = useState(false);
@@ -480,7 +502,7 @@ export default function TuteurIAPage() {
   const reconnaissanceRef = useRef<ReconnaissanceVocale | null>(null);
 
   const [historique, setHistorique] = useState<HistoriqueConversations>(() =>
-    recupererHistorique(langue),
+    recupererHistorique(langue, storageKeyId),
   );
 
   const [conversationActiveId, setConversationActiveId] = useState(
@@ -494,6 +516,36 @@ export default function TuteurIAPage() {
 
     return conversation?.messages ?? [messageBienvenue(langue)];
   });
+
+  useEffect(() => {
+    if (!submissionId || !user) {
+      setStatusLoading(false);
+      setTutorStatus(null);
+      return;
+    }
+    let actif = true;
+    setStatusLoading(true);
+    setStatusError("");
+    getTutorStatus(submissionId)
+      .then((res) => {
+        if (actif) setTutorStatus(res);
+      })
+      .catch((err) => {
+        if (actif) {
+          setStatusError(
+            err instanceof Error
+              ? err.message
+              : "Impossible de vérifier l'accès au Tuteur IA.",
+          );
+        }
+      })
+      .finally(() => {
+        if (actif) setStatusLoading(false);
+      });
+    return () => {
+      actif = false;
+    };
+  }, [submissionId, user]);
 
   useEffect(() => {
     setSupportMicro(Boolean(obtenirConstructeurVocal()));
@@ -529,20 +581,22 @@ export default function TuteurIAPage() {
   }, [messages, conversationActiveId, langue]);
 
   useEffect(() => {
+    if (!submissionId) return;
     try {
-      localStorage.setItem(CLE_HISTORIQUE, JSON.stringify(historique));
+      localStorage.setItem(cleHistorique(submissionId), JSON.stringify(historique));
     } catch (erreur) {
       console.error("Impossible de sauvegarder l'historique :", erreur);
     }
-  }, [historique]);
+  }, [historique, submissionId]);
 
   useEffect(() => {
+    if (!submissionId) return;
     try {
-      localStorage.setItem(CLE_CONVERSATION, JSON.stringify(messages));
+      localStorage.setItem(cleConversation(submissionId), JSON.stringify(messages));
     } catch (erreur) {
       console.error("Impossible de sauvegarder la conversation :", erreur);
     }
-  }, [messages]);
+  }, [messages, submissionId]);
 
   useEffect(() => {
     setMessages((anciens) =>
@@ -786,6 +840,7 @@ export default function TuteurIAPage() {
 
     try {
       const resultat = await sendTutorChat(
+        submissionId,
         texteQuestion,
         historiqueMessages,
         langue,
@@ -939,11 +994,168 @@ export default function TuteurIAPage() {
     return a.name.localeCompare(b.name);
   });
 
+  const raccourcisPostTp: Record<Langue, { label: string; prompt: string }[]> = {
+    fr: [
+      {
+        label: "Explique ce qui m'a échappé",
+        prompt:
+          "Peux-tu m'expliquer en profondeur les notions que j'ai mal comprises ou les erreurs constatées dans mon TP ?",
+      },
+      {
+        label: "Autres façons de coder ce TP",
+        prompt:
+          "Montre-moi 2 ou 3 autres façons propres et idiomatiques de coder ce TP en Python, et compare-les avec ma solution.",
+      },
+      {
+        label: "Conseils pour progresser",
+        prompt:
+          "Quels conseils concrets et bonnes pratiques me donnes-tu pour progresser à partir de ce TP ?",
+      },
+    ],
+    en: [
+      {
+        label: "Explain what I missed",
+        prompt:
+          "Can you deeply explain the concepts I missed or the mistakes found in my assignment?",
+      },
+      {
+        label: "Other ways to code this",
+        prompt:
+          "Show me 2 or 3 alternative, clean Pythonic ways to code this assignment and compare them with my solution.",
+      },
+      {
+        label: "Tips to improve",
+        prompt:
+          "What concrete advice and best practices do you recommend so I can improve after this assignment?",
+      },
+    ],
+    wo: [
+      {
+        label: "Leeral li ma gëna jafe",
+        prompt:
+          "Man nga ma leeral bu baax li ma juum walla li ma xamul woon ci sama TP bi ?",
+      },
+      {
+        label: "Yeneen yooni bind kod bi",
+        prompt:
+          "Wone ma 2 walla 3 yeneen yoon yu rafet ci Python ngir defar TP bii, nga méngale ko ak sama kod.",
+      },
+      {
+        label: "Ndigal ngir jëm kanam",
+        prompt:
+          "Yan ndigal nga ma jox ngir ma gën a yokk sama xam-xam ci porogaraam gannaaw TP bii ?",
+      },
+    ],
+  };
+
+  if (!submissionId || !user || statusLoading || statusError || !tutorStatus?.allowed) {
+    const lockTitle =
+      langue === "en"
+        ? "Post-TP AI Tutor Locked"
+        : langue === "wo"
+          ? "Ndimbalukaay IA bi tëju na"
+          : "Tuteur IA verrouillé (mode post-TP uniquement)";
+
+    const lockMessage = !user
+      ? langue === "en"
+        ? "Sign in with GitHub and complete your assignment first to unlock the AI Tutor."
+        : langue === "wo"
+          ? "Duggal ci GitHub te matal sa TP balaa ngay ubbi Ndimbalukaay IA bi."
+          : "Connectez-vous avec GitHub et terminez d'abord votre TP pour débloquer le Tuteur IA."
+      : !submissionId
+        ? langue === "en"
+          ? "To prevent cheating during evaluations, the AI Tutor is only accessible from your final report once your assignment is completed."
+          : langue === "wo"
+            ? "Ngir bañ ñu njuum ci natt yi, Ndimbalukaay IA bi ci sa rapport bu mujj rekk lay ubbeeku."
+            : "Pour éviter toute triche pendant les questions ou le défi, le Tuteur IA s'ouvre uniquement depuis votre rapport final une fois le TP terminé."
+        : statusError ||
+          tutorStatus?.reason ||
+          (langue === "en"
+            ? "Complete your current assignment evaluation to unlock the AI Tutor."
+            : "Terminez votre évaluation en cours pour débloquer le Tuteur IA.");
+
+    return (
+      <main
+        className="mx-auto w-full max-w-3xl space-y-6 p-4 md:p-8"
+        style={{ color: "var(--texte)" }}
+      >
+        <section
+          className="space-y-4 rounded-2xl border p-6"
+          style={{ borderColor: "var(--bordure)", background: "var(--fond-secondaire)" }}
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-400">
+              {statusLoading ? <Loader2 size={22} className="animate-spin" /> : <Lock size={22} />}
+            </div>
+            <div>
+              <h1 className="text-xl font-bold">{lockTitle}</h1>
+              <p className="text-xs" style={{ color: "var(--texte-secondaire)" }}>
+                CodeCheck · Anti-triche &amp; Accompagnement post-TP
+              </p>
+            </div>
+          </div>
+
+          {!statusLoading && (
+            <p className="text-sm leading-6" style={{ color: "var(--texte-secondaire)" }}>
+              {lockMessage}
+            </p>
+          )}
+
+          <div className="flex flex-wrap gap-3 pt-2">
+            {submissionId && (
+              <Link
+                to={`/rapport/${submissionId}`}
+                className="inline-flex items-center gap-2 rounded-xl border px-4 py-2 text-sm font-medium"
+                style={{
+                  borderColor: "var(--bordure)",
+                  background: "var(--verre)",
+                  color: "var(--texte)",
+                  textDecoration: "none",
+                }}
+              >
+                <ArrowLeft size={16} />
+                {langue === "en" ? "Back to report" : langue === "wo" ? "Dellu ci rapport bi" : "Retour au rapport"}
+              </Link>
+            )}
+            <Link
+              to="/"
+              className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white"
+              style={{ textDecoration: "none" }}
+            >
+              {langue === "en" ? "Back to home" : langue === "wo" ? "Dellu ci dal bi" : "Retour à l'accueil"}
+            </Link>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
   return (
     <main
       className="mx-auto w-full max-w-5xl space-y-6 p-4 md:p-6"
       style={{ color: "var(--texte)" }}
     >
+      <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+        <Link
+          to={`/rapport/${submissionId}`}
+          className="inline-flex items-center gap-2 rounded-xl border px-3 py-1.5"
+          style={{
+            borderColor: "var(--bordure)",
+            background: "var(--verre)",
+            color: "var(--texte)",
+            textDecoration: "none",
+          }}
+        >
+          <ArrowLeft size={15} />
+          {langue === "en" ? "Back to my TP report" : langue === "wo" ? "Dellu ci rapportu TP bi" : "Retour au rapport du TP"}
+        </Link>
+        <span className="text-xs" style={{ color: "var(--texte-secondaire)" }}>
+          TP : <strong>{tutorStatus.assignment_title}</strong>
+          {tutorStatus.score_total !== null && tutorStatus.score_total !== undefined
+            ? ` · ${tutorStatus.score_total}/100`
+            : ""}
+        </span>
+      </div>
       <header className="flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-500/15 text-indigo-500">
@@ -1239,6 +1451,25 @@ export default function TuteurIAPage() {
         </div>
 
         <form onSubmit={envoyerQuestion} className="border-t p-4" style={{ borderColor: "var(--bordure)" }}>
+          <div className="mb-3 flex flex-wrap gap-2">
+            {raccourcisPostTp[langue].map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                disabled={chargement}
+                onClick={() => void envoyerTexte(item.prompt)}
+                className="rounded-full border px-3 py-1.5 text-xs font-medium transition hover:border-indigo-500/60 hover:bg-indigo-500/10 disabled:opacity-50"
+                style={{
+                  borderColor: "var(--bordure)",
+                  background: "var(--fond-secondaire)",
+                  color: "var(--texte)",
+                }}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+
           <label htmlFor="question-tuteur" className="mb-2 block text-sm font-medium">
             {t.question}
           </label>

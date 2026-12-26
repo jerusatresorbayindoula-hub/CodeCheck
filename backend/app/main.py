@@ -10,7 +10,13 @@ from sqlalchemy import inspect, select, text
 from app.api.routes import router as api_router
 from app.auth.routes import router as auth_router
 from app.auth.security import hash_password
-from app.config import ASSIGNMENTS_DIR, DEMO_TEACHER_PASSWORD as CONFIG_DEMO_PASSWORD, FRONTEND_ORIGIN
+from app.config import (
+    ASSIGNMENTS_DIR,
+    DEMO_TEACHER_PASSWORD as CONFIG_DEMO_PASSWORD,
+    FRONTEND_ORIGIN,
+    JWT_SECRET,
+    TEACHER_INVITE_CODE,
+)
 from app.db.database import SessionLocal, engine
 from app.db.models import Assignment, Base, ClassRoom, User
 
@@ -105,6 +111,14 @@ def _ensure_schema_columns() -> None:
     if "assignments" in tables:
         a_cols = {c["name"] for c in insp.get_columns("assignments")}
         with engine.begin() as conn:
+            if "class_id" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN class_id VARCHAR(36) NULL"))
+            if "teacher_id" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN teacher_id VARCHAR(36) NULL"))
+            if "description" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN description TEXT NULL"))
+            if "instructions" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN instructions TEXT NULL"))
             if "public_test_cases_json" not in a_cols:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN public_test_cases_json TEXT NULL"))
             if "hidden_test_cases_json" not in a_cols:
@@ -117,10 +131,15 @@ def _ensure_schema_columns() -> None:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN image_status VARCHAR(20) NULL"))
             if "image_build_log" not in a_cols:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN image_build_log TEXT NULL"))
+            if engine.dialect.name == "mysql":
+                for col_name in ("public_test_cases_json", "hidden_test_cases_json"):
+                    conn.execute(text(f"ALTER TABLE assignments MODIFY COLUMN {col_name} LONGTEXT NULL"))
 
     if "submissions" in tables:
         s_cols = {c["name"] for c in insp.get_columns("submissions")}
         with engine.begin() as conn:
+            if "student_id" not in s_cols:
+                conn.execute(text("ALTER TABLE submissions ADD COLUMN student_id VARCHAR(36) NULL"))
             if "challenge_started_at" not in s_cols:
                 conn.execute(text("ALTER TABLE submissions ADD COLUMN challenge_started_at DATETIME NULL"))
             if "challenge_attempts" not in s_cols:
@@ -151,6 +170,14 @@ async def lifespan(_app: FastAPI):
     Base.metadata.create_all(bind=engine)
     _ensure_schema_columns()
     seed_default_assignments()
+    if JWT_SECRET == "codecheck-dev-secret-change-me-2026":
+        logger.warning(
+            "SECURITE : JWT_SECRET utilise encore la valeur par defaut ! Definissez un secret fort dans backend/.env."
+        )
+    if TEACHER_INVITE_CODE == "ISI-TEACHER-2026":
+        logger.warning(
+            "SECURITE : TEACHER_INVITE_CODE utilise encore la valeur par defaut ! Changez-le dans backend/.env."
+        )
     logger.info("CodeCheck API demarree (tables creees, prof demo et TP1 prets).")
     yield
 

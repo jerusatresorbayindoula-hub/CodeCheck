@@ -5,7 +5,13 @@ from typing import Protocol
 class LLMClient(Protocol):
     is_remote_llm: bool
 
-    def chat(self, message: str, history: list[dict], language: str = "fr") -> str: ...
+    def chat(
+        self,
+        message: str,
+        history: list[dict],
+        language: str = "fr",
+        tp_context: dict | None = None,
+    ) -> str: ...
 
     def format_question(
         self, code_snippet: str, raw_prompt: str, computed_answer: str

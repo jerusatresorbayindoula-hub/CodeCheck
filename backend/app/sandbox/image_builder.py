@@ -12,12 +12,14 @@ from app.db.models import Assignment
 
 logger = logging.getLogger("codecheck.sandbox.image_builder")
 
-# Validation stricte des paquets PyPI : uniquement nom + operateur de version standard
-# Bloque toute URL (http://, git+), option pip (--index-url), chemin ou injection shell
+# Validation stricte des paquets PyPI (PEP 508) : nom + extras optionnels [a,b] + bornes de version multiples
+# Bloque toute URL (http://, git+), option pip (--index-url), chemin, @, espaces ou injection shell
 _PKG_SPEC_RE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}(?:(?:==|>=|<=|~=|!=|>|<)[A-Za-z0-9.*+_!-]{1,40})?$"
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}"
+    r"(?:\[[A-Za-z0-9._,-]{1,60}\])?"
+    r"(?:(?:==|>=|<=|~=|!=|>|<)[A-Za-z0-9.*+_!-]{1,40}(?:,(?:==|>=|<=|~=|!=|>|<)[A-Za-z0-9.*+_!-]{1,40})*)?$"
 )
-MAX_DEPENDENCIES = 15
+MAX_DEPENDENCIES = 25
 
 
 class DependencyValidationError(ValueError):
@@ -61,7 +63,7 @@ def build_assignment_image(
     assignment_id: str,
     dependencies: list[str],
     session_factory=SessionLocal,
-    timeout_seconds: int = 180,
+    timeout_seconds: int = 300,
 ) -> dict:
     """Construit une image Docker dediee au TP avec les dependances validees par le prof.
 

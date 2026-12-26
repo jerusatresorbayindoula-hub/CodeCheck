@@ -75,6 +75,12 @@ class RepoFetcher:
                 [
                     "git",
                     "clone",
+                    "-c",
+                    "core.symlinks=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "protocol.file.allow=never",
                     "--depth",
                     "1",
                     "--single-branch",

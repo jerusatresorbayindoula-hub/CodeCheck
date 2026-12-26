@@ -6,14 +6,20 @@ import {
   AlertTriangle,
   CheckCircle2,
   FlaskConical,
+  FolderSearch,
   Loader2,
   Lock,
   Package,
   PenLine,
   Plus,
+  Search,
   Trash2,
 } from "lucide-react";
-import { createAssignment, getAssignment } from "../api/client";
+import {
+  createAssignment,
+  getAssignment,
+  rebuildAssignmentImage,
+} from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import type { AssignmentOut, TestCaseSpec } from "../types/api";
 import "./CreerTpPage.css";
@@ -235,6 +241,47 @@ const traductions: Record<Langue, Record<string, string>> = {
   },
 };
 
+const NEW_CLASS_SENTINEL = "__NEW_CLASS__";
+
+const DEPENDENCY_CATALOG: {
+  category: Record<Langue, string>;
+  items: { pkg: string; hint: string }[];
+}[] = [
+  {
+    category: { fr: "Data & Math", en: "Data & Math", wo: "Data & Xayma" },
+    items: [
+      { pkg: "numpy", hint: "tableaux & calcul" },
+      { pkg: "pandas", hint: "dataframes CSV/Excel" },
+      { pkg: "scipy", hint: "calcul scientifique" },
+      { pkg: "matplotlib", hint: "graphiques" },
+      { pkg: "scikit-learn", hint: "machine learning" },
+      { pkg: "sympy", hint: "algèbre symbolique" },
+    ],
+  },
+  {
+    category: { fr: "Web, API & Validation", en: "Web, API & Validation", wo: "Web & API" },
+    items: [
+      { pkg: "requests", hint: "client HTTP" },
+      { pkg: "httpx", hint: "HTTP async/sync" },
+      { pkg: "fastapi", hint: "API REST" },
+      { pkg: "flask", hint: "micro-framework web" },
+      { pkg: "pydantic[email]", hint: "validation & schémas" },
+      { pkg: "beautifulsoup4", hint: "parsing HTML/XML" },
+    ],
+  },
+  {
+    category: { fr: "Utilitaires & Formatage", en: "Utilities & Formatting", wo: "Jumtukaay yi" },
+    items: [
+      { pkg: "humanize", hint: "tailles & dates lisibles" },
+      { pkg: "tabulate", hint: "tableaux texte" },
+      { pkg: "faker", hint: "données factices" },
+      { pkg: "pillow", hint: "images" },
+      { pkg: "pyyaml", hint: "fichiers YAML" },
+      { pkg: "python-dateutil", hint: "dates avancées" },
+    ],
+  },
+];
+
 interface CaseRow {
   functionName: string;
   argsJson: string;
@@ -243,8 +290,10 @@ interface CaseRow {
 }
 
 function parseDependenciesInput(raw: string): string[] {
+  // Ne casse pas les doubles bornes PEP 508 (ex: numpy>=1.26,<2.0) :
+  // coupe sur retour a la ligne, ';', ou ',' suivi d'un nom de paquet (lettre/chiffre)
   return raw
-    .split(/[\n,]+/)
+    .split(/[\n;]+|,(?=\s*[A-Za-z0-9])/)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -305,13 +354,28 @@ function CreerTpPage() {
 
   const { user } = useAuth();
   const isTeacher = user?.role === "teacher";
-  const defaultClass = user?.classes?.[0]?.code || "L3GL-ISI";
+  const [extraClasses, setExtraClasses] = useState<{ code: string; name: string }[]>([]);
+  const teacherClasses = [
+    ...(user?.classes || []),
+    ...extraClasses.filter(
+      (ec) => !(user?.classes || []).some((uc) => uc.code.toUpperCase() === ec.code.toUpperCase())
+    ),
+  ];
+  const defaultClass = teacherClasses[0]?.code || "L3GL-ISI";
 
   const [titre, setTitre] = useState("");
-  const [classCode, setClassCode] = useState(defaultClass);
+  const [selectedClass, setSelectedClass] = useState(
+    teacherClasses.length > 0 ? defaultClass : NEW_CLASS_SENTINEL
+  );
+  const [newClassCode, setNewClassCode] = useState(
+    teacherClasses.length > 0 ? "" : "L3GL-ISI"
+  );
   const [description, setDescription] = useState("");
   const [langage, setLangage] = useState("Python");
-  const [targetFile, setTargetFile] = useState("tri.py");
+  const [targetMode, setTargetMode] = useState<"auto" | "custom">("auto");
+  const [targetFile, setTargetFile] = useState("");
+  const [selectedDeps, setSelectedDeps] = useState<string[]>([]);
+  const [depSearch, setDepSearch] = useState("");
   const [dependenciesRaw, setDependenciesRaw] = useState("");
   const [consignes, setConsignes] = useState("");
   const [publicCases, setPublicCases] = useState<CaseRow[]>([
@@ -324,6 +388,22 @@ function CreerTpPage() {
   const [erreur, setErreur] = useState("");
   const [envoi, setEnvoi] = useState(false);
   const [createdTp, setCreatedTp] = useState<AssignmentOut | null>(null);
+
+  useEffect(() => {
+    if (
+      teacherClasses.length > 0 &&
+      selectedClass !== NEW_CLASS_SENTINEL &&
+      !teacherClasses.some((c) => c.code === selectedClass)
+    ) {
+      setSelectedClass(teacherClasses[0].code);
+    }
+  }, [teacherClasses, selectedClass]);
+
+  function toggleDep(pkg: string) {
+    setSelectedDeps((prev) =>
+      prev.includes(pkg) ? prev.filter((item) => item !== pkg) : [...prev, pkg]
+    );
+  }
 
   useEffect(() => {
     if (!createdTp || createdTp.image_status !== "building") return;
@@ -358,7 +438,12 @@ function CreerTpPage() {
     setErreur("");
     setCreatedTp(null);
 
-    if (!titre.trim() || !description.trim() || !consignes.trim()) {
+    const resolvedClassCode =
+      selectedClass === NEW_CLASS_SENTINEL
+        ? newClassCode.trim().toUpperCase()
+        : selectedClass.trim().toUpperCase();
+
+    if (!titre.trim() || !resolvedClassCode || !description.trim() || !consignes.trim()) {
       setErreur(t("erreurChamps"));
       return;
     }
@@ -376,26 +461,55 @@ function CreerTpPage() {
       return;
     }
 
-    const deps =
+    const cleanTarget =
+      targetMode === "auto" ? "auto" : (targetFile.trim() || "auto");
+    if (cleanTarget !== "stats.py" && pubSpecs.length === 0) {
+      setErreur(
+        langue === "en"
+          ? "Add at least one public test case for a custom assignment."
+          : langue === "wo"
+            ? "Yokkal benn test bu ñépp man a gis ngir TP bu bees bii."
+            : "Ajoutez au moins un cas de test public pour un TP personnalisé (ex. fonction + arguments + résultat attendu)."
+      );
+      return;
+    }
+
+    const customDeps =
       langage.toLowerCase() === "python"
         ? parseDependenciesInput(dependenciesRaw)
+        : [];
+    const deps =
+      langage.toLowerCase() === "python"
+        ? Array.from(new Set([...selectedDeps, ...customDeps]))
         : [];
 
     setEnvoi(true);
 
     try {
       const created = await createAssignment({
-        class_code: classCode.trim() || defaultClass,
+        class_code: resolvedClassCode,
         title: titre.trim(),
         description: description.trim(),
         instructions: consignes.trim(),
         language: langage.toLowerCase(),
-        challenge_target_file: targetFile.trim() || "stats.py",
+        challenge_target_file: cleanTarget,
         challenge_prompt: consignes.trim(),
         public_test_cases: pubSpecs,
         hidden_test_cases: hidSpecs,
         dependencies: deps,
       });
+
+      if (
+        selectedClass === NEW_CLASS_SENTINEL &&
+        !teacherClasses.some((c) => c.code.toUpperCase() === created.class_code.toUpperCase())
+      ) {
+        setExtraClasses((prev) => [
+          ...prev,
+          { code: created.class_code, name: `Classe ${created.class_code}` },
+        ]);
+        setSelectedClass(created.class_code);
+        setNewClassCode("");
+      }
 
       setCreatedTp(created);
       setMessage(
@@ -405,7 +519,11 @@ function CreerTpPage() {
       setTitre("");
       setDescription("");
       setConsignes("");
+      setSelectedDeps([]);
+      setDepSearch("");
       setDependenciesRaw("");
+      setTargetMode("auto");
+      setTargetFile("");
       setPublicCases([
         { functionName: "", argsJson: "[]", expected: "", isException: false },
       ]);
@@ -423,10 +541,14 @@ function CreerTpPage() {
 
   function reinitialiserFormulaire() {
     setTitre("");
-    setClassCode(defaultClass);
+    setSelectedClass(teacherClasses.length > 0 ? defaultClass : NEW_CLASS_SENTINEL);
+    setNewClassCode(teacherClasses.length > 0 ? "" : "L3GL-ISI");
     setDescription("");
     setLangage("Python");
-    setTargetFile("tri.py");
+    setTargetMode("auto");
+    setTargetFile("");
+    setSelectedDeps([]);
+    setDepSearch("");
     setDependenciesRaw("");
     setConsignes("");
     setPublicCases([
@@ -650,14 +772,37 @@ function CreerTpPage() {
 
                 <div className="creer-tp-champ">
                   <label htmlFor="classe-tp">{t("classe")}</label>
-                  <input
+                  <select
                     id="classe-tp"
-                    type="text"
-                    placeholder={t("classePlaceholder")}
-                    value={classCode}
-                    onChange={(e) => setClassCode(e.target.value)}
+                    value={selectedClass}
+                    onChange={(e) => setSelectedClass(e.target.value)}
                     required
-                  />
+                  >
+                    {teacherClasses.map((cls) => (
+                      <option key={cls.code} value={cls.code}>
+                        {cls.code} — {cls.name}
+                      </option>
+                    ))}
+                    <option value={NEW_CLASS_SENTINEL}>
+                      {langue === "en"
+                        ? "+ Create a new class..."
+                        : langue === "wo"
+                          ? "+ Sos klase bu bees..."
+                          : "+ Créer une nouvelle classe..."}
+                    </option>
+                  </select>
+
+                  {selectedClass === NEW_CLASS_SENTINEL && (
+                    <input
+                      id="nouvelle-classe-tp"
+                      type="text"
+                      placeholder={t("classePlaceholder")}
+                      value={newClassCode}
+                      onChange={(e) => setNewClassCode(e.target.value.toUpperCase())}
+                      style={{ marginTop: "8px" }}
+                      required
+                    />
+                  )}
                 </div>
 
                 <div className="creer-tp-champ">
@@ -696,32 +841,300 @@ function CreerTpPage() {
                 </div>
 
                 <div className="creer-tp-champ">
-                  <label htmlFor="fichier-tp">{t("fichierCible")}</label>
-                  <input
-                    id="fichier-tp"
-                    type="text"
-                    placeholder={t("fichierPlaceholder")}
-                    value={targetFile}
-                    onChange={(e) => setTargetFile(e.target.value)}
-                    required
-                  />
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                    <FolderSearch size={15} />
+                    {langue === "en"
+                      ? "Project structure & target file"
+                      : langue === "wo"
+                        ? "Tëralin bu dépôt bi ak fichier bi ñuy seet"
+                        : "Structure du projet et fichier analysé"}
+                  </label>
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
+                      gap: "10px",
+                      marginTop: "6px",
+                    }}
+                  >
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: "8px",
+                        padding: "11px 13px",
+                        borderRadius: "10px",
+                        border:
+                          targetMode === "auto"
+                            ? "1px solid var(--bleu)"
+                            : "1px solid var(--bordure)",
+                        background:
+                          targetMode === "auto"
+                            ? "rgba(38, 132, 255, 0.12)"
+                            : "var(--fond-secondaire)",
+                        cursor: "pointer",
+                        fontSize: "13px",
+                      }}
+                    >
+                      <input
+                        type="radio"
+                        name="target-mode"
+                        checked={targetMode === "auto"}
+                        onChange={() => setTargetMode("auto")}
+                        style={{ marginTop: "3px" }}
+                      />
+                      <span>
+                        <strong>
+                          {langue === "en"
+                            ? "Auto-detect multi-folder (Recommended)"
+                            : langue === "wo"
+                              ? "Seet automatik ci bépp dossier (Baax na)"
+                              : "Auto-détection multi-dossiers (Recommandé)"}
+                        </strong>
+                        <span
+                          style={{
+                            display: "block",
+                            fontSize: "12px",
+                            color: "var(--texte-secondaire)",
+                            marginTop: "2px",
+                          }}
+                        >
+                          {langue === "en"
+                            ? "Scans all subfolders & .py files to locate each tested function automatically."
+                            : langue === "wo"
+                              ? "Dafay seet bépp dossier ak fichier .py ngir gis fonction yi ñuy natt."
+                              : "Scanne tous les sous-dossiers et fichiers .py pour trouver automatiquement chaque fonction testée."}
+                        </span>
+                      </span>
+                    </label>
+
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: "8px",
+                        padding: "11px 13px",
+                        borderRadius: "10px",
+                        border:
+                          targetMode === "custom"
+                            ? "1px solid var(--bleu)"
+                            : "1px solid var(--bordure)",
+                        background:
+                          targetMode === "custom"
+                            ? "rgba(38, 132, 255, 0.12)"
+                            : "var(--fond-secondaire)",
+                        cursor: "pointer",
+                        fontSize: "13px",
+                      }}
+                    >
+                      <input
+                        type="radio"
+                        name="target-mode"
+                        checked={targetMode === "custom"}
+                        onChange={() => setTargetMode("custom")}
+                        style={{ marginTop: "3px" }}
+                      />
+                      <span>
+                        <strong>
+                          {langue === "en"
+                            ? "Specific target file (Optional)"
+                            : langue === "wo"
+                              ? "Benn fichier bu ñu tànn (Du war)"
+                              : "Fichier cible précis (Optionnel)"}
+                        </strong>
+                        <span
+                          style={{
+                            display: "block",
+                            fontSize: "12px",
+                            color: "var(--texte-secondaire)",
+                            marginTop: "2px",
+                          }}
+                        >
+                          {langue === "en"
+                            ? "Impose a specific file path (e.g. stats.py or src/panier.py)."
+                            : langue === "wo"
+                              ? "Tànnal benn fichier bu wér (misaal: stats.py walla src/panier.py)."
+                              : "Imposez un fichier précis (ex. stats.py ou src/panier.py)."}
+                        </span>
+                      </span>
+                    </label>
+                  </div>
+
+                  {targetMode === "custom" && (
+                    <input
+                      id="fichier-tp"
+                      type="text"
+                      placeholder={t("fichierPlaceholder")}
+                      value={targetFile}
+                      onChange={(e) => setTargetFile(e.target.value)}
+                      style={{ marginTop: "10px" }}
+                      required
+                    />
+                  )}
                 </div>
 
                 <div className="creer-tp-champ">
                   <label
-                    htmlFor="deps-tp"
+                    htmlFor="deps-search"
                     style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
                   >
                     <Package size={15} />
                     {t("dependances")}
+                    {selectedDeps.length > 0 && (
+                      <span
+                        style={{
+                          fontSize: "11px",
+                          fontWeight: 600,
+                          padding: "2px 8px",
+                          borderRadius: "999px",
+                          background: "rgba(38, 132, 255, 0.18)",
+                          color: "var(--bleu-clair)",
+                        }}
+                      >
+                        {selectedDeps.length}{" "}
+                        {langue === "en" ? "selected" : langue === "wo" ? "tànn" : "cochée(s)"}
+                      </span>
+                    )}
                   </label>
-                  <input
-                    id="deps-tp"
-                    type="text"
-                    placeholder={t("dependancesPlaceholder")}
-                    value={dependenciesRaw}
-                    onChange={(e) => setDependenciesRaw(e.target.value)}
-                  />
+
+                  <div
+                    style={{
+                      border: "1px solid var(--bordure)",
+                      borderRadius: "12px",
+                      padding: "12px",
+                      background: "var(--fond-secondaire)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "12px",
+                    }}
+                  >
+                    <div style={{ position: "relative" }}>
+                      <Search
+                        size={14}
+                        style={{
+                          position: "absolute",
+                          left: "11px",
+                          top: "50%",
+                          transform: "translateY(-50%)",
+                          color: "var(--texte-secondaire)",
+                        }}
+                      />
+                      <input
+                        id="deps-search"
+                        type="text"
+                        value={depSearch}
+                        onChange={(e) => setDepSearch(e.target.value)}
+                        placeholder={
+                          langue === "en"
+                            ? "Filter libraries (e.g. numpy, pandas, requests)..."
+                            : langue === "wo"
+                              ? "Seet bibliothèque (misaal: numpy, pandas)..."
+                              : "Filtrer les bibliothèques (ex. : numpy, pandas, requests)..."
+                        }
+                        style={{ paddingLeft: "32px", fontSize: "13px" }}
+                      />
+                    </div>
+
+                    {DEPENDENCY_CATALOG.map((group) => {
+                      const query = depSearch.trim().toLowerCase();
+                      const filtered = group.items.filter(
+                        (item) =>
+                          !query ||
+                          item.pkg.toLowerCase().includes(query) ||
+                          item.hint.toLowerCase().includes(query)
+                      );
+                      if (filtered.length === 0) return null;
+                      return (
+                        <div key={group.category.fr}>
+                          <div
+                            style={{
+                              fontSize: "11px",
+                              fontWeight: 700,
+                              textTransform: "uppercase",
+                              letterSpacing: "0.05em",
+                              color: "var(--texte-secondaire)",
+                              marginBottom: "6px",
+                            }}
+                          >
+                            {group.category[langue]}
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              flexWrap: "wrap",
+                              gap: "8px",
+                            }}
+                          >
+                            {filtered.map((item) => {
+                              const checked = selectedDeps.includes(item.pkg);
+                              return (
+                                <label
+                                  key={item.pkg}
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: "6px",
+                                    padding: "6px 10px",
+                                    borderRadius: "8px",
+                                    border: checked
+                                      ? "1px solid var(--bleu)"
+                                      : "1px solid var(--bordure)",
+                                    background: checked
+                                      ? "rgba(38, 132, 255, 0.16)"
+                                      : "var(--fond)",
+                                    color: checked ? "var(--bleu-clair)" : "var(--texte)",
+                                    fontSize: "13px",
+                                    cursor: "pointer",
+                                    userSelect: "none",
+                                  }}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleDep(item.pkg)}
+                                  />
+                                  <strong>{item.pkg}</strong>
+                                  <span
+                                    style={{
+                                      fontSize: "11px",
+                                      color: "var(--texte-secondaire)",
+                                    }}
+                                  >
+                                    ({item.hint})
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+
+                    <div style={{ borderTop: "1px solid var(--bordure)", paddingTop: "10px" }}>
+                      <label
+                        htmlFor="deps-tp"
+                        style={{
+                          display: "block",
+                          fontSize: "12px",
+                          color: "var(--texte-secondaire)",
+                          marginBottom: "6px",
+                        }}
+                      >
+                        {langue === "en"
+                          ? "Other custom PyPI package(s) or pinned versions (optional):"
+                          : langue === "wo"
+                            ? "Yeneen dépendances PyPI walla version yu wér (du war) :"
+                            : "Autre(s) paquet(s) PyPI ou version précise (facultatif) :"}
+                      </label>
+                      <input
+                        id="deps-tp"
+                        type="text"
+                        placeholder={t("dependancesPlaceholder")}
+                        value={dependenciesRaw}
+                        onChange={(e) => setDependenciesRaw(e.target.value)}
+                      />
+                    </div>
+                  </div>
                 </div>
               </section>
 
@@ -832,6 +1245,37 @@ function CreerTpPage() {
                           <span>
                             {t("echecBuild")} ({createdTp.image_build_log})
                           </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                const retried = await rebuildAssignmentImage(createdTp.id);
+                                setCreatedTp(retried);
+                              } catch (retryErr) {
+                                setErreur(
+                                  retryErr instanceof Error
+                                    ? retryErr.message
+                                    : t("erreurCreation")
+                                );
+                              }
+                            }}
+                            style={{
+                              padding: "4px 10px",
+                              borderRadius: "6px",
+                              border: "1px solid var(--bleu)",
+                              background: "rgba(38, 132, 255, 0.14)",
+                              color: "var(--bleu-clair)",
+                              fontSize: "12px",
+                              fontWeight: 600,
+                              cursor: "pointer",
+                            }}
+                          >
+                            {langue === "en"
+                              ? "Retry Docker build"
+                              : langue === "wo"
+                                ? "Jéemaat sos Docker"
+                                : "Relancer le build Docker"}
+                          </button>
                         </>
                       )}
                     </div>

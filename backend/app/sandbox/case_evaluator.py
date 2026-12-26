@@ -16,6 +16,83 @@ import tempfile
 from pathlib import Path
 
 from app.languages.base import LanguageAdapter
+from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
+
+_SKIP_SCAN_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "tests", "test", "tests_publics", "tests_caches"}
+
+
+def build_function_file_map(repo_dir: Path) -> dict[str, str]:
+    """Scanne tous les fichiers .py non-tests du depot (tous sous-dossiers) via AST
+    et retourne {nom_fonction: chemin_relatif_posix}.
+    Ignore strictement les liens symboliques.
+    """
+    fn_map: dict[str, str] = {}
+    if not repo_dir.exists() or not repo_dir.is_dir():
+        return fn_map
+
+    repo_root = repo_dir.resolve()
+    for path in sorted(repo_dir.rglob("*.py")):
+        if any(part in _SKIP_SCAN_DIRS for part in path.parts):
+            continue
+        lname = path.name.lower()
+        if lname.startswith("test_") or lname.endswith("_test.py"):
+            continue
+        if path.is_symlink():
+            continue
+        if any(p.is_symlink() for p in path.parents if p != repo_dir and repo_dir in p.parents):
+            continue
+        try:
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(repo_root):
+                continue
+            source = resolved.read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(source)
+            rel = path.relative_to(repo_dir).as_posix()
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if node.name not in fn_map:
+                        fn_map[node.name] = rel
+        except (OSError, SyntaxError):
+            continue
+    return fn_map
+
+
+def resolve_target_file_in_repo(
+    repo_dir: Path,
+    configured_target: str | None,
+    cases: list[dict] | None = None,
+) -> str | None:
+    """Resout le fichier Python principal a analyser :
+    - Si un fichier explicite existe dans le depot, on le garde.
+    - Sinon (mode 'auto' ou fichier deplace dans un sous-dossier), on detecte automatiquement
+      le fichier .py qui definit le plus de fonctions demandees dans `cases` (ou le 1er module avec `def`).
+    """
+    raw = (configured_target or "").strip()
+    if raw and raw.lower() != "auto":
+        try:
+            safe_rel = normalize_safe_relpath(raw, require_py=True)
+            candidate = repo_dir / safe_rel
+            if candidate.exists() and not candidate.is_symlink():
+                return safe_rel
+        except ValueError:
+            pass
+
+    fn_map = build_function_file_map(repo_dir)
+    if not fn_map:
+        return None
+
+    case_fns = [str(c.get("function") or "").strip() for c in (cases or []) if isinstance(c, dict)]
+    if case_fns:
+        votes: dict[str, int] = {}
+        for fn in case_fns:
+            f_path = fn_map.get(fn)
+            if f_path:
+                votes[f_path] = votes.get(f_path, 0) + 1
+        if votes:
+            return max(votes.items(), key=lambda kv: (kv[1], -len(kv[0])))[0]
+
+    # Repli : premier fichier Python contenant au moins une fonction
+    return next(iter(fn_map.values()), None)
 
 
 def _parse_python_value(raw: object) -> tuple[bool, object]:
@@ -85,6 +162,8 @@ def evaluate_cases_server_side(
     failed = 0
     timeouts = 0
     test_errors: list[dict] = []
+    fn_file_map = build_function_file_map(repo_dir)
+    auto_mode = not target_file or target_file.strip().lower() == "auto"
 
     for idx, case in enumerate(cases, start=1):
         func_name = str(case.get("function") or "").strip()
@@ -95,7 +174,29 @@ def evaluate_cases_server_side(
         is_exc = bool(case.get("is_exception", False))
         case_name = str(case.get("name") or f"cas_{idx}_{func_name}")
 
-        probe = adapter.call_function(repo_dir, target_file, func_name, args)
+        # En mode auto ou multi-dossiers, trouve automatiquement le fichier exact definissant `func_name`
+        effective_target = target_file
+        if auto_mode or (func_name in fn_file_map and not (repo_dir / target_file).exists()):
+            effective_target = fn_file_map.get(func_name) or target_file
+        elif func_name in fn_file_map:
+            # Si le fichier cible existe mais ne definit pas `func_name`, on sonde le module qui la definit !
+            target_norm = target_file.replace("\\", "/").lstrip("./")
+            if fn_file_map[func_name] != target_norm:
+                try:
+                    t_src = (repo_dir / target_norm).read_text(encoding="utf-8", errors="ignore")
+                    t_tree = ast.parse(t_src)
+                    defined_in_target = {
+                        n.name for n in t_tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    }
+                    if func_name not in defined_in_target:
+                        effective_target = fn_file_map[func_name]
+                except (OSError, SyntaxError):
+                    pass
+
+        if not effective_target or effective_target.strip().lower() == "auto":
+            probe = {"ok": False, "value": None, "exception": "FileNotFoundError"}
+        else:
+            probe = adapter.call_function(repo_dir, effective_target, func_name, args)
         if not probe.get("ok") and probe.get("exception") == "TimeoutError":
             timeouts += 1
 
@@ -108,7 +209,7 @@ def evaluate_cases_server_side(
             test_errors.append(
                 {
                     "test": case_name,
-                    "file": Path(target_file).name,
+                    "file": effective_target if effective_target and effective_target != "auto" else "auto",
                     "line": None,
                     "error": f"{func_name}({', '.join(repr(a) for a in args)}) : attendu {expected_label}, obtenu {got}",
                 }
@@ -139,26 +240,23 @@ def evaluate_hidden_cases_server_side(
     modified_code: str,
     target_file: str,
     hidden_cases: list[dict],
+    files_snapshot_json: str | None = None,
 ) -> dict:
-    """Evalue le code modifie du defi via run_probe + comparaison serveur (ZERO fuite de logs)."""
-    safe_name = Path(target_file).name
-    if safe_name != target_file or not safe_name.endswith(".py"):
-        raise ValueError(f"Nom de fichier cible invalide : {target_file}")
+    """Evalue le code modifie du defi via run_probe + comparaison serveur (ZERO fuite de logs).
+    Reconstruit toute l'arborescence multi-dossiers du depot avant d'ecraser le fichier modifie.
+    """
+    safe_rel = normalize_safe_relpath(target_file, require_py=True)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_chal_cases_"))
     try:
-        try:
-            os.chmod(tmp_dir, 0o755)
-        except OSError:
-            pass
-        target_path = tmp_dir / safe_name
-        target_path.write_text(modified_code, encoding="utf-8")
-        try:
-            os.chmod(target_path, 0o644)
-        except OSError:
-            pass
+        materialize_workspace_files(
+            tmp_dir,
+            files_snapshot_json=files_snapshot_json,
+            override_relpath=safe_rel,
+            override_content=modified_code,
+        )
 
-        result = evaluate_cases_server_side(adapter, tmp_dir, safe_name, hidden_cases)
+        result = evaluate_cases_server_side(adapter, tmp_dir, safe_rel, hidden_cases)
         # Securite : ne renvoie JAMAIS les valeurs attendues ni les messages d'erreur des tests caches
         return {
             "status": result.get("status", "ok"),

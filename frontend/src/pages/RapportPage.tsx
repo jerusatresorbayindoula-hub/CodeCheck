@@ -16,6 +16,7 @@ import {
   HelpCircle,
   Loader2,
   MessageSquareText,
+  Sparkles,
   X,
 } from "lucide-react";
 import {
@@ -100,6 +101,9 @@ const textes: Record<Langue, Record<string, string>> = {
     student: "Étudiant",
     ligne: "ligne",
     erreurChargement: "Impossible de charger le rapport de compréhension.",
+    tuteurTitre: "Approfondir ce TP avec le Tuteur IA",
+    tuteurDesc: "Votre TP est terminé : posez vos questions au Tuteur IA (Gemini) pour comprendre en profondeur ce qui vous a échappé, découvrir d'autres façons de coder ce TP et obtenir des conseils pour progresser.",
+    tuteurBouton: "Ouvrir le Tuteur IA post-TP →",
   },
   en: {
     etiquette: "CODECHECK · RESULTS",
@@ -169,6 +173,9 @@ const textes: Record<Langue, Record<string, string>> = {
     student: "Student",
     ligne: "line",
     erreurChargement: "Unable to load the understanding report.",
+    tuteurTitre: "Deepen this assignment with the AI Tutor",
+    tuteurDesc: "Your assignment is complete: ask the AI Tutor (Gemini) to explain tricky concepts in depth, show alternative ways to code this assignment, and give you personalized advice to improve.",
+    tuteurBouton: "Open Post-TP AI Tutor →",
   },
   wo: {
     etiquette: "CODECHECK · NJUREEF",
@@ -238,6 +245,9 @@ const textes: Record<Langue, Record<string, string>> = {
     student: "Taalibe",
     ligne: "rëdd",
     erreurChargement: "Mëneesul yebbi rapportu xam-xam bi.",
+    tuteurTitre: "Gën a xam TP bii ak Ndimbalukaay IA bi",
+    tuteurDesc: "Sa TP jeex na : laajal Ndimbalukaay IA (Gemini) mu leeral la li la jafe, wone la yeneen yooni bind kod bi te jox la ndigal ngir jëm kanam.",
+    tuteurBouton: "Ubbi Ndimbalukaay IA gannaaw TP →",
   },
 };
 
@@ -611,6 +621,35 @@ function RapportPage() {
 
                   {validationMsg && <p style={{ fontSize: "14px", color: "var(--bleu-clair)", margin: 0 }}>{validationMsg}</p>}
                 </form>
+              </section>
+            )}
+
+            {!isTeacher && report.evaluation_complete && (
+              <section
+                className="rapport-conseils"
+                style={{
+                  border: "1px solid var(--bleu)",
+                  background: "rgba(38, 132, 255, 0.08)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "16px", flexWrap: "wrap" }}>
+                  <div style={{ flex: "1 1 320px" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
+                      <Sparkles size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
+                      <h2 style={{ margin: 0 }}>{t("tuteurTitre")}</h2>
+                    </div>
+                    <p style={{ margin: 0, fontSize: "14px", color: "var(--texte-secondaire)" }}>
+                      {t("tuteurDesc")}
+                    </p>
+                  </div>
+                  <Link
+                    to={`/tuteur/${submissionId}`}
+                    className="rapport-bouton-principal"
+                    style={{ textDecoration: "none", whiteSpace: "nowrap" }}
+                  >
+                    {t("tuteurBouton")}
+                  </Link>
+                </div>
               </section>
             )}
 

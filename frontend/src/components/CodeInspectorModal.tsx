@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
   Check,
@@ -11,6 +12,65 @@ import {
 } from "lucide-react";
 import { getSubmissionFiles } from "../api/client";
 import type { SubmissionFilesResponse } from "../types/api";
+
+type Langue = "fr" | "en" | "wo";
+
+const textes: Record<Langue, Record<string, string>> = {
+  fr: {
+    ariaDialog: "Inspection manuelle du code étudiant",
+    titre: "Inspection manuelle du code",
+    echecExec: "Échec d'exécution",
+    tp: "TP :",
+    fichierCible: "Fichier cible :",
+    ouvrirGithub: "Ouvrir sur GitHub",
+    fermer: "Fermer l'inspecteur de code",
+    chargement: "Chargement du dépôt cloné...",
+    erreurChargement: "Impossible de charger le code cloné de l'étudiant.",
+    raisonEchec: "Raison de l'échec automatique :",
+    aucunFichier: "Aucun fichier source n'a pu être cloné pour cette soumission (ex. dépôt inaccessible ou vide).",
+    codeModifie: "Code modifié (Défi)",
+    copie: "Copié",
+    copier: "Copier",
+    codeInitial: "Code initial cloné",
+    codeDefi: "Code soumis pendant le défi",
+  },
+  en: {
+    ariaDialog: "Manual student code inspection",
+    titre: "Manual code inspection",
+    echecExec: "Execution failed",
+    tp: "Assignment:",
+    fichierCible: "Target file:",
+    ouvrirGithub: "Open on GitHub",
+    fermer: "Close code inspector",
+    chargement: "Loading cloned repository...",
+    erreurChargement: "Unable to load the student's cloned code.",
+    raisonEchec: "Reason for automatic failure:",
+    aucunFichier: "No source file could be cloned for this submission (e.g. unreachable or empty repo).",
+    codeModifie: "Modified code (Challenge)",
+    copie: "Copied",
+    copier: "Copy",
+    codeInitial: "Initial cloned code",
+    codeDefi: "Code submitted during challenge",
+  },
+  wo: {
+    ariaDialog: "Seetlu kodu taalibe bi",
+    titre: "Seetlu kodu taalibe bi",
+    echecExec: "Doxalin bi antuwul",
+    tp: "TP :",
+    fichierCible: "Fichier bi ñuy seet :",
+    ouvrirGithub: "Ubbi ci GitHub",
+    fermer: "Tëj seetlu kod bi",
+    chargement: "Mi ngi yebbi dépôt bi ñu klone...",
+    erreurChargement: "Mëneesul yebbi kodu taalibe bi.",
+    raisonEchec: "Li waral doxalin bi antuwul :",
+    aucunFichier: "Amul benn fichier bu ñu man a klone ngir soumission bii.",
+    codeModifie: "Kod bi ñu soppi (Défi)",
+    copie: "Kopi na",
+    copier: "Kopi",
+    codeInitial: "Kod bu njëkk",
+    codeDefi: "Kod bi ñu yónnee ci défi bi",
+  },
+};
 
 interface CodeInspectorModalProps {
   submissionId: string | null;
@@ -61,6 +121,12 @@ export default function CodeInspectorModal({
   submissionId,
   onClose,
 }: CodeInspectorModalProps) {
+  const { i18n } = useTranslation();
+  const langueBrute = i18n.resolvedLanguage?.split("-")[0];
+  const langue: Langue =
+    langueBrute === "en" || langueBrute === "wo" ? langueBrute : "fr";
+  const t = (k: string) => textes[langue][k] ?? textes.fr[k] ?? k;
+
   const [data, setData] = useState<SubmissionFilesResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -92,7 +158,7 @@ export default function CodeInspectorModal({
         setError(
           err instanceof Error
             ? err.message
-            : "Impossible de charger le code cloné de l'étudiant."
+            : t("erreurChargement")
         );
       })
       .finally(() => setLoading(false));
@@ -133,7 +199,7 @@ export default function CodeInspectorModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Inspection manuelle du code étudiant"
+      aria-label={t("ariaDialog")}
       onClick={onClose}
       style={{
         position: "fixed",
@@ -178,7 +244,7 @@ export default function CodeInspectorModal({
             <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
               <FileCode2 size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
               <h2 style={{ margin: 0, fontSize: "19px" }}>
-                Inspection manuelle du code
+                {t("titre")}
                 {data ? ` — ${data.student_name}` : ""}
               </h2>
               {data && (
@@ -196,7 +262,7 @@ export default function CodeInspectorModal({
                     border: "1px solid var(--bordure)",
                   }}
                 >
-                  {data.status === "failed" ? "Échec d'exécution" : data.status}
+                  {data.status === "failed" ? t("echecExec") : data.status}
                 </span>
               )}
             </div>
@@ -213,9 +279,9 @@ export default function CodeInspectorModal({
                   flexWrap: "wrap",
                 }}
               >
-                <span>TP : <strong>{data.assignment_id}</strong></span>
+                <span>{t("tp")} <strong>{data.assignment_id}</strong></span>
                 <span>•</span>
-                <span>Fichier cible : <code>{data.target_file}</code></span>
+                <span>{t("fichierCible")} <code>{data.target_file}</code></span>
                 {data.repo_url.startsWith("https://") && (
                   <>
                     <span>•</span>
@@ -231,7 +297,7 @@ export default function CodeInspectorModal({
                         textDecoration: "none",
                       }}
                     >
-                      Ouvrir sur GitHub <ExternalLink size={13} />
+                      {t("ouvrirGithub")} <ExternalLink size={13} />
                     </a>
                   </>
                 )}
@@ -242,7 +308,7 @@ export default function CodeInspectorModal({
           <button
             type="button"
             onClick={onClose}
-            aria-label="Fermer l'inspecteur de code"
+            aria-label={t("fermer")}
             style={{
               background: "var(--verre)",
               color: "var(--texte)",
@@ -272,7 +338,7 @@ export default function CodeInspectorModal({
             }}
           >
             <Loader2 size={26} />
-            <span>Chargement du dépôt cloné...</span>
+            <span>{t("chargement")}</span>
           </div>
         ) : error ? (
           <div
@@ -312,7 +378,7 @@ export default function CodeInspectorModal({
                   style={{ color: "#fbbf24", flexShrink: 0, marginTop: "1px" }}
                 />
                 <div>
-                  <strong>Raison de l'échec automatique :</strong>{" "}
+                  <strong>{t("raisonEchec")}</strong>{" "}
                   <span>{data.error}</span>
                 </div>
               </div>
@@ -328,8 +394,7 @@ export default function CodeInspectorModal({
                   borderRadius: "10px",
                 }}
               >
-                Aucun fichier source n'a pu être cloné pour cette soumission (ex. dépôt
-                inaccessible ou vide).
+                {t("aucunFichier")}
               </div>
             ) : (
               <>
@@ -405,7 +470,7 @@ export default function CodeInspectorModal({
                         }}
                       >
                         <GitCompare size={14} />
-                        <span>Code modifié (Défi)</span>
+                        <span>{t("codeModifie")}</span>
                       </button>
                     )}
                   </div>
@@ -428,7 +493,7 @@ export default function CodeInspectorModal({
                       }}
                     >
                       {copied ? <Check size={14} /> : <Copy size={14} />}
-                      <span>{copied ? "Copié" : "Copier"}</span>
+                      <span>{copied ? t("copie") : t("copier")}</span>
                     </button>
                   )}
                 </div>
@@ -453,7 +518,7 @@ export default function CodeInspectorModal({
                             color: "var(--texte-secondaire)",
                           }}
                         >
-                          Code initial cloné ({originalTargetFile.path})
+                          {t("codeInitial")} ({originalTargetFile.path})
                         </p>
                         {renderNumberedCode(originalTargetFile.content)}
                       </div>
@@ -467,7 +532,7 @@ export default function CodeInspectorModal({
                           color: "var(--bleu-clair)",
                         }}
                       >
-                        Code soumis pendant le défi ({data.target_file})
+                        {t("codeDefi")} ({data.target_file})
                       </p>
                       {renderNumberedCode(data.challenge_submitted_code)}
                     </div>

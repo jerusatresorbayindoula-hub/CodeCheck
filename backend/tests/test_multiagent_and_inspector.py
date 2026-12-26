@@ -16,9 +16,11 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app.main import app  # noqa: E402
 from app.sandbox.image_builder import (  # noqa: E402
     DependencyValidationError,
+    MAX_DEPENDENCIES,
     make_tp_image_tag,
     validate_dependencies,
 )
+from tests.conftest import make_student_headers  # noqa: E402
 
 
 def _login_demo_teacher(client: TestClient) -> dict[str, str]:
@@ -49,16 +51,18 @@ def test_validate_dependencies_accepts_valid_and_blocks_dangerous():
             validate_dependencies(bad)
 
     with pytest.raises(DependencyValidationError):
-        validate_dependencies([f"pkg{i}" for i in range(20)])
+        validate_dependencies([f"pkg{i}" for i in range(MAX_DEPENDENCIES + 1)])
 
 
 def test_multiagent_trace_and_teacher_code_inspector_ready_and_failed():
     with TestClient(app) as client:
         teacher_headers = _login_demo_teacher(client)
+        student_headers = make_student_headers("Fatou MultiAgent")
 
         # 1. Soumission reussie
         sub_res = client.post(
             "/api/submissions",
+            headers=student_headers,
             json={
                 "assignment_id": "tp1",
                 "repo_url": "local://bon",
@@ -69,14 +73,15 @@ def test_multiagent_trace_and_teacher_code_inspector_ready_and_failed():
         sub_id = sub_res.json()["submission_id"]
 
         # Repondre aux QCM + soumettre le defi
-        questions = client.get(f"/api/submissions/{sub_id}/questions").json()
+        questions = client.get(f"/api/submissions/{sub_id}/questions", headers=student_headers).json()
         client.post(
             f"/api/submissions/{sub_id}/answers",
+            headers=student_headers,
             json={"answers": [{"question_id": q["question_id"], "answer": q["choices"][0]} for q in questions]},
         )
-        challenge = client.get(f"/api/submissions/{sub_id}/challenge").json()
+        challenge = client.get(f"/api/submissions/{sub_id}/challenge", headers=student_headers).json()
         modified = challenge["starter_code"] + "\n# modifie par etudiant\n"
-        client.post(f"/api/submissions/{sub_id}/challenge", json={"code": modified})
+        client.post(f"/api/submissions/{sub_id}/challenge", headers=student_headers, json={"code": modified})
 
         # Rapport (en tant qu'enseignant pour consulter le journal multi-agent)
         report = client.get(
@@ -135,8 +140,10 @@ def test_multiagent_trace_and_teacher_code_inspector_ready_and_failed():
         assert "utils/helpers.py" in paths
 
         # 2. Soumission en echec (boucle infinie / timeout) : code TOUJOURS inspectable par le prof !
+        broken_student_headers = make_student_headers("Ibrahima Timeout")
         broken_res = client.post(
             "/api/submissions",
+            headers=broken_student_headers,
             json={
                 "assignment_id": "tp1",
                 "repo_url": "local://casse",
@@ -146,7 +153,7 @@ def test_multiagent_trace_and_teacher_code_inspector_ready_and_failed():
         assert broken_res.status_code == 200
         broken_id = broken_res.json()["submission_id"]
 
-        broken_state = client.get(f"/api/submissions/{broken_id}").json()
+        broken_state = client.get(f"/api/submissions/{broken_id}", headers=broken_student_headers).json()
         assert broken_state["status"] == "failed"
 
         broken_files_res = client.get(f"/api/submissions/{broken_id}/files", headers=teacher_headers)
@@ -158,7 +165,7 @@ def test_multiagent_trace_and_teacher_code_inspector_ready_and_failed():
         assert "while True" in broken_files["files"][0]["content"]
 
         # Le rapport reste accessible pour permettre au prof de valider/ajuster la note manuellement
-        broken_report = client.get(f"/api/submissions/{broken_id}/report").json()
+        broken_report = client.get(f"/api/submissions/{broken_id}/report", headers=teacher_headers).json()
         assert broken_report["status"] == "failed"
         val_res = client.post(
             f"/api/reports/{broken_report['report_id']}/validate",

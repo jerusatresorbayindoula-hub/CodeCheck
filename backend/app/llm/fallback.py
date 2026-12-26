@@ -5,24 +5,30 @@ import hashlib
 class FallbackLLMClient:
     is_remote_llm: bool = False
 
-    def chat(self, message: str, history: list[dict], language: str = "fr") -> str:
-        """R?ponse de secours du tuteur p?dagogique."""
+    def chat(
+        self,
+        message: str,
+        history: list[dict],
+        language: str = "fr",
+        tp_context: dict | None = None,
+    ) -> str:
+        """Réponse de secours explicite lorsque Gemini est indisponible."""
         question = message.strip()
         if language == "en":
             return (
-                "The AI tutor is in offline mode. "
-                "Please configure Gemini for personalized answers. "
+                "The AI tutor is currently in offline mode because Gemini is unreachable. "
+                "Please check the Gemini API configuration and try again. "
                 f"Your question: {question}"
             )
         if language == "wo":
             return (
-                "Tuteur IA bi nekkul ci j?fandikoo bu mat s?kk. "
-                "Su fekkee ne Gemini am na, dellu j?emaat."
+                "Ndimbalukaay IA bi du man a jokkoo ak Gemini ci jamono jii. "
+                "Seetal configuration Gemini te jéemaat. "
+                f"Sa laaj : {question}"
             )
         return (
-            "Je suis le tuteur CodeCheck en mode de secours. "
-            "Gemini n'est pas disponible pour le moment. "
-            "V?rifie la configuration du mod?le IA. "
+            "Le Tuteur IA est temporairement en mode hors-ligne car Gemini n'est pas joignable. "
+            "Vérifie la configuration GEMINI_API_KEY / LLM_PROVIDER puis réessaie. "
             f"Ta question : {question}"
         )
 

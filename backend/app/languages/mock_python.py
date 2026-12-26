@@ -34,7 +34,8 @@ class MockPythonAdapter:
         return None
 
     def fetch_source_snapshot(self, repo_dir: Path, target_file: str) -> str:
-        demo_file = repo_dir / Path(target_file).name
+        rel_candidate = repo_dir / target_file
+        demo_file = rel_candidate if rel_candidate.exists() else (repo_dir / Path(target_file).name)
         if not demo_file.exists():
             raise FileNotFoundError(
                 f"Fichier `{target_file}` introuvable dans le dépôt de démo `{repo_dir.name}`."
@@ -92,7 +93,13 @@ class MockPythonAdapter:
             "evidence": f"{func_name}({args_display}) -> [10, 15]",
         }
 
-    def run_challenge_tests(self, modified_code: str, target_file: str, hidden_tests_dir: Path) -> dict:
+    def run_challenge_tests(
+        self,
+        modified_code: str,
+        target_file: str,
+        hidden_tests_dir: Path,
+        files_snapshot_json: str | None = None,
+    ) -> dict:
         import ast
 
         # Verifie via l'AST (jamais par simple sous-chaine) qu'un commentaire seul obtient 0/4
