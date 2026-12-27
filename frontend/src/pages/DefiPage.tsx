@@ -178,7 +178,7 @@ function DefiPage() {
         setRemainingSeconds(
           typeof data.remaining_seconds === "number"
             ? data.remaining_seconds
-            : data.time_limit_seconds ?? 600
+            : data.time_limit_seconds ?? 10
         );
       })
       .catch((err) => {

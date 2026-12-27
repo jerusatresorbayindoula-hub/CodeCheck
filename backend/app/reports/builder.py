@@ -1,8 +1,10 @@
 import json
 import re
 import uuid
+from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
+from app.config import CHALLENGE_TIME_LIMIT_SECONDS
 from app.db.models import Report, Submission
 from app.llm.base import LLMClient
 from app.scoring.engine import compute_scores
@@ -237,9 +239,20 @@ def is_evaluation_complete(submission: Submission) -> bool:
         or len(submission.questions) == 0
         or all(q.answer is not None for q in submission.questions)
     )
+    challenge_expired = False
+    if submission.challenge_started_at is not None:
+        started_utc = (
+            submission.challenge_started_at.replace(tzinfo=timezone.utc)
+            if submission.challenge_started_at.tzinfo is None
+            else submission.challenge_started_at
+        )
+        elapsed = (datetime.now(timezone.utc) - started_utc).total_seconds()
+        challenge_expired = elapsed >= CHALLENGE_TIME_LIMIT_SECONDS
+
     challenge_done = (
         submission.challenge_submitted_code is not None
         or submission.challenge_total > 0
+        or challenge_expired
     )
     return questions_done and challenge_done
 
