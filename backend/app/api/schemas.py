@@ -134,8 +134,8 @@ class ChallengeResponse(BaseModel):
     prompt: str
     target_file: str
     starter_code: str
-    time_limit_seconds: int = 600
-    remaining_seconds: int = 600
+    time_limit_seconds: int = 10
+    remaining_seconds: int = 10
     expired: bool = False
     attempts_used: int = 0
     max_attempts: int = 3
