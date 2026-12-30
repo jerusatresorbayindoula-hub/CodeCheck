@@ -1,4 +1,6 @@
 import ast
+import csv
+import io
 import json
 import re
 import threading
@@ -7,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -973,6 +976,99 @@ def get_class_analytics(
         stmt = stmt.where(Submission.assignment_id == assignment_id)
     subs = list(db.scalars(stmt).all())
     return ClassAnalyticsResponse(**build_class_analytics(subs))
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_EXPORT_HEADERS = [
+    "submission_id",
+    "student_name",
+    "assignment_id",
+    "assignment_title",
+    "class_code",
+    "created_at",
+    "status",
+    "tests_passed",
+    "tests_total",
+    "score_tests",
+    "score_questions",
+    "score_challenge",
+    "score_total",
+    "teacher_validation",
+]
+
+
+def _sanitize_csv_cell(value: object) -> str:
+    if value is None:
+        return ""
+    text = str(value)
+    if text.startswith(_CSV_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
+
+def _build_export_filename(assignment_id: str | None) -> str:
+    if not assignment_id:
+        return "codecheck-export.csv"
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "-", assignment_id).strip(".-")
+    if not safe:
+        return "codecheck-export.csv"
+    return f"codecheck-export-{safe[:60]}.csv"
+
+
+# Export CSV des soumissions d'une classe (reserve a l'enseignant proprietaire, anti-injection de formules)
+@router.get("/analytics/class/export.csv")
+def export_class_analytics_csv(
+    assignment_id: str | None = Query(default=None),
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    stmt = (
+        select(Submission, Assignment)
+        .join(Assignment, Submission.assignment_id == Assignment.id)
+        .where(Assignment.teacher_id == teacher.id)
+        .order_by(Submission.created_at.desc())
+    )
+    if assignment_id:
+        stmt = stmt.where(Submission.assignment_id == assignment_id)
+    rows = db.execute(stmt).all()
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(_CSV_EXPORT_HEADERS)
+
+    for sub, assignment in rows:
+        rep = sub.report
+        created_at = sub.created_at.isoformat() if sub.created_at else ""
+        row = [
+            sub.id,
+            sub.student_name,
+            sub.assignment_id,
+            assignment.title,
+            assignment.class_code,
+            created_at,
+            sub.status,
+            sub.tests_passed,
+            sub.tests_total,
+            rep.score_tests if rep else "",
+            rep.score_questions if rep else "",
+            rep.score_challenge if rep else "",
+            rep.score_total if rep else "",
+            rep.teacher_validation if rep and rep.teacher_validation else "",
+        ]
+        writer.writerow([_sanitize_csv_cell(value) for value in row])
+
+    csv_bytes = buffer.getvalue().encode("utf-8-sig")
+    filename = _build_export_filename(assignment_id)
+
+    return StreamingResponse(
+        iter([csv_bytes]),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 # Validation finale strictement reservee a l'enseignant proprietaire (JWT uniquement, PIN supprime)
