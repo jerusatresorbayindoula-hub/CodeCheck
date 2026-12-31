@@ -6,6 +6,8 @@ import { useTranslation } from "react-i18next";
 import {
   getChallenge,
   getLastSubmissionId,
+  getStoredToken,
+  sendExamTelemetryEvents,
   setLastSubmissionId,
   startBugHunt,
   submitBugHunt,
@@ -242,6 +244,54 @@ function DefiPage() {
   }, [remainingSeconds !== null && remainingSeconds > 0]);
 
   const timeExpired = remainingSeconds !== null && remainingSeconds <= 0;
+
+  // Telemetrie comportementale discrete pendant le Defi chronometre (PDF #2 & #20)
+  useEffect(() => {
+    if (!submissionId || timeExpired) return;
+    const isDesktop = typeof window !== "undefined" && Boolean((window as unknown as { pywebview?: unknown }).pywebview);
+    const source: "desktop_pywebview" | "web_browser" = isDesktop ? "desktop_pywebview" : "web_browser";
+    let hiddenSince = 0;
+
+    const pyApi = (window as unknown as { pywebview?: { api?: { enter_exam_lock?: (s: string, t: string) => void } } }).pywebview?.api;
+    const storedToken = getStoredToken() || "";
+    if (pyApi?.enter_exam_lock && storedToken) {
+      try {
+        pyApi.enter_exam_lock(submissionId, storedToken);
+      } catch {
+        // ignore
+      }
+    }
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenSince = Date.now();
+        void sendExamTelemetryEvents(submissionId, [
+          { event_type: "visibility_hidden", source, phase: "challenge", detail: "Changement d'onglet pendant le défi" },
+        ]).catch(() => {});
+      } else if (hiddenSince > 0) {
+        const dur = Date.now() - hiddenSince;
+        hiddenSince = 0;
+        void sendExamTelemetryEvents(submissionId, [
+          { event_type: "focus_restored", source, phase: "challenge", duration_ms: dur, detail: "Retour sur le défi" },
+        ]).catch(() => {});
+      }
+    };
+
+    const onBlur = () => {
+      if (!document.hidden) {
+        void sendExamTelemetryEvents(submissionId, [
+          { event_type: "window_blur", source, phase: "challenge", detail: "Perte de focus fenêtre" },
+        ]).catch(() => {});
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [submissionId, timeExpired]);
 
   async function activerBugHunt() {
     if (!submissionId) return;
@@ -508,6 +558,22 @@ function DefiPage() {
                   if (timeExpired) return;
                   setCode(e.target.value);
                   setErreur("");
+                }}
+                onPaste={(e) => {
+                  if (!submissionId || timeExpired) return;
+                  const pasted = e.clipboardData?.getData("text") || "";
+                  if (pasted.length >= 80) {
+                    const isDesktop = Boolean((window as unknown as { pywebview?: unknown }).pywebview);
+                    void sendExamTelemetryEvents(submissionId, [
+                      {
+                        event_type: "large_paste",
+                        source: isDesktop ? "desktop_pywebview" : "web_browser",
+                        phase: "challenge",
+                        pasted_chars: pasted.length,
+                        detail: "Copier-coller massif dans l'éditeur du défi",
+                      },
+                    ]).catch(() => {});
+                  }
                 }}
                 disabled={timeExpired}
                 spellCheck={false}

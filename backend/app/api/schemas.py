@@ -324,6 +324,7 @@ class ReportResponse(BaseModel):
     requirements_coverage: list[RequirementCoverageItemOut] = []
     coverage_summary: CoverageSummaryOut | None = None
     vscode_typing_proof: dict[str, Any] | None = None
+    exam_telemetry: dict[str, Any] | None = None
 
 
 class CodeFileItem(BaseModel):

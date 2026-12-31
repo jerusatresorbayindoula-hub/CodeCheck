@@ -1068,6 +1068,11 @@ def get_report(
         if isinstance(ex_state_for_report, dict)
         else None
     )
+    exam_telemetry_raw = (
+        ex_state_for_report.get("exam_telemetry")
+        if (is_owning_teacher and isinstance(ex_state_for_report, dict))
+        else None
+    )
     return ReportResponse(
         report_id=report.id,
         submission_id=sub.id,
@@ -1092,6 +1097,7 @@ def get_report(
         requirements_coverage=[RequirementCoverageItemOut(**item) for item in req_coverage_raw],
         coverage_summary=CoverageSummaryOut(**cov_summary_raw) if cov_summary_raw else None,
         vscode_typing_proof=typing_proof_raw if isinstance(typing_proof_raw, dict) else None,
+        exam_telemetry=exam_telemetry_raw if isinstance(exam_telemetry_raw, dict) else None,
     )
 
 
