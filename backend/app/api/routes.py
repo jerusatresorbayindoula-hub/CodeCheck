@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -352,6 +352,71 @@ def create_submission(
         student_id=current_user.id if current_user.role == "student" else None,
         student_name=student_name,
         repo_url=str(payload.repo_url),
+        status="queued",
+    )
+    db.add(submission)
+    db.commit()
+
+    background_tasks.add_task(process_submission_pipeline, sub_id)
+    return SubmissionCreated(submission_id=sub_id, status="queued")
+
+
+# Upload securise d'un dossier local (webkitdirectory) ou archive .zip pour un TP
+@router.post("/submissions/upload", response_model=SubmissionCreated)
+async def create_submission_upload(
+    background_tasks: BackgroundTasks,
+    assignment_id: str = Form(...),
+    student_name: str = Form(default=""),
+    relative_paths: list[str] = Form(default=[]),
+    files: list[UploadFile] = File(...),
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    from app.sandbox.upload_handler import UploadSecurityError, collect_safe_uploaded_files
+
+    assignment = db.get(Assignment, assignment_id)
+    if not assignment:
+        raise HTTPException(status_code=404, detail=f"TP introuvable : {assignment_id}")
+
+    if assignment.image_status == "building":
+        raise HTTPException(
+            status_code=409,
+            detail="L'environnement Docker de ce TP est encore en cours de construction. Réessayez dans quelques instants.",
+        )
+    if assignment.image_status == "failed":
+        raise HTTPException(
+            status_code=409,
+            detail="La construction de l'environnement Docker de ce TP a échoué. Contactez votre enseignant.",
+        )
+
+    effective_name = student_name.strip() or current_user.full_name
+    if not effective_name:
+        raise HTTPException(status_code=400, detail="Le nom de l'étudiant est requis.")
+
+    raw_items: list[tuple[str, bytes]] = []
+    for idx, up in enumerate(files):
+        rel = (
+            relative_paths[idx].strip()
+            if idx < len(relative_paths) and relative_paths[idx].strip()
+            else (up.filename or f"file_{idx}.py")
+        )
+        raw_items.append((rel, await up.read()))
+
+    try:
+        captured_files = collect_safe_uploaded_files(raw_items)
+    except UploadSecurityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    sub_id = str(uuid.uuid4())
+    archive_label = (files[0].filename or "dossier") if files else "dossier"
+    safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", archive_label)[:80]
+    submission = Submission(
+        id=sub_id,
+        assignment_id=assignment_id,
+        student_id=current_user.id if current_user.role == "student" else None,
+        student_name=effective_name,
+        repo_url=f"upload://{safe_label}",
+        files_snapshot_json=json.dumps(captured_files, ensure_ascii=False),
         status="queued",
     )
     db.add(submission)
