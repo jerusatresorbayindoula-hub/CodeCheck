@@ -1,8 +1,60 @@
+import ast
+import os
+import shutil
+import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from app.agents.base import AgentStepTrace
 from app.languages.base import LanguageAdapter
+
+_FORBIDDEN_PYTEST_IMPORTS = frozenset({"subprocess", "socket", "urllib", "requests", "httpx"})
+_FORBIDDEN_PYTEST_CALLS = frozenset({"eval", "exec", "__import__", "compile"})
+_FORBIDDEN_PYTEST_ATTR_CALLS = frozenset(
+    {("os", "system"), ("os", "popen"), ("os", "remove"), ("os", "unlink"), ("shutil", "rmtree")}
+)
+
+
+def _validate_pytest_code_ast(code: str) -> tuple[bool, str | None]:
+    """Validation statique AST avant toute materialisation de tests pytest valides."""
+    if not isinstance(code, str) or not code.strip():
+        return False, "Le code pytest validé est vide."
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        line = f" ligne {exc.lineno}" if exc.lineno else ""
+        return False, f"Erreur de syntaxe pytest{line} : {exc.msg}"
+    except (ValueError, TypeError, RecursionError) as exc:
+        return False, f"Code pytest impossible à analyser : {exc}"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".", 1)[0]
+                if root in _FORBIDDEN_PYTEST_IMPORTS:
+                    return False, f"Import interdit détecté : `{root}`."
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".", 1)[0]
+            if root in _FORBIDDEN_PYTEST_IMPORTS:
+                return False, f"Import interdit détecté : `{root}`."
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_PYTEST_CALLS:
+                return False, f"Appel interdit détecté : `{node.func.id}()`."
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and (node.func.value.id, node.func.attr) in _FORBIDDEN_PYTEST_ATTR_CALLS
+            ):
+                return False, f"Appel interdit détecté : `{node.func.value.id}.{node.func.attr}()`."
+
+    has_test_fn = any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_")
+        for node in tree.body
+    )
+    if not has_test_fn:
+        return False, "Aucune fonction `test_*` détectée au niveau module."
+    return True, None
 
 # Limites de securite pour le snapshot multi-fichiers inspectable par l'enseignant
 _SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
@@ -144,14 +196,71 @@ class SandboxTestAgent:
         public_tests_dir: Path,
         target_file: str = "stats.py",
         public_test_cases: list[dict] | None = None,
+        validated_tests_code: str | None = None,
+        validated_tests_mapping: list[dict] | None = None,
+        tests_validation_status: str = "none",
     ) -> tuple[dict, AgentStepTrace]:
         from app.sandbox.case_evaluator import evaluate_cases_server_side
 
         t0 = time.perf_counter()
+        suite_status = (tests_validation_status or "none").strip().lower()
+        runner = getattr(self.adapter, "runner", None)
+        # Regle stricte : ne JAMAIS executer un brouillon (`draft`) ni une suite non validee.
+        can_run_validated_pytest = bool(
+            suite_status == "validated"
+            and isinstance(validated_tests_code, str)
+            and validated_tests_code.strip()
+            and runner is not None
+            and callable(getattr(runner, "run_public_tests", None))
+        )
         use_server_cases = bool(
             public_test_cases and getattr(self.adapter, "supports_server_side_cases", False)
         )
-        if use_server_cases:
+
+        if can_run_validated_pytest:
+            valid_ast, ast_err = _validate_pytest_code_ast(validated_tests_code or "")
+            if not valid_ast:
+                test_res = {
+                    "status": "error",
+                    "passed": 0,
+                    "failed": 0,
+                    "total": 0,
+                    "error": f"Suite pytest validée invalide : {ast_err or 'erreur de syntaxe'}",
+                    "test_errors": [],
+                    "case_results": [],
+                }
+                mode_label = "suite pytest validée (bloquée par contrôle AST)"
+            else:
+                req_map: dict[str, str] = {}
+                for entry in validated_tests_mapping or ():
+                    if not isinstance(entry, Mapping):
+                        continue
+                    t_name = str(entry.get("test_name") or "").strip()
+                    r_id = str(entry.get("requirement_id") or "").strip()
+                    if t_name and r_id:
+                        req_map[t_name] = r_id
+
+                tmp_tests_dir = Path(tempfile.mkdtemp(prefix="codecheck_valtests_"))
+                try:
+                    try:
+                        os.chmod(tmp_tests_dir, 0o755)
+                    except OSError:
+                        pass
+                    test_file = tmp_tests_dir / "test_generated.py"
+                    test_file.write_text(validated_tests_code or "", encoding="utf-8")
+                    try:
+                        os.chmod(test_file, 0o644)
+                    except OSError:
+                        pass
+                    test_res = runner.run_public_tests(
+                        repo_dir,
+                        tmp_tests_dir,
+                        requirement_map=req_map,
+                    )
+                finally:
+                    shutil.rmtree(tmp_tests_dir, ignore_errors=True)
+                mode_label = "suite pytest validée en sandbox Docker"
+        elif use_server_cases:
             test_res = evaluate_cases_server_side(
                 self.adapter, repo_dir, target_file, public_test_cases or []
             )

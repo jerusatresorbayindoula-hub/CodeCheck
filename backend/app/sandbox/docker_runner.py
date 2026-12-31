@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 from app.config import SANDBOX_DOCKER_IMAGE, SANDBOX_TIMEOUT_SECONDS
@@ -116,6 +117,10 @@ def materialize_workspace_files(
             pass
 
 
+_FAILURE_OUTCOMES = frozenset({"failed", "error", "timeout"})
+_TEST_PHASES = ("call", "setup", "teardown")
+
+
 def _extract_test_errors(report: dict) -> list[dict]:
     """Extrait les erreurs exactes des tests publics pour l'enseignant."""
     errors: list[dict] = []
@@ -134,6 +139,112 @@ def _extract_test_errors(report: dict) -> list[dict]:
                 }
             )
     return errors
+
+
+def _resolve_requirement_id(
+    nodeid: str,
+    test_name: str,
+    requirement_map: Mapping[str, str] | None,
+) -> str | None:
+    """Resout un requirement_id uniquement depuis le mapping fourni par le serveur."""
+    if not requirement_map:
+        return None
+    base_param_name = test_name.split("[", 1)[0]
+    for key in (nodeid, test_name, base_param_name):
+        if not key:
+            continue
+        mapped = requirement_map.get(key)
+        if isinstance(mapped, str) and mapped.strip():
+            return mapped.strip()
+    return None
+
+
+def _extract_phase_failure(test_item: dict) -> tuple[str, int | None, str | None]:
+    """Extrait (fichier_basename, ligne, message_court) depuis la phase pytest en echec."""
+    selected_phase: dict | None = None
+    for phase_name in _TEST_PHASES:
+        phase = test_item.get(phase_name)
+        if not isinstance(phase, dict):
+            continue
+        phase_outcome = str(phase.get("outcome") or "").strip().lower()
+        if phase_outcome in _FAILURE_OUTCOMES:
+            selected_phase = phase
+            break
+    if selected_phase is None:
+        for phase_name in ("call", "setup"):
+            phase = test_item.get(phase_name)
+            if isinstance(phase, dict):
+                selected_phase = phase
+                break
+    if selected_phase is None:
+        return "", None, None
+
+    crash = selected_phase.get("crash")
+    crash_dict = crash if isinstance(crash, dict) else {}
+    raw_path = crash_dict.get("path")
+    file_name = Path(raw_path).name if isinstance(raw_path, str) and raw_path.strip() else ""
+    raw_line = crash_dict.get("lineno")
+    line_no = (
+        raw_line
+        if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line > 0
+        else None
+    )
+    longrepr = selected_phase.get("longrepr")
+    longrepr_str = longrepr if isinstance(longrepr, str) else ""
+    short_msg = crash_dict.get("message") or (
+        longrepr_str.splitlines()[-1] if longrepr_str.strip() else ""
+    )
+    error_msg = str(short_msg).strip()[:300] if short_msg else None
+    return file_name, line_no, error_msg
+
+
+def _extract_case_results(
+    report: dict,
+    requirement_map: Mapping[str, str] | None = None,
+) -> list[dict]:
+    """Extrait le resultat individuel de chaque test pytest (passed, failed, error, skipped, etc.)."""
+    raw_tests = report.get("tests")
+    if not isinstance(raw_tests, list):
+        return []
+
+    results: list[dict] = []
+    for test in raw_tests:
+        if not isinstance(test, dict):
+            continue
+        raw_nodeid = test.get("nodeid")
+        nodeid = raw_nodeid.strip() if isinstance(raw_nodeid, str) else ""
+        test_name = nodeid.rsplit("::", 1)[-1].strip() if nodeid else "test"
+
+        raw_outcome = test.get("outcome")
+        outcome = raw_outcome.strip().lower() if isinstance(raw_outcome, str) else ""
+        if not outcome:
+            for phase_name in _TEST_PHASES:
+                phase = test.get(phase_name)
+                if isinstance(phase, dict):
+                    phase_outcome = phase.get("outcome")
+                    if isinstance(phase_outcome, str) and phase_outcome.strip():
+                        outcome = phase_outcome.strip().lower()
+                        if outcome in _FAILURE_OUTCOMES:
+                            break
+
+        file_name = ""
+        line_no: int | None = None
+        error_msg: str | None = None
+        if outcome in _FAILURE_OUTCOMES:
+            file_name, line_no, error_msg = _extract_phase_failure(test)
+
+        entry: dict = {
+            "test": test_name,
+            "nodeid": nodeid,
+            "outcome": outcome or "unknown",
+            "requirement_id": _resolve_requirement_id(nodeid, test_name, requirement_map),
+            "file": file_name,
+            "line": line_no,
+        }
+        if error_msg:
+            entry["error"] = error_msg
+        results.append(entry)
+    return results
 
 
 def _detect_blocking_error(report: dict, stderr: str, stdout: str) -> str | None:
@@ -238,8 +349,13 @@ class DockerSandboxRunner:
         except FileNotFoundError:
             return "", "", "Docker n'est pas installé ou introuvable dans le PATH du serveur."
 
-    def run_public_tests(self, repo_dir: Path, tests_dir: Path) -> dict:
-        """Execute les tests publics dans la sandbox et extrait le resume + erreurs exactes pour le prof."""
+    def run_public_tests(
+        self,
+        repo_dir: Path,
+        tests_dir: Path,
+        requirement_map: Mapping[str, str] | None = None,
+    ) -> dict:
+        """Execute les tests publics dans la sandbox et extrait le resume + erreurs + resultats individuels."""
         container_name = f"codecheck-pub-{uuid.uuid4().hex[:10]}"
         report_file = f"/tmp/cc_pub_{uuid.uuid4().hex[:12]}.json"
         inner_cmd = (
@@ -252,27 +368,81 @@ class DockerSandboxRunner:
 
         if run_err:
             status = "timeout" if "Délai d'exécution dépassé" in run_err else "error"
-            return {"status": status, "passed": 0, "failed": 0, "total": 0, "error": run_err, "test_errors": []}
+            return {
+                "status": status,
+                "passed": 0,
+                "failed": 0,
+                "total": 0,
+                "error": run_err,
+                "test_errors": [],
+                "case_results": [],
+            }
 
         if PYTEST_MARKER not in stdout:
             # Cas typique : daemon Docker eteint ou image codecheck-runner non construite
             msg = stderr.strip()[:300] or "Erreur lors du lancement de la sandbox Docker."
-            return {"status": "error", "passed": 0, "failed": 0, "total": 0, "error": msg, "test_errors": []}
+            return {
+                "status": "error",
+                "passed": 0,
+                "failed": 0,
+                "total": 0,
+                "error": msg,
+                "test_errors": [],
+                "case_results": [],
+            }
 
         raw_json = stdout.split(PYTEST_MARKER, 1)[1].strip()
-        try:
-            report = json.loads(raw_json or "{}")
-        except json.JSONDecodeError:
-            report = {}
+        report_invalid = not raw_json
+        report: dict = {}
+        if raw_json:
+            try:
+                parsed_report = json.loads(raw_json)
+            except json.JSONDecodeError:
+                report_invalid = True
+            else:
+                if isinstance(parsed_report, dict):
+                    report = parsed_report
+                else:
+                    report_invalid = True
 
         blocking = _detect_blocking_error(report, stderr, stdout.split(PYTEST_MARKER, 1)[0])
         if blocking:
-            return {"status": "error", "passed": 0, "failed": 0, "total": 0, "error": blocking, "test_errors": []}
+            return {
+                "status": "error",
+                "passed": 0,
+                "failed": 0,
+                "total": 0,
+                "error": blocking,
+                "test_errors": [],
+                "case_results": [],
+            }
 
-        summary = report.get("summary", {})
-        passed = int(summary.get("passed", 0))
-        failed = int(summary.get("failed", 0)) + int(summary.get("error", 0))
-        total = int(summary.get("total", passed + failed))
+        summary = report.get("summary")
+        if report_invalid or not isinstance(summary, dict) or not summary:
+            return {
+                "status": "error",
+                "passed": 0,
+                "failed": 0,
+                "total": 0,
+                "error": "Rapport JSON pytest absent ou invalide.",
+                "test_errors": [],
+                "case_results": [],
+            }
+
+        try:
+            passed = int(summary.get("passed", 0))
+            failed = int(summary.get("failed", 0)) + int(summary.get("error", 0))
+            total = int(summary.get("total", passed + failed))
+        except (TypeError, ValueError):
+            return {
+                "status": "error",
+                "passed": 0,
+                "failed": 0,
+                "total": 0,
+                "error": "Rapport JSON pytest absent ou invalide.",
+                "test_errors": [],
+                "case_results": [],
+            }
 
         return {
             "status": "ok",
@@ -281,6 +451,7 @@ class DockerSandboxRunner:
             "total": total,
             "error": None,
             "test_errors": _extract_test_errors(report),
+            "case_results": _extract_case_results(report, requirement_map=requirement_map),
         }
 
     def run_hidden_challenge_tests(
@@ -319,14 +490,23 @@ class DockerSandboxRunner:
                 return {"status": "error", "passed": 0, "total": 0}
 
             raw_json = stdout.split(PYTEST_MARKER, 1)[1].strip()
+            if not raw_json:
+                return {"status": "error", "passed": 0, "total": 0}
             try:
-                report = json.loads(raw_json or "{}")
+                report = json.loads(raw_json)
             except json.JSONDecodeError:
                 return {"status": "error", "passed": 0, "total": 0}
 
-            summary = report.get("summary", {})
-            passed = int(summary.get("passed", 0))
-            total = int(summary.get("total", passed + int(summary.get("failed", 0))))
+            if not isinstance(report, dict):
+                return {"status": "error", "passed": 0, "total": 0}
+            summary = report.get("summary")
+            if not isinstance(summary, dict) or not summary:
+                return {"status": "error", "passed": 0, "total": 0}
+            try:
+                passed = int(summary.get("passed", 0))
+                total = int(summary.get("total", passed + int(summary.get("failed", 0))))
+            except (TypeError, ValueError):
+                return {"status": "error", "passed": 0, "total": 0}
             # Retour strictement limite : aucune fuite des tests caches
             return {"status": "ok", "passed": passed, "total": total}
         finally:

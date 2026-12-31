@@ -28,6 +28,7 @@ from app.api.schemas import (
     ChallengeSubmit,
     ClassAnalyticsResponse,
     CodeFileItem,
+    CoverageSummaryOut,
     ExaminerAnswerSubmit,
     ExaminerHistoryItem,
     ExaminerPendingQuestion,
@@ -38,6 +39,7 @@ from app.api.schemas import (
     QuestionTarget,
     ReportResponse,
     ReportScores,
+    RequirementCoverageItemOut,
     SubmissionCreate,
     SubmissionCreated,
     SubmissionFilesResponse,
@@ -58,7 +60,11 @@ from app.config import (
 from app.db.database import get_db
 from app.db.models import Answer, Assignment, ClassRoom, Question, Report, Submission, User
 from app.orchestrator import get_language_adapter, get_llm_client, process_submission_pipeline
-from app.reports.builder import extract_test_errors, is_evaluation_complete
+from app.reports.builder import (
+    extract_requirements_coverage,
+    extract_test_errors,
+    is_evaluation_complete,
+)
 from app.reports.oral_sheet import build_class_analytics, build_oral_sheet
 from app.sandbox.docker_runner import normalize_safe_relpath
 from app.sandbox.image_builder import (
@@ -947,6 +953,7 @@ def get_report(
     if not is_owning_teacher and "\n\nSignal contextuel (Mode Audit)" in visible_explanation:
         visible_explanation = visible_explanation.split("\n\nSignal contextuel (Mode Audit)", 1)[0]
 
+    req_coverage_raw, cov_summary_raw = extract_requirements_coverage(sub.tests_raw_json)
     return ReportResponse(
         report_id=report.id,
         submission_id=sub.id,
@@ -968,6 +975,8 @@ def get_report(
         teacher_note=report.teacher_note,
         agent_trace=_parse_agent_trace(sub.agent_trace_json) if is_owning_teacher else [],
         oral_sheet=OralSheetOut(**build_oral_sheet(sub)) if is_owning_teacher else None,
+        requirements_coverage=[RequirementCoverageItemOut(**item) for item in req_coverage_raw],
+        coverage_summary=CoverageSummaryOut(**cov_summary_raw) if cov_summary_raw else None,
     )
 
 

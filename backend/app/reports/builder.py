@@ -223,6 +223,102 @@ def extract_test_errors(tests_raw_json: str | None) -> list[dict]:
     return errors
 
 
+def _safe_nonnegative_int(value: object, default: int = 0) -> int:
+    """Convertit un compteur en entier positif ou renvoie une valeur s?re."""
+    if isinstance(value, bool):
+        return default
+    try:
+        result = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(0, result)
+
+
+def extract_requirements_coverage(tests_raw_json: str | None) -> tuple[list[dict], dict | None]:
+    """Extrait de maniere defensive la couverture 3 etats depuis tests_raw_json.
+
+    Compatible avec les anciennes soumissions (renvoie ([], None) si absent) et
+    assainit tous les messages d'erreur afin de ne jamais fuiter de chemin hote.
+    """
+    if not isinstance(tests_raw_json, str) or not tests_raw_json.strip():
+        return [], None
+
+    try:
+        data = json.loads(tests_raw_json)
+    except (json.JSONDecodeError, TypeError):
+        return [], None
+
+    if not isinstance(data, dict):
+        return [], None
+
+    raw_items = data.get("requirements_coverage")
+    if not isinstance(raw_items, list):
+        return [], None
+
+    cleaned_items: list[dict] = []
+    for item in raw_items:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        cleaned_tests: list[dict] = []
+        raw_tests = item.get("tests")
+        if isinstance(raw_tests, list):
+            for t in raw_tests:
+                if not isinstance(t, dict):
+                    continue
+                t_name = str(t.get("test") or "").strip()
+                if _is_hidden_test(t_name, ""):
+                    continue
+                t_entry: dict = {
+                    "test": t_name,
+                    "outcome": str(t.get("outcome") or "unknown").strip().lower(),
+                }
+                if isinstance(t.get("error"), str) and t["error"].strip():
+                    t_entry["error"] = _sanitize_error_message(t["error"])
+                cleaned_tests.append(t_entry)
+
+        raw_counts = item.get("counts") if isinstance(item.get("counts"), dict) else {}
+        cleaned_items.append(
+            {
+                "id": str(item.get("id")),
+                "title": str(item.get("title") or item.get("id")),
+                "verifiable": bool(item.get("verifiable", True)),
+                "status": str(item.get("status") or "unverified"),
+                "label": str(item.get("label") or "Non vérifiée"),
+                "reason": str(item.get("reason") or ""),
+                "tests": cleaned_tests,
+                "missing_tests": [
+                    str(m) for m in (item.get("missing_tests") or []) if isinstance(m, str)
+                ],
+                "counts": {
+                    "total": _safe_nonnegative_int(raw_counts.get("total", len(cleaned_tests)), len(cleaned_tests)),
+                    "passed": _safe_nonnegative_int(raw_counts.get("passed", 0)),
+                    "failed": _safe_nonnegative_int(raw_counts.get("failed", 0)),
+                    "skipped": _safe_nonnegative_int(raw_counts.get("skipped", 0)),
+                    "unknown": _safe_nonnegative_int(raw_counts.get("unknown", 0)),
+                },
+            }
+        )
+
+    raw_summary = data.get("coverage_summary")
+    summary: dict | None = None
+    if isinstance(raw_summary, dict):
+        summary = {
+            "total": _safe_nonnegative_int(raw_summary.get("total", len(cleaned_items)), len(cleaned_items)),
+            "verified": _safe_nonnegative_int(raw_summary.get("verified", 0)),
+            "failed": _safe_nonnegative_int(raw_summary.get("failed", 0)),
+            "unverified": _safe_nonnegative_int(raw_summary.get("unverified", 0)),
+        }
+    elif cleaned_items:
+        summary = {
+            "total": len(cleaned_items),
+            "verified": sum(1 for i in cleaned_items if i["status"] == "verified"),
+            "failed": sum(1 for i in cleaned_items if i["status"] == "failed"),
+            "unverified": sum(1 for i in cleaned_items if i["status"] == "unverified"),
+        }
+
+    return cleaned_items, summary
+
+
 def is_evaluation_complete(submission: Submission) -> bool:
     """Retourne True uniquement lorsque la soumission a echoue OU que QCM/Examinateur et defi sont termines."""
     if submission.status == "failed":
