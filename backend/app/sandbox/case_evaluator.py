@@ -35,7 +35,8 @@ def build_function_file_map(repo_dir: Path) -> dict[str, str]:
 
     repo_root = repo_dir.resolve()
     for path in sorted(repo_dir.rglob("*.py")):
-        if any(part in _SKIP_SCAN_DIRS for part in path.parts):
+        rel_parts = path.relative_to(repo_dir).parts
+        if any(part in _SKIP_SCAN_DIRS for part in rel_parts):
             continue
         lname = path.name.lower()
         if lname.startswith("test_") or lname.endswith("_test.py"):
@@ -113,6 +114,13 @@ def _parse_python_value(raw: object) -> tuple[bool, object]:
     return False, text
 
 
+def _unwrap_single_quotes(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in {"'", '"'}:
+        return s[1:-1]
+    return s
+
+
 def values_match(probe_result: dict, expected: object, is_exception: bool = False) -> bool:
     """Compare de maniere deterministe le resultat de la sonde avec la valeur attendue."""
     if is_exception:
@@ -127,13 +135,13 @@ def values_match(probe_result: dict, expected: object, is_exception: bool = Fals
         return False
 
     actual_raw = probe_result.get("value")
-    if str(actual_raw).strip() == str(expected).strip():
-        return True
-
     ok_a, val_a = _parse_python_value(actual_raw)
     ok_e, val_e = _parse_python_value(expected)
 
     if ok_a and ok_e:
+        # B27 : un booleen (True/False) n'est jamais egal a un entier/flottant (1/0)
+        if isinstance(val_a, bool) != isinstance(val_e, bool):
+            return False
         # Comparaison numerique avec tolerance (ex. 13.33 vs 13.3333 ou 15 vs 15.0)
         if (
             isinstance(val_a, (int, float))
@@ -142,15 +150,15 @@ def values_match(probe_result: dict, expected: object, is_exception: bool = Fals
             and not isinstance(val_e, bool)
         ):
             return math.isclose(float(val_a), float(val_e), rel_tol=1e-2, abs_tol=1e-2)
-        if val_a == val_e:
-            return True
+        return val_a == val_e
 
-    # Comparaison chaine sans guillemets repr (ex. "'Très bien'" vs "Très bien")
     if isinstance(actual_raw, str) and isinstance(expected, str):
-        if actual_raw.strip().strip("'\"") == expected.strip().strip("'\""):
+        if actual_raw.strip() == expected.strip():
+            return True
+        if _unwrap_single_quotes(actual_raw) == _unwrap_single_quotes(expected):
             return True
 
-    return False
+    return str(actual_raw).strip() == str(expected).strip()
 
 
 def evaluate_cases_server_side(

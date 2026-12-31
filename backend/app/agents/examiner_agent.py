@@ -279,7 +279,10 @@ class ExaminerAgent:
         for fn in functions:
             if fn["name"] in cases_by_fn:
                 fn["sample_args"] = cases_by_fn[fn["name"]]
-        fn_map = {f["name"]: f for f in functions}
+        # B60 : preserve la fonction la plus importante en cas de doublon multi-fichiers
+        fn_map: dict[str, dict] = {}
+        for f in functions:
+            fn_map.setdefault(f["name"], f)
         combined_code = _format_multi_file_context(sources_by_file) or source_code
 
         if not fn_map:
@@ -382,6 +385,7 @@ class ExaminerAgent:
 
             if outil == "interroger":
                 pkey = str(choix.get("preuve") or "").strip()
+                asked_keys = {h.get("proof_key") for h in state["history"] if isinstance(h, dict)}
                 if pkey not in state["proofs"]:
                     consecutive_errors += 1
                     state["journal"].append(
@@ -389,6 +393,17 @@ class ExaminerAgent:
                             "step": state["step_count"],
                             "choix": choix,
                             "resultat": "exécute d'abord le cas : pas de question sans preuve",
+                        }
+                    )
+                    continue
+                if pkey in asked_keys:
+                    # B29 : interdit de reposer une question sur une preuve deja interrogee
+                    consecutive_errors += 1
+                    state["journal"].append(
+                        {
+                            "step": state["step_count"],
+                            "choix": choix,
+                            "resultat": f"preuve `{pkey}` déjà interrogée : choisissez ou exécutez un nouveau cas",
                         }
                     )
                     continue
@@ -550,7 +565,7 @@ class ExaminerAgent:
         # Synchronise les questions notees (non-libres) avec la table Question/Answer
         # uniquement si l'etudiant n'avait pas deja repondu via le QCM classique de secours
         scored_items = [h for h in state["history"] if not h.get("free_text")]
-        if scored_items and not any(q.answer is not None for q in submission.questions):
+        if state["history"] and not any(q.answer is not None for q in submission.questions):
             for existing_q in list(submission.questions):
                 db.delete(existing_q)
             db.flush()

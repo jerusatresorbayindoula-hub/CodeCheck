@@ -14,9 +14,11 @@ Outils Etudiant Post-TP (proteges par le meme verrou anti-triche serveur 403) :
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -27,8 +29,10 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.schemas import TestCaseSpec
 from app.auth.security import decode_access_token
 from app.config import ASSIGNMENTS_DIR, SANDBOX_DOCKER_IMAGE, is_host_probe_allowed
 from app.db.database import SessionLocal
@@ -46,6 +50,22 @@ from app.sandbox.image_builder import (
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[1] / "docker" / "probe.py"
 _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
+_ALLOW_ENV_TOKEN: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_ALLOW_ENV_TOKEN", default=True
+)
+
+
+class _EnvTokenGuard:
+    def __init__(self, token: contextvars.Token[bool]) -> None:
+        self._token = token
+
+    def reset(self) -> None:
+        _ALLOW_ENV_TOKEN.reset(self._token)
+
+
+def set_allow_env_token(allowed: bool) -> _EnvTokenGuard:
+    """Controle si CODECHECK_MCP_TOKEN de l'environnement peut etre utilise (desactive en HTTP)."""
+    return _EnvTokenGuard(_ALLOW_ENV_TOKEN.set(bool(allowed)))
 
 
 class MCPAccessError(PermissionError):
@@ -57,7 +77,8 @@ class MCPAccessError(PermissionError):
 
 
 def _resolve_user(db: Session, auth_token: str | None) -> User:
-    token = (auth_token or os.getenv("CODECHECK_MCP_TOKEN") or "").strip()
+    env_token = os.getenv("CODECHECK_MCP_TOKEN") if _ALLOW_ENV_TOKEN.get() else None
+    token = (auth_token or env_token or "").strip()
     if token.lower().startswith("bearer "):
         token = token[7:].strip()
     if not token:
@@ -259,9 +280,20 @@ def tool_create_tp_with_sandbox(
         except DependencyValidationError as exc:
             raise ValueError(str(exc)) from exc
 
-        code_norm = class_code.strip().upper()
-        if not code_norm:
-            raise ValueError("Le code classe est requis.")
+        title_clean = (title or "").strip()
+        if len(title_clean) < 3 or len(title_clean) > 200:
+            raise ValueError("Le titre du TP doit contenir entre 3 et 200 caractères.")
+
+        code_norm = (class_code or "").strip().upper()
+        if len(code_norm) < 2 or len(code_norm) > 40:
+            raise ValueError("Le code classe doit contenir entre 2 et 40 caractères.")
+
+        # Validation stricte des cas de test publics et caches via TestCaseSpec (B15)
+        try:
+            validated_pub = [TestCaseSpec.model_validate(c).model_dump() for c in (public_test_cases or [])]
+            validated_hid = [TestCaseSpec.model_validate(c).model_dump() for c in (hidden_test_cases or [])]
+        except Exception as exc:
+            raise ValueError(f"Format de cas de test invalide : {exc}") from exc
 
         classroom = db.scalar(select(ClassRoom).where(ClassRoom.code == code_norm))
         if classroom is None:
@@ -276,12 +308,14 @@ def tool_create_tp_with_sandbox(
         elif classroom.teacher_id != teacher.id:
             raise MCPAccessError(f"La classe `{code_norm}` appartient à un autre enseignant.", status_code=403)
 
-        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:32] or "tp"
+        slug = re.sub(r"[^a-z0-9]+", "-", title_clean.lower()).strip("-")[:32] or "tp"
         tp_id = f"{slug}-{uuid.uuid4().hex[:6]}"
 
         safe_target = (challenge_target_file or "auto").strip()
         if safe_target.lower() != "auto":
             safe_target = normalize_safe_relpath(safe_target, require_py=True)
+            if len(safe_target) > 120:
+                raise ValueError("Chemin du fichier cible trop long (max 120 caractères).")
 
         has_deps = len(validated_deps) > 0
         default_tp_dir = ASSIGNMENTS_DIR / "tp1"
@@ -291,29 +325,33 @@ def tool_create_tp_with_sandbox(
             teacher_id=teacher.id,
             class_code=classroom.code,
             teacher_name=teacher.full_name,
-            title=title.strip(),
-            description=description.strip() or title.strip(),
+            title=title_clean,
+            description=description.strip() or title_clean,
             instructions=instructions.strip() or description.strip(),
             language="python",
             public_tests_path=str((default_tp_dir / "tests_publics").resolve()),
             hidden_tests_path=str((default_tp_dir / "tests_caches").resolve()),
             challenge_prompt=challenge_prompt.strip() or instructions.strip() or "Modifiez la fonction principale.",
             challenge_target_file=safe_target,
-            public_test_cases_json=json.dumps(public_test_cases or [], ensure_ascii=False),
-            hidden_test_cases_json=json.dumps(hidden_test_cases or [], ensure_ascii=False),
+            public_test_cases_json=json.dumps(validated_pub, ensure_ascii=False),
+            hidden_test_cases_json=json.dumps(validated_hid, ensure_ascii=False),
             dependencies_json=json.dumps(validated_deps, ensure_ascii=False),
             docker_image=make_tp_image_tag(tp_id) if has_deps else SANDBOX_DOCKER_IMAGE,
             image_status="ready" if not has_deps else "building",
             image_build_log="Image sandbox prête." if not has_deps else f"Dépendances enregistrées : {', '.join(validated_deps)}",
         )
         db.add(assignment)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise ValueError("Conflit lors de la création du TP (code classe ou identifiant déjà utilisé).") from exc
 
         if has_deps:
             threading.Thread(
                 target=build_assignment_image,
                 args=(assignment.id, validated_deps),
-                daemon=True,
+                daemon=False,
             ).start()
 
         return {
@@ -394,6 +432,9 @@ def tool_run_practice_sandbox(
         user = _resolve_user(db, auth_token)
         sub, assign = _require_student_post_tp(db, user, submission_id)
 
+        if not isinstance(code, str) or len(code.encode("utf-8")) > 200_000:
+            raise ValueError("Le code soumis dépasse la taille maximale autorisée (200 Ko).")
+
         safe_rel = normalize_safe_relpath(target_file or "practice.py", require_py=True)
         target_image = (
             assign.docker_image
@@ -430,6 +471,9 @@ def tool_run_practice_sandbox(
                         "Exécution hors Docker désactivée par sécurité : activez LANGUAGE_ADAPTER=docker.",
                         status_code=403,
                     )
+                marker = f"___CODECHECK_PROBE_{secrets.token_hex(12)}___"
+                env = os.environ.copy()
+                env["CODECHECK_PROBE_MARKER"] = marker
                 proc = subprocess.run(
                     [
                         sys.executable,
@@ -440,14 +484,16 @@ def tool_run_practice_sandbox(
                         "3",
                     ],
                     cwd=str(tmp_dir),
+                    env=env,
                     capture_output=True,
                     text=True,
                     timeout=5,
                 )
                 out = proc.stdout or ""
-                if _PROBE_MARKER in out:
-                    line = out.split(_PROBE_MARKER, 1)[1].strip().splitlines()[0]
-                    probe = json.loads(line)
+                if marker in out:
+                    tail = out.rsplit(marker, 1)[1].strip()
+                    lines = tail.splitlines()
+                    probe = json.loads(lines[0]) if lines else {"ok": False, "value": None, "exception": "ExecutionError"}
                 else:
                     probe = {"ok": False, "value": None, "exception": "ExecutionError"}
 
@@ -519,8 +565,34 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "challenge_prompt": {"type": "string"},
                 "challenge_target_file": {"type": "string", "default": "auto"},
                 "dependencies": {"type": "array", "items": {"type": "string"}},
-                "public_test_cases": {"type": "array", "items": {"type": "object"}},
-                "hidden_test_cases": {"type": "array", "items": {"type": "object"}},
+                "public_test_cases": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["function", "expected"],
+                        "properties": {
+                            "name": {"type": "string"},
+                            "function": {"type": "string"},
+                            "args": {"type": "array"},
+                            "expected": {},
+                            "is_exception": {"type": "boolean"},
+                        },
+                    },
+                },
+                "hidden_test_cases": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["function", "expected"],
+                        "properties": {
+                            "name": {"type": "string"},
+                            "function": {"type": "string"},
+                            "args": {"type": "array"},
+                            "expected": {},
+                            "is_exception": {"type": "boolean"},
+                        },
+                    },
+                },
                 "auth_token": {"type": "string"},
             },
         },

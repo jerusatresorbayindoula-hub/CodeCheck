@@ -175,10 +175,14 @@ def test_mcp_student_post_tp_tools_enforce_403_anticheat_lock():
             json={"answers": [{"question_id": q["question_id"], "answer": q["choices"][0]} for q in qs]},
         )
         ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=student_headers).json()
+        passing_defi = (
+            ch["starter_code"]
+            + "\ndef _filter_none(x):\n    if not x:\n        raise ValueError('empty')\n    return [v for v in x if v is not None]\n"
+        )
         client.post(
             f"/api/submissions/{sub_id}/challenge",
             headers=student_headers,
-            json={"code": ch["starter_code"]},
+            json={"code": passing_defi},
         )
 
         # 3. APRES la fin du TP -> les 2 outils post-TP se debloquent !

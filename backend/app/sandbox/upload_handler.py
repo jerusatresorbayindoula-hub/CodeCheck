@@ -95,20 +95,28 @@ def _should_skip_raw_path(raw_path: str) -> bool:
     return False
 
 
-def _validate_raw_member_path(raw_path: str) -> str:
-    """Valide un chemin relatif contre ZipSlip/traversal avant normalisation finale."""
+def _check_zipslip_only(raw_path: str) -> str:
+    """Verifie uniquement les attaques ZipSlip/traversal avant filtrage des dossiers ignores (B25)."""
     cleaned = (raw_path or "").replace("\\", "/").strip()
     if not cleaned:
         raise UploadSecurityError("Chemin de fichier vide dans l'envoi.")
     if cleaned.startswith("/") or "\x00" in cleaned:
         raise UploadSecurityError(f"Chemin absolu ou interdit détecté (anti-ZipSlip) : {raw_path}")
-    # Bloque lecteur Windows (C:\...)
     if re.match(r"^[A-Za-z]:", cleaned):
         raise UploadSecurityError(f"Chemin lecteur interdit détecté (anti-ZipSlip) : {raw_path}")
     parts = [p for p in cleaned.split("/") if p]
     if any(p == ".." for p in parts):
         raise UploadSecurityError(f"Tentative de traversée de dossier '..' bloquée (anti-ZipSlip) : {raw_path}")
-    return normalize_safe_relpath(cleaned, require_py=False)
+    return cleaned
+
+
+def _validate_raw_member_path(raw_path: str) -> str:
+    """Valide un chemin relatif contre ZipSlip/traversal puis normalise (convertit ValueError -> UploadSecurityError)."""
+    cleaned = _check_zipslip_only(raw_path)
+    try:
+        return normalize_safe_relpath(cleaned, require_py=False)
+    except ValueError as exc:
+        raise UploadSecurityError(str(exc)) from exc
 
 
 def _strip_common_root(entries: list[dict]) -> list[dict]:
@@ -127,7 +135,7 @@ def _strip_common_root(entries: list[dict]) -> list[dict]:
     return entries
 
 
-def extract_safe_zip(zip_bytes: bytes) -> list[dict]:
+def extract_safe_zip(zip_bytes: bytes, *, strip_root: bool = True) -> list[dict]:
     """Extrait en memoire les fichiers texte d'une archive ZIP avec 3 garde-fous stricts."""
     if not zip_bytes:
         raise UploadSecurityError("L'archive ZIP envoyée est vide.")
@@ -154,9 +162,11 @@ def extract_safe_zip(zip_bytes: bytes) -> list[dict]:
         for info in infos:
             raw_name = info.filename
             if info.is_dir() or raw_name.endswith("/"):
-                # Valide meme les noms de dossiers contre ZipSlip
+                # Valide meme les noms de dossiers contre ZipSlip (avant filtrage)
                 if raw_name.strip("/"):
-                    _validate_raw_member_path(raw_name.rstrip("/"))
+                    cleaned_dir = _check_zipslip_only(raw_name.rstrip("/"))
+                    if not _should_skip_raw_path(cleaned_dir):
+                        _validate_raw_member_path(cleaned_dir)
                 continue
 
             # 1. Anti-Symlinks ZIP (avant tout filtrage pour bloquer les attaques)
@@ -165,11 +175,11 @@ def extract_safe_zip(zip_bytes: bytes) -> list[dict]:
                     f"Lien symbolique interdit détecté dans le ZIP : {raw_name}"
                 )
 
-            # 2. Anti-ZipSlip (avant filtrage)
-            rel_path = _validate_raw_member_path(raw_name)
-
-            if _should_skip_raw_path(rel_path):
+            # 2. Anti-ZipSlip avant filtrage des dossiers ignores (ex. __MACOSX, node_modules)
+            cleaned_raw = _check_zipslip_only(raw_name)
+            if _should_skip_raw_path(cleaned_raw):
                 continue
+            rel_path = _validate_raw_member_path(cleaned_raw)
 
             # 3. Anti-ZipBomb (taille declaree + ratio)
             if info.file_size > MAX_SINGLE_FILE_BYTES:
@@ -219,7 +229,8 @@ def extract_safe_zip(zip_bytes: bytes) -> list[dict]:
                 }
             )
 
-    captured = _strip_common_root(captured)
+    if strip_root:
+        captured = _strip_common_root(captured)
     captured.sort(key=lambda item: item["path"])
     if not captured:
         raise UploadSecurityError(
@@ -245,9 +256,8 @@ def collect_safe_uploaded_files(
 
     for raw_name, data in uploaded_items:
         if raw_name.lower().endswith(".zip"):
-            # Si un .zip est mixe dans le lot, on l'extrait en toute securite
-            # en appliquant strictement les plafonds globaux (fichiers + octets)
-            for item in extract_safe_zip(data):
+            # Si un .zip est mixe dans le lot, on l'extrait en toute securite sans double strip_root (B48)
+            for item in extract_safe_zip(data, strip_root=False):
                 if item["path"] in seen_paths:
                     continue
                 if len(captured) >= MAX_UPLOAD_FILES:
@@ -263,9 +273,10 @@ def collect_safe_uploaded_files(
                 captured.append(item)
             continue
 
-        rel_path = _validate_raw_member_path(raw_name)
-        if _should_skip_raw_path(rel_path):
+        cleaned_raw = _check_zipslip_only(raw_name)
+        if _should_skip_raw_path(cleaned_raw):
             continue
+        rel_path = _validate_raw_member_path(cleaned_raw)
 
         ext = Path(rel_path).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS and Path(rel_path).name.lower() not in {"dockerfile", "makefile"}:
@@ -352,8 +363,14 @@ async def read_upload_bounded(
             break
         total += len(chunk)
         if total > limit:
+            if limit >= 1024 * 1024:
+                limit_label = f"{round(limit / (1024 * 1024), 2):g} Mo"
+            elif limit >= 1024:
+                limit_label = f"{round(limit / 1024, 1):g} Ko"
+            else:
+                limit_label = f"{limit} octets"
             raise UploadSecurityError(
-                f"Taille maximale d'upload dépassée (limite : {MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)} Mo)."
+                f"Taille maximale d'upload dépassée (limite : {limit_label})."
             )
         chunks.append(chunk)
     return b"".join(chunks)

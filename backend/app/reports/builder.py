@@ -2,9 +2,11 @@ import json
 import re
 import uuid
 from datetime import datetime, timezone
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.config import CHALLENGE_TIME_LIMIT_SECONDS
+from app.config import CHALLENGE_TIME_LIMIT_SECONDS, MAX_CHALLENGE_ATTEMPTS
 from app.db.models import Report, Submission
 from app.llm.base import LLMClient
 from app.scoring.engine import compute_scores
@@ -84,7 +86,8 @@ def _sanitize_error_message(raw_message: object) -> str:
             meaningful.append(line)
         candidate = meaningful[-1] if meaningful else ""
     else:
-        candidate = lines[0]
+        e_lines = [line for line in lines if line.startswith("E ")]
+        candidate = e_lines[-1] if e_lines else lines[0]
 
     if not candidate or _TRACEBACK_LINE_RE.match(candidate):
         return _DEFAULT_ERROR_MESSAGE
@@ -320,9 +323,15 @@ def extract_requirements_coverage(tests_raw_json: str | None) -> tuple[list[dict
 
 
 def is_evaluation_complete(submission: Submission) -> bool:
-    """Retourne True uniquement lorsque la soumission a echoue OU que QCM/Examinateur et defi sont termines."""
+    """Retourne True uniquement lorsque la soumission a echoue OU que QCM/Examinateur et defi sont termines.
+    B04 : ne debloque jamais tant que le pipeline est en cours (queued/testing/analyzing) ni apres
+    une seule tentative echouee du defi (exige 100 % reussi, tentatives epuisees ou chrono expire).
+    """
     if submission.status == "failed":
         return True
+    if submission.status in {"queued", "testing", "analyzing"}:
+        return False
+
     examiner_done = False
     if submission.examiner_state_json:
         try:
@@ -345,12 +354,52 @@ def is_evaluation_complete(submission: Submission) -> bool:
         elapsed = (datetime.now(timezone.utc) - started_utc).total_seconds()
         challenge_expired = elapsed >= CHALLENGE_TIME_LIMIT_SECONDS
 
-    challenge_done = (
-        submission.challenge_submitted_code is not None
-        or submission.challenge_total > 0
-        or challenge_expired
+    challenge_passed_all = (
+        (submission.challenge_total or 0) > 0
+        and (submission.challenge_passed or 0) >= (submission.challenge_total or 0)
     )
+    challenge_exhausted = (submission.challenge_attempts or 0) >= MAX_CHALLENGE_ATTEMPTS
+    challenge_done = challenge_passed_all or challenge_exhausted or challenge_expired
     return questions_done and challenge_done
+
+
+def _build_contextual_suggestions(submission: Submission, calc: dict, test_errors: list[dict]) -> list[str]:
+    """Construit des pistes d'amelioration adaptees aux constats reels (B56, jamais hardcode TP1)."""
+    suggestions: list[str] = []
+    if submission.status == "failed":
+        suggestions.append(
+            "Corriger en priorité l'erreur bloquante signalée avant de relancer les tests automatiques."
+        )
+    elif test_errors:
+        joined = " ".join(str(e.get("error") or "") for e in test_errors)
+        if "ZeroDivisionError" in joined:
+            suggestions.append(
+                "Protéger les divisions par zéro en vérifiant explicitement les entrées vides ou nulles."
+            )
+        if "TypeError" in joined or "NoneType" in joined:
+            suggestions.append(
+                "Vérifier les types des paramètres et filtrer les valeurs `None` avant les calculs."
+            )
+        if "IndexError" in joined or "KeyError" in joined:
+            suggestions.append(
+                "Contrôler les bornes d'indices et l'existence des clés avant d'accéder aux collections."
+            )
+        if not suggestions:
+            suggestions.append(
+                f"Corriger les {len(test_errors)} test(s) public(s) en échec en comparant les cas limites attendus."
+            )
+    if calc["scores"]["challenge"] < 30.0 and is_evaluation_complete(submission):
+        suggestions.append(
+            "Revoir la gestion des cas limites demandée dans le défi de modification pour sécuriser le comportement."
+        )
+    if not suggestions:
+        suggestions.append(
+            "Conserver des fonctions courtes, lisibles et documentées avec des docstrings claires."
+        )
+    suggestions.append(
+        "Ajouter des tests unitaires sur les cas limites (entrées vides, bornes, valeurs invalides)."
+    )
+    return suggestions[:3]
 
 
 # Cree ou met a jour le rapport final d'une soumission dans la base
@@ -369,10 +418,7 @@ def build_or_refresh_report(db: Session, submission: Submission, llm: LLMClient)
     )
 
     test_errors = extract_test_errors(submission.tests_raw_json)
-    suggestions = [
-        "Gérer explicitement les listes vides (ex. lever ValueError au lieu de ZeroDivisionError).",
-        "Ajouter des docstrings courtes sur chaque fonction pour clarifier le comportement attendu.",
-    ]
+    suggestions = _build_contextual_suggestions(submission, calc, test_errors)
 
     # Un rapport consulte avant la fin des questions et du defi ne doit JAMAIS accuser a tort
     if not complete:
@@ -448,6 +494,22 @@ def build_or_refresh_report(db: Session, submission: Submission, llm: LLMClient)
         report.explanation_text = explanation
         report.refactor_suggestions_json = json.dumps(suggestions, ensure_ascii=False)
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # B20 : gere proprement la creation concurrente du rapport (UNIQUE submission_id)
+        db.rollback()
+        existing = db.scalar(select(Report).where(Report.submission_id == submission.id))
+        if existing is None:
+            raise
+        existing.score_tests = calc["scores"]["tests"]
+        existing.score_questions = calc["scores"]["questions"]
+        existing.score_challenge = calc["scores"]["challenge"]
+        existing.score_total = calc["scores"]["total"]
+        existing.flags_json = json.dumps(effective_flags, ensure_ascii=False)
+        existing.explanation_text = explanation
+        existing.refactor_suggestions_json = json.dumps(suggestions, ensure_ascii=False)
+        db.commit()
+        report = existing
     db.refresh(report)
     return report

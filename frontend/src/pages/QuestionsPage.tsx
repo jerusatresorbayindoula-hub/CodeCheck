@@ -338,6 +338,15 @@ function QuestionsPage() {
     setLastSubmissionId(submissionId);
     setChargement(true);
     setErreur("");
+    // B32 : reinitialise tout l'etat local sur changement de soumission
+    setVerrouille(false);
+    setExaminerState(null);
+    setQuestions([]);
+    setIndexQuestion(0);
+    setReponses({});
+    setResultat(null);
+    setExamAnswer("");
+    setExamNote("");
 
     Promise.all([
       getSubmission(submissionId),
@@ -352,12 +361,12 @@ function QuestionsPage() {
 
         if (exam) {
           setExaminerState(exam);
-          setMode(exam.status === "concluded" ? "examiner" : "examiner");
+          setMode("examiner");
         } else {
           setMode("classic");
         }
 
-        if (subState.answers_locked) {
+        if (subState.answers_locked || exam?.status === "concluded") {
           setVerrouille(true);
         }
       })
@@ -571,7 +580,14 @@ function QuestionsPage() {
 
               <button
                 type="button"
+                disabled={(examinerState?.questions_answered ?? 0) > 0}
+                title={
+                  (examinerState?.questions_answered ?? 0) > 0
+                    ? "L'entretien Examinateur est déjà engagé : terminez-le directement."
+                    : undefined
+                }
                 onClick={() => {
+                  if ((examinerState?.questions_answered ?? 0) > 0) return;
                   setMode("classic");
                   setErreur("");
                 }}
@@ -592,7 +608,12 @@ function QuestionsPage() {
                       : "var(--texte)",
                   fontSize: "13px",
                   fontWeight: 600,
-                  cursor: "pointer",
+                  cursor:
+                    (examinerState?.questions_answered ?? 0) > 0
+                      ? "not-allowed"
+                      : "pointer",
+                  opacity:
+                    (examinerState?.questions_answered ?? 0) > 0 ? 0.5 : 1,
                   display: "inline-flex",
                   alignItems: "center",
                   gap: "6px",
@@ -632,7 +653,12 @@ function QuestionsPage() {
             </Link>
           </section>
         ) : mode === "oral" ? (
-          <OralDefensePanel submissionId={submissionId} language={langue} />
+          <OralDefensePanel
+            submissionId={submissionId}
+            language={langue}
+            gradedComplete={verrouille || examinerState?.status === "concluded"}
+            onReturnToGraded={() => setMode(examinerState ? "examiner" : "classic")}
+          />
         ) : mode === "examiner" && examinerState ? (
           examinerState.status === "concluded" || verrouille ? (
             <section className="questions-carte questions-fin">

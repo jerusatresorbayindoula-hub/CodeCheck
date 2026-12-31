@@ -500,6 +500,8 @@ export default function TuteurIAPage() {
 
   const finConversation = useRef<HTMLDivElement>(null);
   const reconnaissanceRef = useRef<ReconnaissanceVocale | null>(null);
+  const activeStorageIdRef = useRef<string>(storageKeyId);
+  const requestSeqRef = useRef<number>(0);
 
   const [historique, setHistorique] = useState<HistoriqueConversations>(() =>
     recupererHistorique(langue, storageKeyId),
@@ -508,6 +510,7 @@ export default function TuteurIAPage() {
   const [conversationActiveId, setConversationActiveId] = useState(
     () => historique.conversationActiveId,
   );
+  const activeConvIdRef = useRef<string>(conversationActiveId);
 
   const [messages, setMessages] = useState<Message[]>(() => {
     const conversation = historique.conversations.find(
@@ -516,6 +519,27 @@ export default function TuteurIAPage() {
 
     return conversation?.messages ?? [messageBienvenue(langue)];
   });
+
+  useEffect(() => {
+    activeConvIdRef.current = conversationActiveId;
+  }, [conversationActiveId]);
+
+  // B09 : recharge proprement l'historique sur changement de soumission sans ecraser l'autre cle
+  useEffect(() => {
+    if (activeStorageIdRef.current === storageKeyId) return;
+    requestSeqRef.current += 1;
+    activeStorageIdRef.current = storageKeyId;
+    const loaded = recupererHistorique(langue, storageKeyId);
+    const activeConv = loaded.conversations.find(
+      (element) => element.id === loaded.conversationActiveId,
+    );
+    setHistorique(loaded);
+    setConversationActiveId(loaded.conversationActiveId);
+    activeConvIdRef.current = loaded.conversationActiveId;
+    setMessages(activeConv?.messages ?? [messageBienvenue(langue)]);
+    setChargement(false);
+    setQuestion("");
+  }, [storageKeyId, langue]);
 
   useEffect(() => {
     if (!submissionId || !user) {
@@ -581,22 +605,22 @@ export default function TuteurIAPage() {
   }, [messages, conversationActiveId, langue]);
 
   useEffect(() => {
-    if (!submissionId) return;
+    if (!submissionId || activeStorageIdRef.current !== storageKeyId) return;
     try {
       localStorage.setItem(cleHistorique(submissionId), JSON.stringify(historique));
     } catch (erreur) {
       console.error("Impossible de sauvegarder l'historique :", erreur);
     }
-  }, [historique, submissionId]);
+  }, [historique, submissionId, storageKeyId]);
 
   useEffect(() => {
-    if (!submissionId) return;
+    if (!submissionId || activeStorageIdRef.current !== storageKeyId) return;
     try {
       localStorage.setItem(cleConversation(submissionId), JSON.stringify(messages));
     } catch (erreur) {
       console.error("Impossible de sauvegarder la conversation :", erreur);
     }
-  }, [messages, submissionId]);
+  }, [messages, submissionId, storageKeyId]);
 
   useEffect(() => {
     setMessages((anciens) =>
@@ -837,6 +861,8 @@ export default function TuteurIAPage() {
 
     setQuestion("");
     setChargement(true);
+    const reqSeq = ++requestSeqRef.current;
+    const targetConvId = activeConvIdRef.current;
 
     try {
       const resultat = await sendTutorChat(
@@ -845,6 +871,14 @@ export default function TuteurIAPage() {
         historiqueMessages,
         langue,
       );
+
+      // B53 : ignore la reponse si l'utilisateur a change de discussion ou de soumission entre-temps
+      if (
+        requestSeqRef.current !== reqSeq ||
+        activeConvIdRef.current !== targetConvId
+      ) {
+        return;
+      }
 
       const reponse = resultat.answer?.trim();
       if (!reponse) throw new Error(t.reponseVide);
@@ -856,6 +890,12 @@ export default function TuteurIAPage() {
 
       if (lectureActive) ecouterTexte(reponse);
     } catch (erreur) {
+      if (
+        requestSeqRef.current !== reqSeq ||
+        activeConvIdRef.current !== targetConvId
+      ) {
+        return;
+      }
       console.error("Erreur du tuteur IA :", erreur);
 
       const detail =
@@ -869,7 +909,9 @@ export default function TuteurIAPage() {
         },
       ]);
     } finally {
-      setChargement(false);
+      if (requestSeqRef.current === reqSeq) {
+        setChargement(false);
+      }
     }
   }
 
@@ -879,6 +921,7 @@ export default function TuteurIAPage() {
   }
 
   function nouvelleConversation() {
+    requestSeqRef.current += 1;
     reconnaissanceRef.current?.abort();
     reconnaissanceRef.current = null;
 
@@ -900,6 +943,7 @@ export default function TuteurIAPage() {
       conversationActiveId: conversation.id,
     }));
 
+    activeConvIdRef.current = conversation.id;
     setConversationActiveId(conversation.id);
     setMessages(conversation.messages);
   }
@@ -911,6 +955,7 @@ export default function TuteurIAPage() {
 
     if (!conversation) return;
 
+    requestSeqRef.current += 1;
     reconnaissanceRef.current?.abort();
     reconnaissanceRef.current = null;
 
@@ -920,6 +965,7 @@ export default function TuteurIAPage() {
     setQuestion("");
     setChargement(false);
 
+    activeConvIdRef.current = conversation.id;
     setConversationActiveId(conversation.id);
     setMessages(conversation.messages);
   }

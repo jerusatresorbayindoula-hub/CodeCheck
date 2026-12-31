@@ -21,12 +21,17 @@ class DiagnosticScoringAgent:
     def build_report(self, db: Session, submission: Submission) -> Report:
         t0 = time.perf_counter()
         existed_before = submission.report is not None
+        was_in_progress = bool(
+            submission.report is not None
+            and "evaluation_in_progress" in (submission.report.flags_json or "")
+        )
         report = build_or_refresh_report(db, submission, self.llm)
         duration_ms = int((time.perf_counter() - t0) * 1000)
 
-        # On n'ajoute une trace que lors de la creation initiale du rapport (evite les doublons)
-        if not existed_before:
-            flags = json.loads(report.flags_json or "[]")
+        flags = json.loads(report.flags_json or "[]")
+        just_completed = was_in_progress and "evaluation_in_progress" not in flags
+        # Trace lors de la creation initiale OU de la transition vers le rapport final (B48)
+        if not existed_before or just_completed:
             flag_txt = f" | signaux : {', '.join(flags)}" if flags else " | aucun écart détecté"
             actually_used_llm = (
                 "evaluation_in_progress" not in flags

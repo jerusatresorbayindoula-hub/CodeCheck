@@ -4,7 +4,9 @@ import {
   Routes,
   Route,
   Link,
+  useLocation,
   useNavigate,
+  useParams,
   useSearchParams,
 } from "react-router-dom";
 import { Sun, Moon, Globe, Lock } from "lucide-react";
@@ -13,9 +15,7 @@ import "./App.css";
 
 import {
   createSubmission,
-  getGithubLoginUrl,
   getGithubRepos,
-  getGithubStatus,
   listAssignments,
   setLastSubmissionId,
   uploadSubmission,
@@ -237,6 +237,32 @@ function lireThemeEnregistre(): "dark" | "light" {
    LAYOUT PRINCIPAL
 ========================================================= */
 
+const UPLOAD_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "__pycache__",
+  ".pytest_cache",
+  ".venv",
+  "venv",
+  "env",
+  "dist",
+  "build",
+  ".next",
+  ".idea",
+  ".vscode",
+  "__MACOSX",
+]);
+
+function filterSafeUploadFiles(files: File[]): File[] {
+  return files.filter((file) => {
+    const rel =
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+      file.name;
+    const parts = rel.replace(/\\/g, "/").split("/");
+    return !parts.some((part) => UPLOAD_SKIP_DIRS.has(part));
+  });
+}
+
 function Layout({ children }: { children: ReactNode }) {
   const { i18n } = useTranslation();
 
@@ -247,9 +273,17 @@ function Layout({ children }: { children: ReactNode }) {
     lireThemeEnregistre,
   );
 
-  const { user, githubStatus, signInGithubDemo, logout } = useAuth();
+  const {
+    user,
+    demoLoginOpen,
+    setDemoLoginOpen,
+    authNotice,
+    setAuthNotice,
+    openGithubAuth,
+    signInGithubDemo,
+    logout,
+  } = useAuth();
 
-  const [showDemoModal, setShowDemoModal] = useState(false);
   const [demoLogin, setDemoLogin] = useState("");
   const [demoName, setDemoName] = useState("");
   const [authError, setAuthError] = useState("");
@@ -283,27 +317,14 @@ function Layout({ children }: { children: ReactNode }) {
 
   async function handleGithubClick() {
     if (connexionEnCours) return;
-
+    if (demoLoginOpen) {
+      setDemoLoginOpen(false);
+      return;
+    }
     setAuthError("");
     setConnexionEnCours(true);
-
     try {
-      const freshStatus = await getGithubStatus();
-
-      if (freshStatus.configured || !freshStatus.demo_auth_enabled) {
-        window.location.href = getGithubLoginUrl();
-        return;
-      }
-
-      setShowDemoModal((visible) => !visible);
-    } catch {
-      if (githubStatus?.configured) {
-        window.location.href = getGithubLoginUrl();
-        return;
-      }
-
-      setAuthError(texte.erreurGithub);
-      setShowDemoModal(true);
+      await openGithubAuth();
     } finally {
       setConnexionEnCours(false);
     }
@@ -331,7 +352,7 @@ function Layout({ children }: { children: ReactNode }) {
         demoName.trim() || undefined,
       );
 
-      setShowDemoModal(false);
+      setDemoLoginOpen(false);
       setDemoLogin("");
       setDemoName("");
     } catch (err) {
@@ -346,8 +367,9 @@ function Layout({ children }: { children: ReactNode }) {
   function fermerConnexionDemo() {
     if (connexionEnCours) return;
 
-    setShowDemoModal(false);
+    setDemoLoginOpen(false);
     setAuthError("");
+    setAuthNotice("");
   }
 
   return (
@@ -455,7 +477,7 @@ function Layout({ children }: { children: ReactNode }) {
               className="bouton-connexion"
               style={{ padding: "8px 14px", fontSize: "14px" }}
               onClick={handleGithubClick}
-              aria-expanded={showDemoModal}
+              aria-expanded={demoLoginOpen}
               aria-controls="connexion-demo"
               disabled={connexionEnCours}
             >
@@ -467,7 +489,39 @@ function Layout({ children }: { children: ReactNode }) {
         </nav>
       </header>
 
-      {showDemoModal && !user && (
+      {authNotice && !user && (
+        <div
+          role="alert"
+          style={{
+            background: "rgba(239, 68, 68, 0.14)",
+            borderBottom: "1px solid rgba(239, 68, 68, 0.4)",
+            color: "#fca5a5",
+            padding: "10px 8%",
+            fontSize: "13.5px",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: "12px",
+          }}
+        >
+          <span>{authNotice}</span>
+          <button
+            type="button"
+            onClick={() => setAuthNotice("")}
+            style={{
+              background: "transparent",
+              border: "none",
+              color: "#fca5a5",
+              cursor: "pointer",
+              fontWeight: 700,
+            }}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {demoLoginOpen && !user && (
         <section
           id="connexion-demo"
           aria-label={texte.connexionEtudiant}
@@ -590,6 +644,7 @@ function Layout({ children }: { children: ReactNode }) {
 
 function AccueilPage() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const { i18n } = useTranslation();
 
@@ -597,7 +652,7 @@ function AccueilPage() {
   const texte = traductions[langue];
 
   const tpFromLink = searchParams.get("tp") || "";
-  const { user } = useAuth();
+  const { user, openGithubAuth } = useAuth();
 
   const [assignments, setAssignments] = useState<AssignmentOut[]>([]);
   const [repos, setRepos] = useState<GithubRepoItem[]>([]);
@@ -609,6 +664,15 @@ function AccueilPage() {
   const [uploadFiles, setUploadFiles] = useState<File[]>([]);
   const [erreur, setErreur] = useState("");
   const [chargement, setChargement] = useState(false);
+
+  // B62 : defilement fluide vers #soumission via React Router <Link to="/#soumission">
+  useEffect(() => {
+    if (location.hash === "#soumission") {
+      window.setTimeout(() => {
+        document.getElementById("soumission")?.scrollIntoView({ behavior: "smooth" });
+      }, 50);
+    }
+  }, [location.hash]);
 
   useEffect(() => {
     let actif = true;
@@ -643,9 +707,10 @@ function AccueilPage() {
   useEffect(() => {
     let actif = true;
 
-    if (user?.role === "student") {
-      setStudentName((nomActuel) => nomActuel || user.full_name);
+    // B33 : reinitialise le nom d'etudiant et les depots des que le compte change ou se deconnecte
+    setStudentName(user?.role === "student" ? user.full_name : "");
 
+    if (user?.role === "student") {
       getGithubRepos()
         .then((listeRepos) => {
           if (actif) setRepos(listeRepos);
@@ -660,7 +725,7 @@ function AccueilPage() {
     return () => {
       actif = false;
     };
-  }, [user]);
+  }, [user?.id, user?.role, user?.full_name]);
 
   async function gererSoumission(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -792,7 +857,7 @@ function AccueilPage() {
                   className="bouton-principal"
                   style={{ border: "none", cursor: "pointer" }}
                   onClick={() => {
-                    window.location.href = getGithubLoginUrl();
+                    void openGithubAuth();
                   }}
                 >
                   {texte.connexionGithub}
@@ -972,39 +1037,43 @@ function AccueilPage() {
                     }}
                   >
                     Choisir un dossier
-                    <input
-                      type="file"
-                      multiple
-                      style={{ display: "none" }}
-                      webkitdirectory=""
-                      onChange={(e) =>
-                        setUploadFiles(Array.from(e.target.files || []))
-                      }
-                      disabled={chargement}
-                    />
-                  </label>
-                  <label
-                    style={{
-                      padding: "8px 12px",
-                      borderRadius: "8px",
-                      border: "1px solid var(--bordure)",
-                      background: "var(--fond)",
-                      color: "var(--texte)",
-                      fontSize: "13px",
-                      fontWeight: 600,
-                      cursor: "pointer",
-                    }}
-                  >
-                    Choisir un .zip
-                    <input
-                      type="file"
-                      accept=".zip"
-                      style={{ display: "none" }}
-                      onChange={(e) =>
-                        setUploadFiles(Array.from(e.target.files || []))
-                      }
-                      disabled={chargement}
-                    />
+                      <input
+                        type="file"
+                        multiple
+                        style={{ display: "none" }}
+                        webkitdirectory=""
+                        onChange={(e) => {
+                          setUploadFiles(
+                            filterSafeUploadFiles(Array.from(e.target.files || []))
+                          );
+                          e.target.value = "";
+                        }}
+                        disabled={chargement}
+                      />
+                    </label>
+                    <label
+                      style={{
+                        padding: "8px 12px",
+                        borderRadius: "8px",
+                        border: "1px solid var(--bordure)",
+                        background: "var(--fond)",
+                        color: "var(--texte)",
+                        fontSize: "13px",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Choisir un .zip
+                      <input
+                        type="file"
+                        accept=".zip"
+                        style={{ display: "none" }}
+                        onChange={(e) => {
+                          setUploadFiles(Array.from(e.target.files || []));
+                          e.target.value = "";
+                        }}
+                        disabled={chargement}
+                      />
                   </label>
                 </div>
                 <small style={{ color: "var(--texte-secondaire)" }}>
@@ -1083,6 +1152,11 @@ function PageIntrouvable() {
 /* =========================================================
    ROUTES DE L'APPLICATION
 ========================================================= */
+
+function TuteurRouteWrapper() {
+  const { submissionId = "" } = useParams<{ submissionId?: string }>();
+  return <TuteurIAPage key={submissionId || "locked"} />;
+}
 
 function App() {
   return (
@@ -1191,7 +1265,7 @@ function App() {
           path="/tuteur/:submissionId"
           element={
             <Layout>
-              <TuteurIAPage />
+              <TuteurRouteWrapper />
             </Layout>
           }
         />
@@ -1200,7 +1274,7 @@ function App() {
           path="/outils-ia/tuteur"
           element={
             <Layout>
-              <TuteurIAPage />
+              <TuteurRouteWrapper />
             </Layout>
           }
         />

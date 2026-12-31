@@ -92,26 +92,46 @@ def _get_line(lines: list[str], lineno: int) -> str:
     return ""
 
 
-def _is_dynamic_sql_arg(node: ast.AST) -> bool:
-    """Detecte une requete SQL construite dynamiquement (f-string, +, %, .format)."""
+def _collect_string_leaves(node: ast.AST) -> list[str]:
+    """Recupere recursivement les litteraux chaines dans une expression de concatenation (+)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
     if isinstance(node, ast.JoinedStr):
-        joined_text = "".join(
-            v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
-        )
+        return [v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return _collect_string_leaves(node.left) + _collect_string_leaves(node.right)
+    return []
+
+
+def _is_dynamic_sql_arg(node: ast.AST) -> bool:
+    """Detecte une requete SQL construite dynamiquement (f-string, +, %, .format), y compris imbriquee (B28)."""
+    if isinstance(node, ast.JoinedStr):
+        joined_text = "".join(_collect_string_leaves(node))
         return bool(_SQL_KEYWORDS_RE.search(joined_text))
-    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
-        if isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
-            return bool(_SQL_KEYWORDS_RE.search(node.left.value))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        leaves = _collect_string_leaves(node)
+        has_non_const = any(
+            not isinstance(sub, (ast.Constant, ast.BinOp, ast.Add))
+            for sub in ast.walk(node)
+        )
+        if has_non_const and _SQL_KEYWORDS_RE.search(" ".join(leaves)):
+            return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        leaves = _collect_string_leaves(node.left)
+        if _SQL_KEYWORDS_RE.search(" ".join(leaves)):
+            return True
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-        if isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str):
-            return bool(_SQL_KEYWORDS_RE.search(node.func.value.value))
+        leaves = _collect_string_leaves(node.func.value)
+        if _SQL_KEYWORDS_RE.search(" ".join(leaves)):
+            return True
     return False
 
 
-def _call_name(node: ast.Call) -> str:
+def _call_name(node: ast.Call, aliases: dict[str, str] | None = None) -> str:
+    raw = ""
     if isinstance(node.func, ast.Name):
-        return node.func.id
-    if isinstance(node.func, ast.Attribute):
+        raw = node.func.id
+    elif isinstance(node.func, ast.Attribute):
         parts = [node.func.attr]
         cur = node.func.value
         while isinstance(cur, ast.Attribute):
@@ -119,8 +139,15 @@ def _call_name(node: ast.Call) -> str:
             cur = cur.value
         if isinstance(cur, ast.Name):
             parts.append(cur.id)
-        return ".".join(reversed(parts))
-    return ""
+        raw = ".".join(reversed(parts))
+    if not raw or not aliases:
+        return raw
+    if raw in aliases:
+        return aliases[raw]
+    head, sep, tail = raw.partition(".")
+    if sep and head in aliases:
+        return f"{aliases[head]}.{tail}"
+    return raw
 
 
 class SecurityAuditAgent:
@@ -220,7 +247,8 @@ class SecurityAuditAgent:
             if lower_path.endswith("requirements.txt"):
                 for lineno, line_text in enumerate(lines, start=1):
                     pkg_line = line_text.strip()
-                    if not pkg_line or pkg_line.startswith("#"):
+                    # B58 : ignore commentaires et options pip (-r, --index-url, -e, etc.)
+                    if not pkg_line or pkg_line.startswith("#") or pkg_line.startswith("-"):
                         continue
                     pkg_name = re.split(r"[=<>!~;\[\s]", pkg_line, maxsplit=1)[0].strip().lower()
                     if pkg_name and not re.search(r"[=<>~]", pkg_line):
@@ -308,9 +336,23 @@ class SecurityAuditAgent:
             )
             return
 
+        # B28 : resolution des alias d'imports (ex. `from os import system as run_cmd`, `import pickle as p`)
+        import_aliases: dict[str, str] = {}
+        for imp_node in ast.walk(tree):
+            if isinstance(imp_node, ast.Import):
+                for alias in imp_node.names:
+                    local = alias.asname or alias.name
+                    import_aliases[local] = alias.name
+            elif isinstance(imp_node, ast.ImportFrom) and imp_node.module:
+                for alias in imp_node.names:
+                    if alias.name == "*":
+                        continue
+                    local = alias.asname or alias.name
+                    import_aliases[local] = f"{imp_node.module}.{alias.name}"
+
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
-                cname = _call_name(node)
+                cname = _call_name(node, import_aliases)
                 lineno = getattr(node, "lineno", 1)
                 snippet = _get_line(lines, lineno)
 

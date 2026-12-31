@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 SubmissionStatus = Literal["queued", "testing", "analyzing", "ready", "failed"]
 
@@ -33,13 +33,15 @@ class AssignmentOut(BaseModel):
 
 
 class AssignmentCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     id: str | None = Field(default=None, max_length=50)
     class_code: str = Field(default="L3GL-ISI", min_length=2, max_length=40)
     title: str = Field(min_length=3, max_length=200)
     description: str = ""
     instructions: str = ""
-    language: str = "python"
-    challenge_target_file: str = "stats.py"
+    language: str = Field(default="python", min_length=1, max_length=30)
+    challenge_target_file: str = Field(default="stats.py", min_length=1, max_length=120)
     challenge_prompt: str = ""
     public_test_cases: list[TestCaseSpec] = Field(default_factory=list)
     hidden_test_cases: list[TestCaseSpec] = Field(default_factory=list)
@@ -48,9 +50,11 @@ class AssignmentCreate(BaseModel):
 
 
 class SubmissionCreate(BaseModel):
-    assignment_id: str
-    repo_url: str
-    student_name: str = ""
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    assignment_id: str = Field(min_length=1, max_length=50)
+    repo_url: str = Field(min_length=1, max_length=500)
+    student_name: str = Field(default="", max_length=120)
 
     @field_validator("repo_url")
     @classmethod
@@ -117,8 +121,8 @@ class QuestionPublic(BaseModel):
 
 
 class AnswerItem(BaseModel):
-    question_id: str
-    answer: str
+    question_id: str = Field(min_length=1, max_length=64)
+    answer: str = Field(max_length=2000)
 
 
 class AnswersSubmit(BaseModel):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Header, Request
@@ -30,5 +31,11 @@ async def mcp_jsonrpc_endpoint(
             "id": None,
             "error": {"code": -32600, "message": "Requête JSON-RPC invalide (objet JSON attendu)."},
         }
-    resp = handle_jsonrpc_message(body, default_auth_token=authorization)
+    # Securite B01 + B38 : interdit le fallback CODECHECK_MCP_TOKEN sur HTTP et decharge le thread synchrone
+    resp = await asyncio.to_thread(
+        handle_jsonrpc_message,
+        body,
+        default_auth_token=authorization,
+        allow_env_token=False,
+    )
     return resp or {"jsonrpc": "2.0", "result": {"ok": True}}

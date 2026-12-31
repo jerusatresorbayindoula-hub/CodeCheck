@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -25,6 +25,25 @@ router = APIRouter(prefix="/api", tags=["Correctifs Prouvés & Anomalies"])
 
 class SubmissionProveFixRequest(BaseModel):
     patched_files: dict[str, str] = Field(..., min_length=1)
+
+    @field_validator("patched_files")
+    @classmethod
+    def validate_patched_files_bounds(cls, value: dict[str, str]) -> dict[str, str]:
+        if len(value) > 20:
+            raise ValueError("Trop de fichiers dans le correctif (maximum 20).")
+        total_bytes = 0
+        for rel_path, content in value.items():
+            if not isinstance(rel_path, str) or not rel_path.strip() or len(rel_path) > 240:
+                raise ValueError("Chemin de fichier invalide dans le correctif.")
+            if not isinstance(content, str):
+                raise ValueError(f"Contenu invalide pour '{rel_path}'.")
+            size = len(content.encode("utf-8"))
+            if size > 200_000:
+                raise ValueError(f"Fichier '{rel_path}' trop volumineux (max 200 Ko).")
+            total_bytes += size
+        if total_bytes > 1_000_000:
+            raise ValueError("Taille totale du correctif dépassée (max 1 Mo).")
+        return value
 
 
 @router.post("/submissions/{submission_id}/prove-fix")
@@ -74,14 +93,25 @@ def get_submission_fix_proofs(
     anomalies = group_test_anomalies(extract_test_errors(sub.tests_raw_json))
     files_map = _load_original_files(sub, assignment) if can_prove else {}
 
-    proofs = list(
-        db.scalars(
-            select(FixProof)
-            .where(FixProof.submission_id == sub.id)
-            .order_by(FixProof.created_at.desc())
-            .limit(20)
-        ).all()
+    proofs_query = (
+        select(FixProof)
+        .where(FixProof.submission_id == sub.id)
+        .order_by(FixProof.created_at.desc())
+        .limit(20)
     )
+    # Securite B14 : un etudiant ne voit jamais les diffs/solutions d'un enseignant,
+    # ni les fix_proofs tant que le TP est actif (`not can_prove`).
+    if current_user.role != "teacher":
+        if not can_prove:
+            proofs = []
+        else:
+            proofs = list(
+                db.scalars(
+                    proofs_query.where(FixProof.author_role != "teacher")
+                ).all()
+            )
+    else:
+        proofs = list(db.scalars(proofs_query).all())
 
     return {
         "submission_id": sub.id,

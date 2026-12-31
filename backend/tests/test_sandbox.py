@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -9,6 +10,16 @@ import pytest
 from app.config import DEMO_REPOS_DIR
 from app.sandbox.docker_runner import PROBE_MARKER, PYTEST_MARKER, DockerSandboxRunner
 from app.sandbox.repo_fetcher import RepoFetcher, RepoFetchError
+
+
+def _mock_docker_with_marker(payload_str: str, *, prefix: str = "", stderr: str = ""):
+    def _runner(cmd, *args, **kwargs):
+        shell_cmd = cmd[-1] if isinstance(cmd, (list, tuple)) and cmd else ""
+        match = re.search(r"echo '(___CC_[A-Z]+_[0-9a-f]+___)'", str(shell_cmd))
+        marker = match.group(1) if match else PYTEST_MARKER
+        return MagicMock(stdout=f"{prefix}{marker}\n{payload_str}", stderr=stderr)
+
+    return _runner
 
 
 def test_repo_fetcher_blocks_malicious_urls():
@@ -80,9 +91,10 @@ def test_docker_runner_uses_all_hardened_security_flags(tmp_path):
             }
         ],
     }
-    mock_proc = MagicMock(stdout=f"pytest output\n{PYTEST_MARKER}\n{json.dumps(fake_report)}", stderr="")
-
-    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc) as mocked_run:
+    with patch(
+        "app.sandbox.docker_runner.subprocess.run",
+        side_effect=_mock_docker_with_marker(json.dumps(fake_report), prefix="pytest output\n"),
+    ) as mocked_run:
         res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path)
 
     called_cmd = mocked_run.call_args.args[0]
@@ -131,9 +143,10 @@ def test_docker_runner_handles_unauthorized_dependency(tmp_path):
             {"outcome": "failed", "longrepr": "ModuleNotFoundError: No module named 'numpy'"}
         ]
     }
-    mock_proc = MagicMock(stdout=f"{PYTEST_MARKER}\n{json.dumps(fake_report)}", stderr="")
-
-    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+    with patch(
+        "app.sandbox.docker_runner.subprocess.run",
+        side_effect=_mock_docker_with_marker(json.dumps(fake_report)),
+    ):
         res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path)
 
     assert res["status"] == "error"
@@ -146,9 +159,10 @@ def test_hidden_challenge_never_leaks_pytest_output(tmp_path):
         "summary": {"passed": 2, "failed": 2, "total": 4},
         "tests": [{"nodeid": "secret_assertion_do_not_leak", "outcome": "failed"}],
     }
-    mock_proc = MagicMock(stdout=f"{PYTEST_MARKER}\n{json.dumps(fake_report)}", stderr="secret traceback")
-
-    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+    with patch(
+        "app.sandbox.docker_runner.subprocess.run",
+        side_effect=_mock_docker_with_marker(json.dumps(fake_report), stderr="secret traceback"),
+    ):
         res = runner.run_hidden_challenge_tests("def moyenne(n): return 0", "stats.py", tmp_path)
 
     # STRICT : uniquement status, passed, total (jamais les logs ou assertions des tests caches)
@@ -185,12 +199,11 @@ def test_public_tests_return_error_on_missing_or_invalid_json_report(tmp_path, p
 
 def test_public_tests_preserves_blocking_error_when_report_missing(tmp_path):
     runner = DockerSandboxRunner()
-    mock_proc = MagicMock(
-        stdout=f"ModuleNotFoundError: No module named 'pandas'\n{PYTEST_MARKER}\n{{}}",
-        stderr="",
-    )
 
-    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+    with patch(
+        "app.sandbox.docker_runner.subprocess.run",
+        side_effect=_mock_docker_with_marker("{}", stderr="ModuleNotFoundError: No module named 'pandas'"),
+    ):
         res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path)
 
     assert res["status"] == "error"
@@ -233,13 +246,15 @@ def test_requirement_id_ignores_pytest_report_and_uses_only_server_mapping(tmp_p
             },
         ],
     }
-    mock_proc = MagicMock(stdout=f"{PYTEST_MARKER}\n{json.dumps(fake_report)}", stderr="")
     server_map = {
         "test_mapped": "REQ-SERVER",
         "test_param": "REQ-PARAM-SERVER",
     }
 
-    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+    with patch(
+        "app.sandbox.docker_runner.subprocess.run",
+        side_effect=_mock_docker_with_marker(json.dumps(fake_report)),
+    ):
         res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path, requirement_map=server_map)
 
     assert res["status"] == "ok"

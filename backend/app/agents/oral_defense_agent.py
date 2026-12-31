@@ -71,15 +71,25 @@ def _build_oral_questions(submission: Submission, language: str = "fr") -> list[
         for f in files
         if str(f.get("path") or "").endswith(".py")
     }
-    default_file = next(iter(sources_by_file.keys()), "stats.py")
+    non_test_files = [
+        p
+        for p in sources_by_file.keys()
+        if not p.rsplit("/", 1)[-1].lower().startswith("test_")
+        and not p.rsplit("/", 1)[-1].lower().endswith("_test.py")
+    ]
+    default_file = non_test_files[0] if non_test_files else next(iter(sources_by_file.keys()), "stats.py")
     default_src = sources_by_file.get(default_file, submission.source_code_snapshot or "")
     if files:
-        analyzed, _ = analyze_repo_python_files(default_file, default_src, files)
+        try:
+            analyzed, _ = analyze_repo_python_files(default_file, default_src, files)
+        except SyntaxError:
+            analyzed = []
     else:
         analyzed = []
 
     questions: list[dict] = []
     is_en = language == "en"
+    is_wo = language == "wo"
 
     for idx, fn in enumerate(analyzed[:3]):
         fpath = fn.get("file", "stats.py")
@@ -90,40 +100,37 @@ def _build_oral_questions(submission: Submission, language: str = "fr") -> list[
         keywords = sorted(_extract_code_keywords(src, fname))
 
         if idx == 0:
-            prompt = (
-                f"In `{fpath}` (line {lineno}), explain step by step how `{fname}({args})` works and what it returns."
-                if is_en
-                else f"Dans `{fpath}` (ligne {lineno}), expliquez à voix haute étape par étape comment fonctionne votre fonction `{fname}({args})` et ce qu'elle renvoie."
-            )
-            followup = (
-                f"Could you be more specific about the variables or conditions inside `{fname}` and give one concrete input example?"
-                if is_en
-                else f"Pouvez-vous préciser davantage le rôle des variables ou conditions dans `{fname}` et donner un exemple concret d'entrée/sortie ?"
-            )
+            if is_en:
+                prompt = f"In `{fpath}` (line {lineno}), explain step by step how `{fname}({args})` works and what it returns."
+                followup = f"Could you be more specific about the variables or conditions inside `{fname}` and give one concrete input example?"
+            elif is_wo:
+                prompt = f"Ci `{fpath}` (rëdd {lineno}), faramfaccel bu leer ni fonction `{fname}({args})` di doxe ak lan lay delloo."
+                followup = f"Ndax mën nga leeral lu gën a leer ci variables walla conditions yi nekk ci `{fname}` te joxe benn misaal ?"
+            else:
+                prompt = f"Dans `{fpath}` (ligne {lineno}), expliquez à voix haute étape par étape comment fonctionne votre fonction `{fname}({args})` et ce qu'elle renvoie."
+                followup = f"Pouvez-vous préciser davantage le rôle des variables ou conditions dans `{fname}` et donner un exemple concret d'entrée/sortie ?"
             category = "explication_fonction"
         elif idx == 1:
-            prompt = (
-                f"For `{fname}({args})` in `{fpath}` (line {lineno}), what happens on edge cases (empty input, negative or extreme values), and why did you handle it this way?"
-                if is_en
-                else f"Pour `{fname}({args})` dans `{fpath}` (ligne {lineno}), que se passe-t-il sur un cas limite (entrée vide, valeurs négatives ou bornes) et pourquoi avez-vous choisi cette gestion ?"
-            )
-            followup = (
-                f"What exact exception or return value would `{fname}` produce if we pass an empty or invalid input?"
-                if is_en
-                else f"Quelle exception ou valeur exacte renverrait `{fname}` si on lui passe une entrée vide ou invalide ?"
-            )
+            if is_en:
+                prompt = f"For `{fname}({args})` in `{fpath}` (line {lineno}), what happens on edge cases (empty input, negative or extreme values), and why did you handle it this way?"
+                followup = f"What exact exception or return value would `{fname}` produce if we pass an empty or invalid input?"
+            elif is_wo:
+                prompt = f"Ci `{fname}({args})` ci `{fpath}` (rëdd {lineno}), lan mooy xew su ñu dugalee luy wéet (liste vide, lim yu négatif) te lu tax nga ko tëgg nii ?"
+                followup = f"Ban exception walla valeur bu wér la `{fname}` di delloo su ñu dugalee luy wéet walla lu baaxul ?"
+            else:
+                prompt = f"Pour `{fname}({args})` dans `{fpath}` (ligne {lineno}), que se passe-t-il sur un cas limite (entrée vide, valeurs négatives ou bornes) et pourquoi avez-vous choisi cette gestion ?"
+                followup = f"Quelle exception ou valeur exacte renverrait `{fname}` si on lui passe une entrée vide ou invalide ?"
             category = "cas_limites"
         else:
-            prompt = (
-                f"Bug-hunt oral question on `{fname}` (line {lineno}): if a subtle bug changed a boundary comparison (e.g. `<=` to `<`) or removed a guard in `{fname}`, which input would break and how would you detect it?"
-                if is_en
-                else f"Question « chasse au bug » sur `{fname}` (ligne {lineno}) : si un bug subtil modifiait une borne (`<=` en `<`) ou supprimait une condition dans `{fname}`, quelle entrée échouerait et comment le repéreriez-vous ?"
-            )
-            followup = (
-                f"Can you name one exact test input that would fail after that bug in `{fname}`?"
-                if is_en
-                else f"Pouvez-vous citer un exemple précis d'entrée qui échouerait après ce bug dans `{fname}` ?"
-            )
+            if is_en:
+                prompt = f"Bug-hunt oral question on `{fname}` (line {lineno}): if a subtle bug changed a boundary comparison (e.g. `<=` to `<`) or removed a guard in `{fname}`, which input would break and how would you detect it?"
+                followup = f"Can you name one exact test input that would fail after that bug in `{fname}`?"
+            elif is_wo:
+                prompt = f"Laaj « wut bug » ci `{fname}` (rëdd {lineno}) : su bug soppee benn comparaison (`<=` mu nekk `<`) walla mu dindi benn condition ci `{fname}`, ban entrée mooy sànku te naka nga koy gise ?"
+                followup = f"Ndax mën nga joxe benn misaal bu wér bu dul jaar su bug boobu amee ci `{fname}` ?"
+            else:
+                prompt = f"Question « chasse au bug » sur `{fname}` (ligne {lineno}) : si un bug subtil modifiait une borne (`<=` en `<`) ou supprimait une condition dans `{fname}`, quelle entrée échouerait et comment le repéreriez-vous ?"
+                followup = f"Pouvez-vous citer un exemple précis d'entrée qui échouerait après ce bug dans `{fname}` ?"
             category = "impact_bug"
 
         questions.append(
@@ -251,6 +258,12 @@ class OralDefenseAgent:
 
         idx = int(oral.get("current_index", 0))
         questions = oral["questions"]
+        if idx < 0 or idx >= len(questions):
+            oral["status"] = "completed"
+            state["oral_defense"] = oral
+            save_examiner_state(submission, state)
+            db.commit()
+            return self._public_view(submission.id, oral)
         q = questions[idx]
         awaiting_followup = bool(oral.get("awaiting_followup", False))
 

@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -23,11 +25,17 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.agents.sandbox_agent import SandboxTestAgent
 from app.config import is_host_probe_allowed
 from app.db.models import Assignment, FixProof, Submission, User
 from app.orchestrator import get_language_adapter
 from app.reports.builder import is_evaluation_complete
-from app.sandbox.case_evaluator import evaluate_cases_server_side, values_match
+from app.sandbox.case_evaluator import (
+    build_function_file_map,
+    evaluate_cases_server_side,
+    resolve_target_file_in_repo,
+    values_match,
+)
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
@@ -98,8 +106,34 @@ def _run_public_cases_on_dir(
     target_file: str,
     public_tests_dir: Path,
     public_cases: list[dict],
+    *,
+    assignment: Assignment | None = None,
 ) -> tuple[int, int]:
-    """Execute les tests publics (Docker si actif, sinon sonde Python bornee sur les cas publics)."""
+    """Execute les tests publics (suite pytest validee, Docker, ou sonde Python bornee multi-fichiers)."""
+    # B29 : supporte aussi les TP avec suite pytest validee par l'enseignant
+    if (
+        assignment is not None
+        and (getattr(assignment, "tests_validation_status", "none") or "none").strip().lower() == "validated"
+        and getattr(assignment, "generated_tests_code", None)
+        and getattr(adapter, "runner", None) is not None
+    ):
+        try:
+            mapping = json.loads(getattr(assignment, "generated_tests_mapping_json", None) or "[]")
+            if not isinstance(mapping, list):
+                mapping = []
+        except json.JSONDecodeError:
+            mapping = []
+        res, _ = SandboxTestAgent(adapter).run_public_tests(
+            repo_dir=workspace_dir,
+            public_tests_dir=public_tests_dir,
+            target_file=target_file,
+            public_test_cases=public_cases,
+            validated_tests_code=assignment.generated_tests_code,
+            validated_tests_mapping=mapping,
+            tests_validation_status=assignment.tests_validation_status,
+        )
+        return int(res.get("passed", 0)), int(res.get("total", 0))
+
     if public_cases:
         if getattr(adapter, "supports_server_side_cases", False):
             res = evaluate_cases_server_side(adapter, workspace_dir, target_file, public_cases)
@@ -112,24 +146,34 @@ def _run_public_cases_on_dir(
             )
         passed = 0
         total = len(public_cases)
-        target_path = (workspace_dir / target_file).resolve()
+        fn_file_map = build_function_file_map(workspace_dir)
         for case in public_cases:
             fn = str(case.get("function") or "")
             args = case.get("args") or []
-            if not target_path.exists() or not _PROBE_SCRIPT.exists():
+            resolved_rel = fn_file_map.get(fn) or target_file
+            target_path = (workspace_dir / resolved_rel).resolve()
+            if (
+                not target_path.exists()
+                or not target_path.is_relative_to(workspace_dir.resolve())
+                or not _PROBE_SCRIPT.exists()
+            ):
                 continue
             try:
+                marker = f"___CC_FP_PROBE_{secrets.token_hex(12)}___"
+                env = os.environ.copy()
+                env["CODECHECK_PROBE_MARKER"] = marker
                 proc = subprocess.run(
                     [sys.executable, str(_PROBE_SCRIPT), str(target_path), fn, json.dumps(args), "3"],
                     cwd=str(workspace_dir),
+                    env=env,
                     capture_output=True,
                     text=True,
                     timeout=5,
                 )
                 out = proc.stdout or ""
-                if _PROBE_MARKER in out:
-                    line = out.split(_PROBE_MARKER, 1)[1].strip().splitlines()[0]
-                    probe = json.loads(line)
+                if marker in out:
+                    lines = out.rsplit(marker, 1)[1].strip().splitlines()
+                    probe = json.loads(lines[0]) if lines else {"ok": False, "value": None, "exception": "ExecutionError"}
                 else:
                     probe = {"ok": False, "value": None, "exception": "ExecutionError"}
             except Exception as exc:
@@ -162,12 +206,22 @@ def prove_submission_fix(
 
     if not patched_files:
         raise ValueError("Aucun fichier modifié fourni dans `patched_files`.")
+    if len(patched_files) > 20:
+        raise ValueError("Trop de fichiers dans le correctif (maximum 20).")
 
-    # Valide strictement TOUS les chemins contre path traversal
+    # Valide strictement TOUS les chemins contre path traversal + bornes de taille (B19)
     safe_patches: dict[str, str] = {}
+    total_patch_bytes = 0
     for raw_path, content in patched_files.items():
         clean_path = normalize_safe_relpath(raw_path, require_py=False)
-        safe_patches[clean_path] = str(content)
+        content_str = str(content)
+        size = len(content_str.encode("utf-8"))
+        if size > 200_000:
+            raise ValueError(f"Fichier '{clean_path}' trop volumineux (max 200 Ko).")
+        total_patch_bytes += size
+        if total_patch_bytes > 1_000_000:
+            raise ValueError("Taille totale du correctif dépassée (max 1 Mo).")
+        safe_patches[clean_path] = content_str
 
     original_map = _load_original_files(submission, assignment)
     merged_map = dict(original_map)
@@ -199,6 +253,14 @@ def prove_submission_fix(
 
     target_file = assignment.challenge_target_file
     if not target_file or target_file.lower() == "auto":
+        if submission.tests_raw_json:
+            try:
+                raw_t = json.loads(submission.tests_raw_json)
+                if isinstance(raw_t, dict) and raw_t.get("resolved_target_file"):
+                    target_file = str(raw_t["resolved_target_file"])
+            except json.JSONDecodeError:
+                pass
+    if not target_file or target_file.lower() == "auto":
         target_file = next(iter(safe_patches.keys()), next(iter(original_map.keys()), "stats.py"))
 
     target_image = (
@@ -216,12 +278,14 @@ def prove_submission_fix(
             tmp_dir,
             files_snapshot_json=json.dumps(merged_snapshot_list, ensure_ascii=False),
         )
+        effective_target = resolve_target_file_in_repo(tmp_dir, target_file, public_cases) or target_file
         after_passed, after_total = _run_public_cases_on_dir(
             adapter,
             tmp_dir,
-            target_file,
+            effective_target,
             Path(assignment.public_tests_path),
             public_cases,
+            assignment=assignment,
         )
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -13,7 +13,13 @@ from app.agents.base import record_agent_trace
 from app.agents.bug_hunt_agent import BugHuntAgent
 from app.agents.examiner_agent import load_examiner_state, save_examiner_state
 from app.agents.oral_defense_agent import OralDefenseAgent
-from app.api.routes import _compute_challenge_remaining_seconds, _effective_target_file, _parse_json_list, _require_submission_access
+from app.api.routes import (
+    _compute_challenge_remaining_seconds,
+    _effective_target_file,
+    _get_submission_lock,
+    _parse_json_list,
+    _require_submission_access,
+)
 from app.auth.security import require_user
 from app.config import CHALLENGE_TIME_LIMIT_SECONDS, MAX_CHALLENGE_ATTEMPTS
 from app.db.database import get_db
@@ -44,16 +50,18 @@ def start_oral_defense(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    _require_submission_access(sub, current_user, db)
-    if sub.status != "ready":
-        raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        _require_submission_access(sub, current_user, db)
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
 
-    lang = payload.language if payload else "fr"
-    agent = OralDefenseAgent(get_llm_client())
-    return agent.start_or_resume(db, sub, language=lang)
+        lang = payload.language if payload else "fr"
+        agent = OralDefenseAgent(get_llm_client())
+        return agent.start_or_resume(db, sub, language=lang)
 
 
 @router.get("/submissions/{submission_id}/oral")
@@ -76,24 +84,26 @@ def submit_oral_defense_answer(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    _require_submission_access(sub, current_user, db)
-    if sub.status != "ready":
-        raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        _require_submission_access(sub, current_user, db)
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
 
-    agent = OralDefenseAgent(get_llm_client())
-    try:
-        return agent.submit_answer(
-            db,
-            sub,
-            transcript=payload.transcript,
-            input_mode=payload.input_mode,
-            duration_seconds=payload.duration_seconds,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        agent = OralDefenseAgent(get_llm_client())
+        try:
+            return agent.submit_answer(
+                db,
+                sub,
+                transcript=payload.transcript,
+                input_mode=payload.input_mode,
+                duration_seconds=payload.duration_seconds,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/submissions/{submission_id}/bug-hunt/start")
@@ -103,98 +113,107 @@ def start_bug_hunt(
     db: Session = Depends(get_db),
 ):
     """Genere (ou recharge) un défi Bug Hunt : injecte 1 bug AST verifie dans le code de l'etudiant."""
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    assignment, _ = _require_submission_access(sub, current_user, db)
-    if not assignment:
-        raise HTTPException(status_code=404, detail="TP introuvable.")
-    if sub.status != "ready":
-        raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        assignment, _ = _require_submission_access(sub, current_user, db)
+        if not assignment:
+            raise HTTPException(status_code=404, detail="TP introuvable.")
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
 
-    state = load_examiner_state(sub)
-    existing = state.get("bug_hunt")
+        state = load_examiner_state(sub)
+        existing = state.get("bug_hunt")
 
-    if isinstance(existing, dict) and existing.get("buggy_code"):
-        if sub.challenge_started_at is None:
+        if isinstance(existing, dict) and existing.get("buggy_code"):
+            if sub.challenge_started_at is None and current_user.role == "student":
+                sub.challenge_started_at = datetime.now(timezone.utc)
+                db.commit()
+            remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+            attempts_used = max(int(existing.get("attempts_used", 0)), int(sub.challenge_attempts or 0))
+            return {
+                "submission_id": sub.id,
+                "target_file": existing["target_file"],
+                "prompt": existing["prompt_fr"],
+                "buggy_code": existing["buggy_code"],
+                "broken_symptoms": existing.get("broken_symptoms", []),
+                "time_limit_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
+                "remaining_seconds": remaining,
+                "expired": remaining <= 0,
+                "attempts_used": attempts_used,
+                "max_attempts": MAX_CHALLENGE_ATTEMPTS,
+            }
+
+        # Anti-triche B05 : interdit de basculer vers Bug Hunt une fois le defi classique demarre
+        # (sinon l'etudiant a deja vu son code original intact et peut le coller pour 30/30).
+        prior_attempts = int(sub.challenge_attempts or 0)
+        if (sub.challenge_started_at is not None or prior_attempts > 0) and current_user.role != "teacher":
+            raise HTTPException(
+                status_code=409,
+                detail="Le défi classique est déjà démarré pour cette soumission : impossible de basculer vers le mode Bug Hunt.",
+            )
+        if sub.challenge_started_at is not None:
+            remaining_before = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+            if remaining_before <= 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Le temps imparti pour le défi est déjà écoulé.",
+                )
+        if prior_attempts >= MAX_CHALLENGE_ATTEMPTS:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Nombre maximal de tentatives déjà atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}) pour ce défi.",
+            )
+
+        effective_target = _effective_target_file(sub, assignment)
+        source_code = sub.source_code_snapshot or ""
+        if not source_code.strip():
+            raise HTTPException(status_code=409, detail="Aucun code source disponible pour l'injection de bug.")
+
+        target_image = (
+            assignment.docker_image
+            if (assignment.image_status == "ready" and assignment.docker_image)
+            else None
+        )
+        public_cases = _parse_json_list(getattr(assignment, "public_test_cases_json", None))
+        agent = BugHuntAgent(get_language_adapter(docker_image=target_image))
+        try:
+            hunt_data, trace = agent.generate_bug_hunt(
+                source_code=source_code,
+                target_file=effective_target,
+                files_snapshot_json=sub.files_snapshot_json,
+                public_test_cases=public_cases,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        if sub.challenge_started_at is None and current_user.role == "student":
             sub.challenge_started_at = datetime.now(timezone.utc)
-            db.commit()
+
+        hunt_data["attempts_used"] = prior_attempts
+        hunt_data["fixed"] = False
+        # Recharge l'etat le plus frais avant ecriture de la sous-cle bug_hunt (B11)
+        fresh_state = load_examiner_state(sub)
+        fresh_state["bug_hunt"] = hunt_data
+        save_examiner_state(sub, fresh_state)
+        record_agent_trace(sub, trace)
+        db.commit()
+
         remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
-        attempts_used = max(int(existing.get("attempts_used", 0)), int(sub.challenge_attempts or 0))
         return {
             "submission_id": sub.id,
-            "target_file": existing["target_file"],
-            "prompt": existing["prompt_fr"],
-            "buggy_code": existing["buggy_code"],
-            "broken_symptoms": existing.get("broken_symptoms", []),
+            "target_file": hunt_data["target_file"],
+            "prompt": hunt_data["prompt_fr"],
+            "buggy_code": hunt_data["buggy_code"],
+            "broken_symptoms": hunt_data.get("broken_symptoms", []),
             "time_limit_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
             "remaining_seconds": remaining,
             "expired": remaining <= 0,
-            "attempts_used": attempts_used,
+            "attempts_used": prior_attempts,
             "max_attempts": MAX_CHALLENGE_ATTEMPTS,
         }
-
-    # Anti-contournement : interdit de lancer un nouveau Bug Hunt si le chrono du defi est deja expire
-    # ou si les tentatives maximales du defi classique sont deja epuisees.
-    if sub.challenge_started_at is not None:
-        remaining_before = _compute_challenge_remaining_seconds(sub.challenge_started_at)
-        if remaining_before <= 0:
-            raise HTTPException(
-                status_code=409,
-                detail="Le temps imparti pour le défi est déjà écoulé.",
-            )
-    prior_attempts = int(sub.challenge_attempts or 0)
-    if prior_attempts >= MAX_CHALLENGE_ATTEMPTS:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Nombre maximal de tentatives déjà atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}) pour ce défi.",
-        )
-
-    if sub.challenge_started_at is None:
-        sub.challenge_started_at = datetime.now(timezone.utc)
-
-    effective_target = _effective_target_file(sub, assignment)
-    source_code = sub.source_code_snapshot or ""
-    if not source_code.strip():
-        raise HTTPException(status_code=409, detail="Aucun code source disponible pour l'injection de bug.")
-
-    target_image = (
-        assignment.docker_image
-        if (assignment.image_status == "ready" and assignment.docker_image)
-        else None
-    )
-    public_cases = _parse_json_list(getattr(assignment, "public_test_cases_json", None))
-    agent = BugHuntAgent(get_language_adapter(docker_image=target_image))
-    try:
-        hunt_data, trace = agent.generate_bug_hunt(
-            source_code=source_code,
-            target_file=effective_target,
-            files_snapshot_json=sub.files_snapshot_json,
-            public_test_cases=public_cases,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-
-    hunt_data["attempts_used"] = prior_attempts
-    hunt_data["fixed"] = False
-    state["bug_hunt"] = hunt_data
-    save_examiner_state(sub, state)
-    record_agent_trace(sub, trace)
-    db.commit()
-
-    remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
-    return {
-        "submission_id": sub.id,
-        "target_file": hunt_data["target_file"],
-        "prompt": hunt_data["prompt_fr"],
-        "buggy_code": hunt_data["buggy_code"],
-        "broken_symptoms": hunt_data.get("broken_symptoms", []),
-        "time_limit_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
-        "remaining_seconds": remaining,
-        "expired": remaining <= 0,
-        "attempts_used": prior_attempts,
-        "max_attempts": MAX_CHALLENGE_ATTEMPTS,
-    }
 
 
 @router.post("/submissions/{submission_id}/bug-hunt/submit")
@@ -205,71 +224,88 @@ def submit_bug_hunt(
     db: Session = Depends(get_db),
 ):
     """Evalue la reparation du bug injecte sur les cas de reference en sandbox + diff avant/apres."""
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    assignment, _ = _require_submission_access(sub, current_user, db)
-    if not assignment:
-        raise HTTPException(status_code=404, detail="TP introuvable.")
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        assignment, _ = _require_submission_access(sub, current_user, db)
+        if not assignment:
+            raise HTTPException(status_code=404, detail="TP introuvable.")
 
-    state = load_examiner_state(sub)
-    hunt_data = state.get("bug_hunt")
-    if not isinstance(hunt_data, dict) or not hunt_data.get("buggy_code"):
-        raise HTTPException(
-            status_code=409,
-            detail="Démarrez d'abord le mode Injection de Bug avant de soumettre une réparation.",
+        state = load_examiner_state(sub)
+        hunt_data = state.get("bug_hunt")
+        if not isinstance(hunt_data, dict) or not hunt_data.get("buggy_code"):
+            raise HTTPException(
+                status_code=409,
+                detail="Démarrez d'abord le mode Injection de Bug avant de soumettre une réparation.",
+            )
+
+        remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+        if remaining <= 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Le temps imparti pour le défi Bug Hunt est écoulé.",
+            )
+
+        attempts = max(int(hunt_data.get("attempts_used", 0)), int(sub.challenge_attempts or 0))
+        if attempts >= MAX_CHALLENGE_ATTEMPTS:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}).",
+            )
+
+        # B11 : reservation atomique de la tentative avant execution sandbox
+        next_attempts = attempts + 1
+        hunt_data["attempts_used"] = next_attempts
+        state["bug_hunt"] = hunt_data
+        save_examiner_state(sub, state)
+        sub.challenge_attempts = max(sub.challenge_attempts or 0, next_attempts)
+        db.commit()
+
+        target_image = (
+            assignment.docker_image
+            if (assignment.image_status == "ready" and assignment.docker_image)
+            else None
+        )
+        agent = BugHuntAgent(get_language_adapter(docker_image=target_image))
+        eval_res, trace = agent.evaluate_fix(
+            buggy_code=hunt_data["buggy_code"],
+            repaired_code=payload.code,
+            target_file=hunt_data["target_file"],
+            verification_cases=hunt_data.get("verification_cases", []),
+            files_snapshot_json=sub.files_snapshot_json,
         )
 
-    remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
-    if remaining <= 0:
-        raise HTTPException(
-            status_code=409,
-            detail="Le temps imparti pour le défi Bug Hunt est écoulé.",
-        )
+        fresh_state = load_examiner_state(sub)
+        fresh_hunt = fresh_state.get("bug_hunt") if isinstance(fresh_state.get("bug_hunt"), dict) else hunt_data
+        fresh_hunt["attempts_used"] = next_attempts
+        fresh_hunt["fixed"] = bool(eval_res["fixed"])
+        fresh_hunt["last_diff"] = eval_res["diff"]
+        fresh_hunt["last_result"] = {
+            "passed": eval_res["tests_passed"],
+            "total": eval_res["tests_total"],
+        }
+        fresh_state["bug_hunt"] = fresh_hunt
+        save_examiner_state(sub, fresh_state)
 
-    attempts = max(int(hunt_data.get("attempts_used", 0)), int(sub.challenge_attempts or 0))
-    if attempts >= MAX_CHALLENGE_ATTEMPTS:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}).",
-        )
+        # B05 : compare les ratios (et non les comptes bruts) pour ne pas ecraser un meilleur score
+        new_total = int(eval_res["tests_total"] or 0)
+        new_passed = int(eval_res["tests_passed"] or 0)
+        old_total = int(sub.challenge_total or 0)
+        old_passed = int(sub.challenge_passed or 0)
+        new_ratio = (new_passed / new_total) if new_total > 0 else 0.0
+        old_ratio = (old_passed / old_total) if old_total > 0 else 0.0
+        if old_total == 0 or new_ratio > old_ratio:
+            sub.challenge_submitted_code = payload.code
+            sub.challenge_passed = new_passed
+            sub.challenge_total = new_total
 
-    target_image = (
-        assignment.docker_image
-        if (assignment.image_status == "ready" and assignment.docker_image)
-        else None
-    )
-    agent = BugHuntAgent(get_language_adapter(docker_image=target_image))
-    eval_res, trace = agent.evaluate_fix(
-        buggy_code=hunt_data["buggy_code"],
-        repaired_code=payload.code,
-        target_file=hunt_data["target_file"],
-        verification_cases=hunt_data.get("verification_cases", []),
-        files_snapshot_json=sub.files_snapshot_json,
-    )
+        record_agent_trace(sub, trace)
+        db.commit()
 
-    hunt_data["attempts_used"] = attempts + 1
-    hunt_data["fixed"] = bool(eval_res["fixed"])
-    hunt_data["last_diff"] = eval_res["diff"]
-    hunt_data["last_result"] = {
-        "passed": eval_res["tests_passed"],
-        "total": eval_res["tests_total"],
-    }
-    state["bug_hunt"] = hunt_data
-    save_examiner_state(sub, state)
-
-    # Enregistre egalement comme resultat de defi pratique si pas encore rempli ou ameliore
-    if sub.challenge_total == 0 or eval_res["tests_passed"] >= sub.challenge_passed:
-        sub.challenge_submitted_code = payload.code
-        sub.challenge_passed = eval_res["tests_passed"]
-        sub.challenge_total = eval_res["tests_total"]
-    sub.challenge_attempts = max(sub.challenge_attempts or 0, attempts + 1)
-
-    record_agent_trace(sub, trace)
-    db.commit()
-
-    return {
-        **eval_res,
-        "attempts_used": hunt_data["attempts_used"],
-        "max_attempts": MAX_CHALLENGE_ATTEMPTS,
-    }
+        return {
+            **eval_res,
+            "attempts_used": next_attempts,
+            "max_attempts": MAX_CHALLENGE_ATTEMPTS,
+        }

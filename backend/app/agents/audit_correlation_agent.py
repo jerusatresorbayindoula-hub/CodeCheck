@@ -178,7 +178,7 @@ class AuditCorrelationAgent:
                     files = parsed
             except json.JSONDecodeError:
                 files = []
-        elif submission.source_code_snapshot:
+        if not files and submission.source_code_snapshot:
             files = [{"path": "target.py", "content": submission.source_code_snapshot}]
 
         if not files:

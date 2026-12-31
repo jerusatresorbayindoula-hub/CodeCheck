@@ -10,6 +10,8 @@ import {
 interface OralDefensePanelProps {
   submissionId: string;
   language: "fr" | "en" | "wo";
+  gradedComplete?: boolean;
+  onReturnToGraded?: () => void;
 }
 
 interface SpeechRecognitionInstance {
@@ -26,6 +28,8 @@ interface SpeechRecognitionInstance {
 export default function OralDefensePanel({
   submissionId,
   language,
+  gradedComplete = false,
+  onReturnToGraded,
 }: OralDefensePanelProps) {
   const [state, setState] = useState<OralDefenseState | null>(null);
   const [loading, setLoading] = useState(true);
@@ -122,16 +126,32 @@ export default function OralDefensePanel({
       setTranscript(full.trim());
       setInputMode("voice");
     };
-    rec.onerror = () => {
+    rec.onerror = (event) => {
       setRecording(false);
+      const code = event?.error || "";
+      if (code === "not-allowed" || code === "service-not-allowed") {
+        setError("Accès au microphone refusé. Autorisez le micro ou répondez au clavier.");
+      } else if (code === "audio-capture") {
+        setError("Aucun microphone détecté sur cet appareil.");
+      } else if (code === "no-speech") {
+        setError("Aucune parole détectée. Réessayez ou tapez votre réponse ci-dessous.");
+      } else if (code && code !== "aborted") {
+        setError("Erreur de reconnaissance vocale. Vous pouvez saisir votre réponse au clavier.");
+      }
     };
     rec.onend = () => {
       setRecording(false);
     };
     recRef.current = rec;
-    rec.start();
-    setRecording(true);
-    startedAtRef.current = Date.now();
+    try {
+      rec.start();
+      setRecording(true);
+      startedAtRef.current = Date.now();
+    } catch {
+      recRef.current = null;
+      setRecording(false);
+      setError("Impossible de démarrer le microphone. Saisissez votre réponse au clavier.");
+    }
   }
 
   async function handleSubmit() {
@@ -142,7 +162,11 @@ export default function OralDefensePanel({
     }
     setError("");
     setSending(true);
-    const durationSec = Math.max(1, Math.round((Date.now() - startedAtRef.current) / 1000));
+    // B31 : borne la duree entre 1 et 600 secondes (contrat API le=600)
+    const durationSec = Math.min(
+      600,
+      Math.max(1, Math.round((Date.now() - startedAtRef.current) / 1000))
+    );
 
     try {
       const updated = await submitOralAnswer(
@@ -261,10 +285,42 @@ export default function OralDefensePanel({
             ))}
           </div>
 
-          <div style={{ marginTop: "18px" }}>
-            <Link to={`/defi/${submissionId}`} className="questions-bouton-principal">
-              Passer au défi pratique / Injection de Bug →
-            </Link>
+          <div style={{ marginTop: "18px", display: "flex", flexDirection: "column", gap: "10px" }}>
+            {!gradedComplete && onReturnToGraded && (
+              <div
+                style={{
+                  padding: "12px 14px",
+                  borderRadius: "10px",
+                  border: "1px solid rgba(59, 130, 246, 0.4)",
+                  background: "rgba(59, 130, 246, 0.12)",
+                  fontSize: "13.5px",
+                }}
+              >
+                <p style={{ margin: "0 0 10px" }}>
+                  Votre soutenance orale est enregistrée pour l'enseignant. Pour valider votre note de compréhension (30 pts) et finaliser l'évaluation, complétez également les questions notées (Examinateur ou QCM).
+                </p>
+                <button
+                  type="button"
+                  className="questions-bouton-principal"
+                  style={{ border: "none", cursor: "pointer" }}
+                  onClick={onReturnToGraded}
+                >
+                  Compléter l'entretien noté (30 pts) →
+                </button>
+              </div>
+            )}
+            <div>
+              <Link
+                to={`/defi/${submissionId}`}
+                className={
+                  !gradedComplete && onReturnToGraded
+                    ? "questions-lien-defi"
+                    : "questions-bouton-principal"
+                }
+              >
+                Passer au défi pratique / Injection de Bug →
+              </Link>
+            </div>
           </div>
         </div>
       ) : (

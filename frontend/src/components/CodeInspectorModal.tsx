@@ -136,15 +136,20 @@ export default function CodeInspectorModal({
   useEffect(() => {
     if (!submissionId) {
       setData(null);
+      setActiveTab("");
       return;
     }
 
+    let cancelled = false;
+    setData(null);
+    setActiveTab("");
     setLoading(true);
     setError("");
     setCopied(false);
 
     getSubmissionFiles(submissionId)
       .then((res) => {
+        if (cancelled) return;
         setData(res);
         if (res.files.length > 0) {
           setActiveTab(res.files[0].path);
@@ -155,13 +160,20 @@ export default function CodeInspectorModal({
         }
       })
       .catch((err) => {
+        if (cancelled) return;
         setError(
           err instanceof Error
             ? err.message
             : t("erreurChargement")
         );
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [submissionId]);
 
   useEffect(() => {

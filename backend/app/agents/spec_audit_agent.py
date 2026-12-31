@@ -17,7 +17,9 @@ from __future__ import annotations
 import ast
 import difflib
 import json
+import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -292,7 +294,8 @@ def _diagnose_failure_fr(case: dict, probe_res: dict) -> str:
     fname = case["function"]
     args_str = ", ".join(repr(a) for a in case.get("args", []))
     if not probe_res.get("ok"):
-        err = str(probe_res.get("error") or "Erreur d'exécution")
+        # B28 : probe.py renseigne `exception` (et parfois `error`)
+        err = str(probe_res.get("exception") or probe_res.get("error") or "Erreur d'exécution")
         if case.get("expected_exception"):
             return (
                 f"La fonction `{fname}({args_str})` devait lever `{case['expected_exception']}`, "
@@ -383,17 +386,22 @@ class SpecAuditAgent:
         if not target_path.exists() or not _PROBE_SCRIPT.exists():
             return self.adapter.call_function(tmp_dir, rel_file, func_name, args)
         try:
+            marker = f"___CC_SPEC_PROBE_{secrets.token_hex(12)}___"
+            env = os.environ.copy()
+            env["CODECHECK_PROBE_MARKER"] = marker
             proc = subprocess.run(
                 [sys.executable, str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
                 cwd=str(tmp_dir),
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
             out = proc.stdout or ""
-            if _PROBE_MARKER in out:
-                payload_line = out.split(_PROBE_MARKER, 1)[1].strip().splitlines()[0]
-                return json.loads(payload_line)
+            if marker in out:
+                lines = out.rsplit(marker, 1)[1].strip().splitlines()
+                if lines:
+                    return json.loads(lines[0])
             return {
                 "ok": False,
                 "value": None,
@@ -410,6 +418,7 @@ class SpecAuditAgent:
         *,
         files: list[dict],
         specs_text: str,
+        precomputed_llm_cases: dict[str, list[dict]] | None = None,
     ) -> tuple[dict, list[AgentStepTrace]]:
         t0 = time.perf_counter()
         traces: list[AgentStepTrace] = []
@@ -421,7 +430,11 @@ class SpecAuditAgent:
         # 2. Extraction exigences + fonctions AST
         functions = extract_project_functions(files)
         requirements = parse_requirements_from_specs(specs_text)
-        llm_cases_by_req = _try_llm_cases_for_specs(self.llm, requirements, functions)
+        llm_cases_by_req = (
+            precomputed_llm_cases
+            if precomputed_llm_cases is not None
+            else _try_llm_cases_for_specs(self.llm, requirements, functions)
+        )
 
         # Materialise le projet dans un dossier temporaire isole pour la sandbox
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_audit_"))
@@ -546,7 +559,8 @@ class SpecAuditAgent:
         tests_total = len(all_test_executions)
 
         # Score global transparent (60 % conformite testable + 40 % securite statique)
-        test_ratio = (tests_passed / tests_total) if tests_total > 0 else 1.0
+        # B28 : si des exigences existent mais 0 test n'est executable (ex. code casse/SyntaxError), 0/60 !
+        test_ratio = (tests_passed / tests_total) if tests_total > 0 else (0.0 if requirements else 1.0)
         sec_score = security_report["security_score"]
         overall_score = round(test_ratio * 60.0 + (sec_score / 100.0) * 40.0, 1)
 
@@ -600,7 +614,16 @@ class SpecAuditAgent:
         """Execute « Prouver un correctif » sur une copie isolee (avant/apres + diff unifie)."""
         safe_rel = normalize_safe_relpath(target_file, require_py=False)
 
-        before_report, _ = self.audit_project(files=original_files, specs_text=specs_text)
+        # B28 : fige les cas LLM une seule fois avant comparaison avant/apres
+        orig_functions = extract_project_functions(original_files)
+        orig_requirements = parse_requirements_from_specs(specs_text)
+        frozen_llm_cases = _try_llm_cases_for_specs(self.llm, orig_requirements, orig_functions)
+
+        before_report, _ = self.audit_project(
+            files=original_files,
+            specs_text=specs_text,
+            precomputed_llm_cases=frozen_llm_cases,
+        )
 
         original_content = ""
         patched_files: list[dict] = []
@@ -627,7 +650,11 @@ class SpecAuditAgent:
                 }
             )
 
-        after_report, _ = self.audit_project(files=patched_files, specs_text=specs_text)
+        after_report, _ = self.audit_project(
+            files=patched_files,
+            specs_text=specs_text,
+            precomputed_llm_cases=frozen_llm_cases,
+        )
 
         diff_lines = list(
             difflib.unified_diff(
@@ -640,17 +667,19 @@ class SpecAuditAgent:
         )
 
         tests_before = before_report["tests_summary"]["passed"]
+        tests_total_before = before_report["tests_summary"]["total"]
         tests_after = after_report["tests_summary"]["passed"]
         tests_total = after_report["tests_summary"]["total"]
         sec_before = before_report["security"]["total"]
         sec_after = after_report["security"]["total"]
 
-        improved = (
-            (tests_after > tests_before)
-            or (sec_after < sec_before)
-            or (tests_total > 0 and tests_after == tests_total and sec_after == 0)
+        has_diff = bool(diff_lines)
+        improved = has_diff and ((tests_after > tests_before) or (sec_after < sec_before))
+        no_regression = (
+            (tests_after >= tests_before)
+            and (tests_total >= tests_total_before)
+            and (sec_after <= sec_before)
         )
-        no_regression = (tests_after >= tests_before) and (sec_after <= sec_before)
         proved = improved and no_regression
 
         if proved:

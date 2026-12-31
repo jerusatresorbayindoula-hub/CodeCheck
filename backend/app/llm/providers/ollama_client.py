@@ -9,8 +9,10 @@ class OllamaProvider:
     name = "ollama"
     is_cloud = False
 
-    def __init__(self, base_url: str = "http://localhost:11434", model: str = "qwen2.5-coder:7b"):
-        self.base_url = (base_url or "http://localhost:11434").rstrip("/")
+    def __init__(self, base_url: str = "http://127.0.0.1:11434", model: str = "qwen2.5-coder:7b"):
+        raw_url = (base_url or "http://127.0.0.1:11434").rstrip("/")
+        # B59 : normalise localhost -> 127.0.0.1 pour eviter les latences IPv6 sous Windows
+        self.base_url = raw_url.replace("://localhost", "://127.0.0.1")
         self.model = model
 
     @property
@@ -19,10 +21,9 @@ class OllamaProvider:
 
     def probe_models(self, timeout: float = 0.3) -> tuple[bool, list[str]]:
         """Sonde rapide (< 300 ms) de la disponibilite locale d'Ollama et des modeles installes."""
-        probe_base = self.base_url.replace("://localhost", "://127.0.0.1")
         try:
             resp = httpx.get(
-                f"{probe_base}/api/tags",
+                f"{self.base_url}/api/tags",
                 timeout=httpx.Timeout(connect=timeout, read=timeout, write=timeout, pool=timeout),
             )
             if resp.status_code != 200:
@@ -51,7 +52,9 @@ class OllamaProvider:
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}")
         data = resp.json()
-        text = str((data.get("message") or {}).get("content") or "").strip()
+        raw_content = (data.get("message") or {}).get("content")
+        if not isinstance(raw_content, str) or not raw_content.strip():
+            raise RuntimeError("Réponse Ollama vide")
         p_tok = int(data.get("prompt_eval_count") or 0)
         c_tok = int(data.get("eval_count") or 0)
-        return text, p_tok, c_tok
+        return raw_content.strip(), p_tok, c_tok

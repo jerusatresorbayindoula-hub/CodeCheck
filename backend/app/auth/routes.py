@@ -7,8 +7,9 @@ import uuid
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import config
@@ -28,6 +29,8 @@ router = APIRouter(prefix="/api/auth", tags=["Authentification"])
 
 
 class TeacherRegisterRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     full_name: str = Field(min_length=2, max_length=120)
     email: str = Field(min_length=5, max_length=180)
     password: str = Field(min_length=6, max_length=128)
@@ -37,11 +40,15 @@ class TeacherRegisterRequest(BaseModel):
 
 
 class TeacherLoginRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     email: str
     password: str
 
 
 class GithubDemoLoginRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     github_login: str = Field(min_length=2, max_length=80)
     full_name: str | None = Field(default=None, max_length=120)
 
@@ -115,7 +122,14 @@ def register_teacher(payload: TeacherRegisterRequest, db: Session = Depends(get_
             )
         )
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cet email ou ce code de classe est déjà utilisé.",
+        ) from exc
     db.refresh(user)
     token = create_access_token(user.id, user.role, {"email": user.email})
     return AuthTokenResponse(access_token=token, user=_serialize_user(user))
@@ -234,9 +248,12 @@ def github_callback(
         logger.warning("Erreur reseau GitHub OAuth : %s", exc)
         raise HTTPException(status_code=502, detail="Erreur de communication avec GitHub.") from exc
 
+    if not isinstance(gh_user, dict) or not gh_user.get("id"):
+        raise HTTPException(status_code=502, detail="Réponse de profil GitHub invalide.")
+
     github_id = str(gh_user["id"])
-    github_login = gh_user.get("login") or f"github_{github_id}"
-    full_name = (gh_user.get("name") or github_login).strip()
+    github_login = (gh_user.get("login") or f"github_{github_id}").strip()[:100]
+    full_name = (gh_user.get("name") or github_login).strip()[:120]
     avatar_url = gh_user.get("avatar_url")
 
     user = db.scalar(select(User).where(User.github_id == github_id))
@@ -247,21 +264,30 @@ def github_callback(
             full_name=full_name,
             github_id=github_id,
             github_login=github_login,
-            github_access_token=access_token,
+            # Securite B55 : ne pas stocker de jeton OAuth GitHub en clair en base
+            github_access_token=None,
             avatar_url=avatar_url,
         )
         db.add(user)
     else:
         user.full_name = full_name
         user.github_login = github_login
-        user.github_access_token = access_token
+        user.github_access_token = None
         user.avatar_url = avatar_url
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cet email ou ce code de classe est déjà utilisé.",
+        ) from exc
     db.refresh(user)
 
     jwt_token = create_access_token(user.id, "student", {"github_login": user.github_login})
-    redirect_url = f"{config.FRONTEND_ORIGIN.rstrip('/')}/?token={urllib.parse.quote(jwt_token)}"
+    # Securite B37 : transmettre le JWT dans le fragment (#token=) pour eviter les fuites Referer/logs serveur
+    redirect_url = f"{config.FRONTEND_ORIGIN.rstrip('/')}/#token={urllib.parse.quote(jwt_token)}"
     return RedirectResponse(url=redirect_url, status_code=302)
 
 
@@ -329,10 +355,18 @@ def github_demo_login(payload: GithubDemoLoginRequest, db: Session = Depends(get
     else:
         user.github_login = canonical_login
         user.avatar_url = avatar_url
-        if payload.full_name:
-            user.full_name = payload.full_name.strip()
+        # Securite B03 : en mode demo, ne jamais ecraser le nom complet d'un compte existant
+        if not (user.full_name or "").strip() and (payload.full_name or "").strip():
+            user.full_name = (payload.full_name or "").strip()
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Cet email ou ce code de classe est déjà utilisé.",
+        ) from exc
     db.refresh(user)
     token = create_access_token(user.id, "student", {"github_login": user.github_login})
     return AuthTokenResponse(access_token=token, user=_serialize_user(user))

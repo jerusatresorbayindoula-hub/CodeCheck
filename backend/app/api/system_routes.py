@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from app.auth.security import require_teacher
+from app.auth.security import require_teacher, require_user
 from app.db.models import User
 from app.llm.router import get_shared_router
 
@@ -17,7 +17,7 @@ class LLMModeUpdate(BaseModel):
 
 
 @router.get("/llm-health")
-def get_llm_health():
+def get_llm_health(_user: User = Depends(require_user)):
     """Sonde rapide de l'etat des providers Multi-LLMs et d'Ollama local (< 300 ms)."""
     return get_shared_router().get_health(probe_ollama=True)
 
@@ -35,5 +35,5 @@ def update_llm_mode(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "mode": active_mode,
-        "health": router_inst.get_health(probe_ollama=False),
+        "health": router_inst.get_health(probe_ollama=True),
     }

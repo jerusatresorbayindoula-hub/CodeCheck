@@ -4,7 +4,7 @@ from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 # LONGTEXT sous MySQL/MariaDB (evite la troncature a 64 Ko sur les gros depots), Text sous SQLite
-LONG_TEXT = Text().with_variant(LONGTEXT, "mysql")
+LONG_TEXT = Text().with_variant(LONGTEXT, "mysql").with_variant(LONGTEXT, "mariadb")
 
 
 def utcnow() -> datetime:
@@ -140,7 +140,7 @@ class Question(Base):
     prompt_text: Mapped[str] = mapped_column(Text)
     choices_json: Mapped[str] = mapped_column(Text)
     # Reste uniquement cote serveur (jamais renvoyee dans GET /questions)
-    correct_answer: Mapped[str] = mapped_column(String(300))
+    correct_answer: Mapped[str] = mapped_column(Text)
     execution_evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
     computed_by: Mapped[str] = mapped_column(String(30), default="execution")
 
@@ -158,7 +158,7 @@ class Answer(Base):
     question_id: Mapped[str] = mapped_column(
         ForeignKey("questions.id", ondelete="CASCADE"), unique=True
     )
-    given_answer: Mapped[str] = mapped_column(String(300))
+    given_answer: Mapped[str] = mapped_column(Text)
     is_correct: Mapped[bool] = mapped_column(Boolean)
     answered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

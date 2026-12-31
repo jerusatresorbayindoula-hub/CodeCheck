@@ -122,7 +122,10 @@ def _find_missing_expected_tests(
         test_name = res.get("test") or ""
         if test_name:
             present_exact.add(test_name)
-            present_base.add(_base_test_name(test_name))
+            base = _base_test_name(test_name)
+            present_base.add(base)
+            # B45 : reconnait aussi les tests parametres pytest (`test_fn[case1]` -> `test_fn`)
+            present_base.add(base.split("[", 1)[0])
 
     missing: list[str] = []
     for expected in expected_tests:

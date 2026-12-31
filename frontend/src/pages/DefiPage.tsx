@@ -175,12 +175,22 @@ function DefiPage() {
       return;
     }
 
+    let cancelled = false;
     setLastSubmissionId(submissionId);
     setChargement(true);
     setErreur("");
+    // B32 : reinitialise l'etat complet du defi sur changement de soumission
+    setChallenge(null);
+    setDefiMode("classic");
+    setBugHunt(null);
+    setBugHuntResult(null);
+    setResultat(null);
+    setCode("");
+    setRemainingSeconds(null);
 
     getChallenge(submissionId)
       .then((data) => {
+        if (cancelled) return;
         setChallenge(data);
         setCode(data.starter_code || "");
         setRemainingSeconds(
@@ -192,6 +202,7 @@ function DefiPage() {
           setDefiMode("bughunt");
           startBugHunt(submissionId)
             .then((bh) => {
+              if (cancelled) return;
               setBugHunt(bh);
               setCode(bh.buggy_code);
               setRemainingSeconds(bh.remaining_seconds);
@@ -202,11 +213,18 @@ function DefiPage() {
         }
       })
       .catch((err) => {
+        if (cancelled) return;
         setErreur(
           err instanceof Error ? err.message : t.erreurChargement
         );
       })
-      .finally(() => setChargement(false));
+      .finally(() => {
+        if (!cancelled) setChargement(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [submissionId]);
 
   // Décompte local du temps restant, synchronisé au chargement avec le serveur.
@@ -227,10 +245,10 @@ function DefiPage() {
 
   async function activerBugHunt() {
     if (!submissionId) return;
-    setDefiMode("bughunt");
     setErreur("");
     setBugHuntResult(null);
     if (bugHunt) {
+      setDefiMode("bughunt");
       setCode(bugHunt.buggy_code);
       return;
     }
@@ -238,9 +256,11 @@ function DefiPage() {
     try {
       const data = await startBugHunt(submissionId);
       setBugHunt(data);
+      setDefiMode("bughunt");
       setCode(data.buggy_code);
       setRemainingSeconds(data.remaining_seconds);
     } catch (err) {
+      setDefiMode("classic");
       setErreur(
         err instanceof Error
           ? err.message
@@ -317,6 +337,15 @@ function DefiPage() {
         ) : chargement ? (
           <section className="defi-carte">
             <h2>{t.chargement}</h2>
+          </section>
+        ) : erreur && !challenge ? (
+          <section className="defi-carte" role="alert">
+            <h2>{t.erreur}</h2>
+            <p style={{ color: "#f87171" }}>{erreur}</p>
+            <div style={{ marginTop: "12px", display: "flex", gap: "12px", flexWrap: "wrap" }}>
+              <Link to={`/suivi/${submissionId}`}>{t.questions}</Link>
+              <Link to={`/rapport/${submissionId}`}>{t.consulterRapport}</Link>
+            </div>
           </section>
         ) : (
           <>

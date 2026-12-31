@@ -37,9 +37,13 @@ class OpenAIProvider:
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}")
         data = resp.json()
-        text = str(data["choices"][0]["message"]["content"]).strip()
+        choices = data.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+        content = msg.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("Réponse OpenAI vide")
         usage = data.get("usage") or {}
-        return text, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+        return content.strip(), int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
 
 
 class AnthropicProvider:
@@ -79,6 +83,10 @@ class AnthropicProvider:
             raise RuntimeError(f"HTTP {resp.status_code}")
         data = resp.json()
         blocks = data.get("content") or []
-        text = "".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict)).strip()
+        text = "".join(
+            b.get("text", "") for b in blocks if isinstance(b, dict) and isinstance(b.get("text"), str)
+        ).strip()
+        if not text:
+            raise RuntimeError("Réponse Anthropic vide")
         usage = data.get("usage") or {}
         return text, int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0)

@@ -15,6 +15,8 @@ import ast
 import copy
 import difflib
 import json
+import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -30,6 +32,18 @@ from app.sandbox.docker_runner import materialize_workspace_files, normalize_saf
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
 _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
+_NON_BASELINE_EXCEPTIONS = frozenset(
+    {
+        "TimeoutError",
+        "SandboxError",
+        "SandboxRequiredError",
+        "ExecutionError",
+        "ModuleLoadError",
+        "InvalidTargetPath",
+        "InvalidProbeArgs",
+        "FileNotFoundError",
+    }
+)
 
 
 def _run_probe(
@@ -55,17 +69,22 @@ def _run_probe(
     if not target_path.exists() or not _PROBE_SCRIPT.exists():
         return adapter.call_function(tmp_dir, rel_file, func_name, args)
     try:
+        marker = f"___CC_BH_PROBE_{secrets.token_hex(12)}___"
+        env = os.environ.copy()
+        env["CODECHECK_PROBE_MARKER"] = marker
         proc = subprocess.run(
             [sys.executable, str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
             cwd=str(tmp_dir),
+            env=env,
             capture_output=True,
             text=True,
             timeout=5,
         )
         out = proc.stdout or ""
-        if _PROBE_MARKER in out:
-            payload_line = out.split(_PROBE_MARKER, 1)[1].strip().splitlines()[0]
-            return json.loads(payload_line)
+        if marker in out:
+            lines = out.rsplit(marker, 1)[1].strip().splitlines()
+            if lines:
+                return json.loads(lines[0])
         return {"ok": False, "value": None, "exception": "ExecutionError"}
     except Exception as exc:
         return {"ok": False, "value": None, "exception": type(exc).__name__}
@@ -241,6 +260,9 @@ class BugHuntAgent:
             baseline: list[dict] = []
             for case in probe_cases:
                 res = _run_probe(self.adapter, tmp_dir, safe_rel, case["function"], case["args"])
+                # B29 : exclut les timeouts et erreurs d'infra de la baseline (jamais attendus comme reference)
+                if not res.get("ok") and str(res.get("exception") or "") in _NON_BASELINE_EXCEPTIONS:
+                    continue
                 baseline.append({"case": case, "result": res})
 
             # 2. Teste chaque mutation AST jusqu'a en trouver une qui casse reellement au moins 1 cas
