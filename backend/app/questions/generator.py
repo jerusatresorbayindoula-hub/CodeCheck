@@ -81,13 +81,20 @@ def generate_qlc_questions(
             )
     elif public_test_cases and assignment_id not in {"tp1", "tp2-panier"}:
         # Pour tout nouveau TP cree dynamiquement par un prof, on sonde directement SES propres cas !
-        for spec in public_test_cases[:3]:
+        infra_errors = {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs"}
+        for spec in public_test_cases:
+            if len(raw_items) >= 3:
+                break
             fn_name = str(spec.get("function") or fname)
-            target_fn = by_name.get(fn_name, primary)
+            if fn_name not in by_name:
+                continue
+            target_fn = by_name[fn_name]
             fn_file = target_fn.get("file") or target_file
             probe_args = spec.get("args") if isinstance(spec.get("args"), list) else []
             probe_res = adapter.call_function(repo_dir, fn_file, fn_name, probe_args)
             ans = probe_res["value"] if probe_res["ok"] else probe_res["exception"]
+            if not probe_res.get("ok") and str(ans) in infra_errors:
+                continue
             args_txt = ", ".join(repr(a) for a in probe_args)
             raw_items.append(
                 {

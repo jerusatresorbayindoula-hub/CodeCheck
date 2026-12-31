@@ -71,6 +71,41 @@ class MockPythonAdapter:
         return {"status": "ok", "passed": 4, "failed": 0, "total": 4, "error": None, "test_errors": []}
 
     def call_function(self, repo_dir: Path, target_file: str, func_name: str, args: list) -> dict:
+        import json
+        import subprocess
+        import sys
+
+        # Si le vrai fichier existe dans repo_dir (ex. TP custom cree par un prof),
+        # on execute reellement probe.py en sous-processus borne pour calculer la VRAIE reponse
+        # au lieu de renvoyer une valeur simulee "[10, 15]" !
+        probe_script = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
+        candidate_path = (repo_dir / target_file).resolve() if repo_dir and target_file else None
+        if (
+            candidate_path is not None
+            and candidate_path.exists()
+            and candidate_path.is_file()
+            and probe_script.exists()
+        ):
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(probe_script), str(candidate_path), func_name, json.dumps(args), "3"],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                marker = "___CODECHECK_PROBE_JSON___"
+                out = proc.stdout or ""
+                if marker in out:
+                    payload_line = out.split(marker, 1)[1].strip().splitlines()[0]
+                    parsed = json.loads(payload_line)
+                    args_display = ", ".join(repr(a) for a in args)
+                    val_disp = parsed.get("value") if parsed.get("ok") else parsed.get("exception")
+                    parsed["evidence"] = f"{func_name}({args_display}) -> {val_disp}"
+                    return parsed
+            except Exception:
+                pass
+
         if func_name == "moyenne" and args == [[]]:
             return {
                 "ok": False,
