@@ -287,12 +287,29 @@ def build_or_refresh_report(db: Session, submission: Submission, llm: LLMClient)
             "tirée tant que le parcours n'est pas complet."
         )
     else:
-        effective_flags = calc["flags"]
+        effective_flags = list(calc["flags"])
+        # Correlation anti-triche a posteriori avec les audits autonomes (signal neutre uniquement)
+        try:
+            from app.agents.audit_correlation_agent import AuditCorrelationAgent
+            from app.db.models import Assignment
+
+            assignment_obj = db.get(Assignment, submission.assignment_id)
+            corr_matches = AuditCorrelationAgent().check_submission_correlation(
+                db,
+                submission,
+                assignment_instructions=(assignment_obj.instructions or "") if assignment_obj else "",
+            )
+            if corr_matches and "audit_correlation_signal" not in effective_flags:
+                effective_flags.append("audit_correlation_signal")
+        except Exception:
+            corr_matches = []
+
         report_existing = submission.report
         prev_flags = json.loads(report_existing.flags_json or "[]") if report_existing else []
         scores_unchanged = (
             report_existing is not None
             and "evaluation_in_progress" not in prev_flags
+            and set(prev_flags) == set(effective_flags)
             and report_existing.score_tests == calc["scores"]["tests"]
             and report_existing.score_questions == calc["scores"]["questions"]
             and report_existing.score_challenge == calc["scores"]["challenge"]
@@ -308,6 +325,8 @@ def build_or_refresh_report(db: Session, submission: Submission, llm: LLMClient)
                     "test_errors": test_errors,
                 }
             )
+            if corr_matches:
+                explanation = f"{explanation}\n\n{corr_matches[0]['signal_fr']}"
 
     report = submission.report
     if report is None:
