@@ -323,6 +323,7 @@ class ReportResponse(BaseModel):
     oral_sheet: OralSheetOut | None = None
     requirements_coverage: list[RequirementCoverageItemOut] = []
     coverage_summary: CoverageSummaryOut | None = None
+    vscode_typing_proof: dict[str, Any] | None = None
 
 
 class CodeFileItem(BaseModel):
