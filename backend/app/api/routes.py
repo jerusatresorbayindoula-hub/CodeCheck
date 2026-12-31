@@ -1062,6 +1062,12 @@ def get_report(
         visible_explanation = visible_explanation.split("\n\nSignal contextuel (Mode Audit)", 1)[0]
 
     req_coverage_raw, cov_summary_raw = extract_requirements_coverage(sub.tests_raw_json)
+    ex_state_for_report = load_examiner_state(sub)
+    typing_proof_raw = (
+        ex_state_for_report.get("vscode_typing_proof")
+        if isinstance(ex_state_for_report, dict)
+        else None
+    )
     return ReportResponse(
         report_id=report.id,
         submission_id=sub.id,
@@ -1085,6 +1091,7 @@ def get_report(
         oral_sheet=OralSheetOut(**build_oral_sheet(sub)) if is_owning_teacher else None,
         requirements_coverage=[RequirementCoverageItemOut(**item) for item in req_coverage_raw],
         coverage_summary=CoverageSummaryOut(**cov_summary_raw) if cov_summary_raw else None,
+        vscode_typing_proof=typing_proof_raw if isinstance(typing_proof_raw, dict) else None,
     )
 
 

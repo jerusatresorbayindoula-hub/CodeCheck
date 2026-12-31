@@ -21,3 +21,8 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Node.js / Frontend / Extension VS Code
+node_modules/
+vscode-extension/out/
+*.vsix

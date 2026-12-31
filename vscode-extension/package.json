@@ -1,0 +1,94 @@
+{
+  "name": "codecheck-companion",
+  "displayName": "CodeCheck Companion",
+  "description": "Preuve de Travail Authentique signée, soumission TP en 1 clic et débriefing + Tuteur IA post-TP dans VS Code (en complément de la salle d'épreuve web verrouillée).",
+  "version": "1.0.0",
+  "publisher": "codecheck-isi",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Education",
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codecheckSidebar",
+          "title": "CodeCheck",
+          "icon": "media/codecheck.svg"
+        }
+      ]
+    },
+    "views": {
+      "codecheckSidebar": [
+        {
+          "type": "webview",
+          "id": "codecheck.debriefView",
+          "name": "CodeCheck Companion"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "codecheck.login",
+        "title": "CodeCheck: Se connecter (Email ou JWT)"
+      },
+      {
+        "command": "codecheck.logout",
+        "title": "CodeCheck: Se déconnecter"
+      },
+      {
+        "command": "codecheck.startSession",
+        "title": "CodeCheck: Démarrer la Preuve de Travail Authentique"
+      },
+      {
+        "command": "codecheck.submitTp",
+        "title": "CodeCheck: Soumettre mon TP (1 clic)"
+      },
+      {
+        "command": "codecheck.refreshDebrief",
+        "title": "CodeCheck: Actualiser le débriefing & diagnostics"
+      },
+      {
+        "command": "codecheck.openWebExam",
+        "title": "CodeCheck: Ouvrir la salle d'épreuve web verrouillée"
+      }
+    ],
+    "configuration": {
+      "title": "CodeCheck Companion",
+      "properties": {
+        "codecheck.apiUrl": {
+          "type": "string",
+          "default": "http://localhost:8000",
+          "description": "URL du backend FastAPI CodeCheck."
+        },
+        "codecheck.webUrl": {
+          "type": "string",
+          "default": "http://localhost:5173",
+          "description": "URL du frontend web CodeCheck (salle d'épreuve verrouillée sans Copilot)."
+        },
+        "codecheck.largePasteThreshold": {
+          "type": "number",
+          "default": 80,
+          "description": "Seuil (en caractères) au-delà duquel une insertion unique est comptée comme gros copier-coller."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "typecheck": "tsc --noEmit -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.6.3"
+  }
+}
