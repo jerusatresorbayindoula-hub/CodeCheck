@@ -701,11 +701,29 @@ def submit_answers(
             detail="Vos réponses ont déjà été enregistrées et verrouillées. Il n'est plus possible de les modifier.",
         )
 
+    # Verrou mutuel Examinateur <-> QCM classique : interdit de basculer sur le QCM apres avoir repondu a l'Examinateur
+    ex_state = load_examiner_state(sub)
+    if ex_state.get("status") == "concluded" or len(ex_state.get("history") or []) > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="Un entretien adaptatif Examinateur est déjà engagé ou terminé pour cette soumission.",
+        )
+
+    if not payload.answers:
+        raise HTTPException(status_code=400, detail="Veuillez fournir au moins une réponse.")
+
     questions_map: dict[str, Question] = {q.id: q for q in sub.questions}
+    seen_qids: set[str] = set()
     answered = 0
     correct = 0
 
     for item in payload.answers:
+        if item.question_id in seen_qids:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Réponse en doublon pour la question : {item.question_id}",
+            )
+        seen_qids.add(item.question_id)
         q = questions_map.get(item.question_id)
         if not q:
             raise HTTPException(status_code=400, detail=f"Question invalide : {item.question_id}")
@@ -904,6 +922,16 @@ def get_report(
             )
         )
 
+    raw_flags = json.loads(report.flags_json or "[]")
+    visible_flags = (
+        raw_flags
+        if is_owning_teacher
+        else [f for f in raw_flags if f != "audit_correlation_signal"]
+    )
+    visible_explanation = report.explanation_text or ""
+    if not is_owning_teacher and "\n\nSignal contextuel (Mode Audit)" in visible_explanation:
+        visible_explanation = visible_explanation.split("\n\nSignal contextuel (Mode Audit)", 1)[0]
+
     return ReportResponse(
         report_id=report.id,
         submission_id=sub.id,
@@ -918,9 +946,9 @@ def get_report(
             total=report.score_total,
         ),
         details=details,
-        explanation=report.explanation_text,
+        explanation=visible_explanation,
         refactor_suggestions=json.loads(report.refactor_suggestions_json),
-        flags=json.loads(report.flags_json),
+        flags=visible_flags,
         teacher_validation=report.teacher_validation,
         teacher_note=report.teacher_note,
         agent_trace=_parse_agent_trace(sub.agent_trace_json) if is_owning_teacher else [],
@@ -994,6 +1022,13 @@ def start_examiner(
         if not assignment:
             raise HTTPException(status_code=404, detail="TP introuvable.")
 
+        current_ex = load_examiner_state(sub)
+        if any(q.answer is not None for q in sub.questions) and current_ex.get("status") != "concluded":
+            raise HTTPException(
+                status_code=409,
+                detail="Les réponses au QCM classique sont déjà enregistrées et verrouillées pour cette soumission.",
+            )
+
         target_image = (
             assignment.docker_image
             if (assignment.image_status == "ready" and assignment.docker_image)
@@ -1040,6 +1075,11 @@ def submit_examiner_answer(
     current = load_examiner_state(sub)
     if current.get("status") == "concluded":
         raise HTTPException(status_code=409, detail="Cet entretien adaptatif est déjà terminé.")
+    if any(q.answer is not None for q in sub.questions):
+        raise HTTPException(
+            status_code=409,
+            detail="Les réponses au QCM classique sont déjà enregistrées et verrouillées pour cette soumission.",
+        )
     if current.get("pending_question") is None:
         raise HTTPException(status_code=409, detail="Aucune question en attente : démarrez d'abord l'entretien.")
 

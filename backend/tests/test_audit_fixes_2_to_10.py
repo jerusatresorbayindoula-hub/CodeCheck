@@ -324,3 +324,130 @@ def test_pass2_mcp_endpoint_handles_malformed_and_non_dict_json_without_500():
         assert r_arr.status_code == 200
         assert r_arr.json()["error"]["code"] == -32600
 
+
+def test_pass3_student_report_hides_audit_correlation_signal_while_teacher_sees_it():
+    """Le signal de correlation Mode Audit est visible par l'enseignant proprietaire mais JAMAIS par l'etudiant."""
+    with TestClient(app) as client:
+        teacher_headers = {"Authorization": f"Bearer {_get_teacher_token(client)}"}
+        student_headers = make_student_headers("Mariama ReportSignal")
+        code = (config.DEMO_REPOS_DIR / "bon" / "stats.py").read_text(encoding="utf-8")
+
+        # 1. Audit AVANT rendu
+        r_aud = client.post(
+            "/api/audit/run",
+            headers=student_headers,
+            data={"project_name": "PreAuditSignal", "specs_text": "EX-01: moyenne([10, 14, 16]) == 13.33"},
+            files=[("files", ("stats.py", code.encode("utf-8"), "text/x-python"))],
+        )
+        assert r_aud.status_code == 200
+
+        # 2. Soumission + QCM + Defi
+        sub_id = client.post(
+            "/api/submissions",
+            headers=student_headers,
+            json={"assignment_id": "tp1", "student_name": "Mariama ReportSignal", "repo_url": "local://bon"},
+        ).json()["submission_id"]
+        qs = client.get(f"/api/submissions/{sub_id}/questions", headers=student_headers).json()
+        client.post(
+            f"/api/submissions/{sub_id}/answers",
+            headers=student_headers,
+            json={"answers": [{"question_id": q["question_id"], "answer": "WRONG"} for q in qs]},
+        )
+        client.get(f"/api/submissions/{sub_id}/challenge", headers=student_headers)
+        client.post(f"/api/submissions/{sub_id}/challenge", headers=student_headers, json={"code": code})
+
+        # 3. Etudiant : aucun flag ni texte audit_correlation_signal
+        rep_stu = client.get(f"/api/submissions/{sub_id}/report", headers=student_headers).json()
+        assert "audit_correlation_signal" not in rep_stu["flags"]
+        assert "Signal contextuel (Mode Audit)" not in rep_stu["explanation"]
+
+        # 4. Enseignant proprietaire : voit le flag et le signal
+        rep_prof = client.get(f"/api/submissions/{sub_id}/report", headers=teacher_headers).json()
+        assert "audit_correlation_signal" in rep_prof["flags"]
+
+
+def test_pass3_answers_rejects_empty_and_duplicate_ids_and_locks_mutually_with_examiner():
+    """POST /answers rejette [] et doublons (400), et QCM <-> Examinateur sont mutuellement verrouilles (409)."""
+    with TestClient(app) as client:
+        student_headers = make_student_headers("Pape MutualLock")
+
+        # 1. Vide + doublons -> 400 (jamais 500)
+        sub1 = client.post(
+            "/api/submissions",
+            headers=student_headers,
+            json={"assignment_id": "tp1", "student_name": "Pape MutualLock", "repo_url": "local://bon"},
+        ).json()["submission_id"]
+        qs1 = client.get(f"/api/submissions/{sub1}/questions", headers=student_headers).json()
+        assert client.post(f"/api/submissions/{sub1}/answers", headers=student_headers, json={"answers": []}).status_code == 400
+        q0 = qs1[0]["question_id"]
+        assert (
+            client.post(
+                f"/api/submissions/{sub1}/answers",
+                headers=student_headers,
+                json={"answers": [{"question_id": q0, "answer": "a"}, {"question_id": q0, "answer": "b"}]},
+            ).status_code
+            == 400
+        )
+
+        # 2. QCM soumis -> Examinateur bloque (409)
+        r_ok = client.post(
+            f"/api/submissions/{sub1}/answers",
+            headers=student_headers,
+            json={"answers": [{"question_id": q["question_id"], "answer": "WRONG"} for q in qs1]},
+        )
+        assert r_ok.status_code == 200
+        assert client.post(f"/api/submissions/{sub1}/examiner/start", headers=student_headers).status_code == 409
+
+        # 3. Examinateur repondu -> QCM classique bloque (409)
+        sub2 = client.post(
+            "/api/submissions",
+            headers=student_headers,
+            json={"assignment_id": "tp1", "student_name": "Pape MutualLock", "repo_url": "local://bon"},
+        ).json()["submission_id"]
+        ex_state = client.post(f"/api/submissions/{sub2}/examiner/start", headers=student_headers).json()
+        pq = ex_state["pending_question"]
+        assert pq is not None
+        client.post(
+            f"/api/submissions/{sub2}/examiner/answer",
+            headers=student_headers,
+            json={"answer": pq["choices"][0] if pq["choices"] else "test"},
+        )
+        qs2 = client.get(f"/api/submissions/{sub2}/questions", headers=student_headers).json()
+        assert (
+            client.post(
+                f"/api/submissions/{sub2}/answers",
+                headers=student_headers,
+                json={"answers": [{"question_id": q["question_id"], "answer": "x"} for q in qs2]},
+            ).status_code
+            == 409
+        )
+
+
+def test_pass3_docker_run_probe_handles_forged_marker_and_malformed_json(tmp_path: Path, monkeypatch):
+    """run_probe exige nonce_marker (rejette PROBE_MARKER forge) et ne crashe pas sur JSON tronque."""
+    from app.sandbox.docker_runner import PROBE_MARKER, DockerSandboxRunner
+
+    runner = DockerSandboxRunner()
+    (tmp_path / "stats.py").write_text("def moyenne(x): return 1\n", encoding="utf-8")
+
+    # 1. Code etudiant qui forge PROBE_MARKER statique -> doit retourner SandboxError
+    monkeypatch.setattr(
+        runner,
+        "_run_docker",
+        lambda *_args, **_kwargs: (f"{PROBE_MARKER}\n{{\"ok\": true, \"value\": \"999\"}}\n", "", None),
+    )
+    res_forged = runner.run_probe(tmp_path, "stats.py", "moyenne", [[1, 2]])
+    assert res_forged["ok"] is False
+    assert res_forged["exception"] == "SandboxError"
+
+    # 2. Sortie tronquee apres nonce_marker -> doit retourner SandboxError proprement sans IndexError/JSONDecodeError
+    def _fake_truncated(cmd, _container_name, timeout=None):
+        nonce = next(x.split("=", 1)[1] for x in cmd if isinstance(x, str) and x.startswith("CODECHECK_PROBE_MARKER="))
+        return f"{nonce}\nnot-valid-json", "", None
+
+    monkeypatch.setattr(runner, "_run_docker", _fake_truncated)
+    res_trunc = runner.run_probe(tmp_path, "stats.py", "moyenne", [[1, 2]])
+    assert res_trunc["ok"] is False
+    assert res_trunc["exception"] == "SandboxError"
+
+

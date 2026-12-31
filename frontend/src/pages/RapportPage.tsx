@@ -106,6 +106,7 @@ const textes: Record<Langue, Record<string, string>> = {
     flagInProgress: "Évaluation en cours : terminez les questions et le défi pour obtenir le bilan complet",
     flagUnderstanding: "Écart entre la réussite des tests et la compréhension démontrée (échange oral conseillé)",
     flagNoTests: "Aucun test automatique n'a pu être exécuté",
+    flagAuditCorrelation: "Signal contextuel Mode Audit (à contextualiser à l'oral)",
     student: "Étudiant",
     ligne: "ligne",
     erreurChargement: "Impossible de charger le rapport de compréhension.",
@@ -178,6 +179,7 @@ const textes: Record<Langue, Record<string, string>> = {
     flagInProgress: "Evaluation in progress: complete the questions and challenge to get the full report",
     flagUnderstanding: "Gap between test success and demonstrated understanding (oral review recommended)",
     flagNoTests: "No automated tests could be run",
+    flagAuditCorrelation: "Autonomous Audit Mode correlation signal (review orally)",
     student: "Student",
     ligne: "line",
     erreurChargement: "Unable to load the understanding report.",
@@ -250,6 +252,7 @@ const textes: Record<Langue, Record<string, string>> = {
     flagInProgress: "Seetlu bi mi ngi dox: matal laaj yi ak défi bi ngir am rapport bu mat",
     flagUnderstanding: "Am na wuute ci test yi ak xam-xam bi (waxtaan mooy baax)",
     flagNoTests: "Mëneesul doxal benn test bu automatik",
+    flagAuditCorrelation: "Màndarga Mode Audit (ngir waxtaan ak taalibe bi)",
     student: "Taalibe",
     ligne: "rëdd",
     erreurChargement: "Mëneesul yebbi rapportu xam-xam bi.",
@@ -263,6 +266,7 @@ const FLAG_KEYS: Record<string, string> = {
   evaluation_in_progress: "flagInProgress",
   tests_ok_but_low_understanding: "flagUnderstanding",
   no_tests_executed: "flagNoTests",
+  audit_correlation_signal: "flagAuditCorrelation",
 };
 
 const VALIDATION_KEYS: Record<string, string> = {

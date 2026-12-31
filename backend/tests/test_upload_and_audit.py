@@ -222,7 +222,22 @@ def test_audit_correlation_emits_neutral_signal_on_matching_tp_submission():
             json={"code": renamed_tp_code},
         )
 
-        rep = client.get(f"/api/submissions/{sub_id}/report", headers=headers)
+        # Cote etudiant : le signal de correlation anti-triche reste strictement masque
+        rep_stu = client.get(f"/api/submissions/{sub_id}/report", headers=headers)
+        assert rep_stu.status_code == 200, rep_stu.text
+        assert "audit_correlation_signal" not in rep_stu.json()["flags"]
+        assert "Signal contextuel" not in rep_stu.json()["explanation"]
+
+        # Cote enseignant proprietaire : le signal neutre est bien visible
+        from app import config
+
+        login_prof = client.post(
+            "/api/auth/login",
+            json={"email": "prof@isi.sn", "password": config.DEMO_TEACHER_PASSWORD},
+        )
+        assert login_prof.status_code == 200, login_prof.text
+        prof_headers = {"Authorization": f"Bearer {login_prof.json()['access_token']}"}
+        rep = client.get(f"/api/submissions/{sub_id}/report", headers=prof_headers)
         assert rep.status_code == 200, rep.text
         rep_body = rep.json()
         assert "audit_correlation_signal" in rep_body["flags"]

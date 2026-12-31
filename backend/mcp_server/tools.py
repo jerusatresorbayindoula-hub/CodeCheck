@@ -359,6 +359,11 @@ def tool_get_my_tp_feedback(
         user = _resolve_user(db, auth_token)
         sub, assign = _require_student_post_tp(db, user, submission_id)
         report = build_or_refresh_report(db, sub, get_llm_client())
+        raw_flags = json.loads(report.flags_json or "[]")
+        student_flags = [f for f in raw_flags if f != "audit_correlation_signal"]
+        student_explanation = report.explanation_text or ""
+        if "\n\nSignal contextuel (Mode Audit)" in student_explanation:
+            student_explanation = student_explanation.split("\n\nSignal contextuel (Mode Audit)", 1)[0]
         return {
             "submission_id": sub.id,
             "assignment_id": assign.id,
@@ -369,8 +374,8 @@ def tool_get_my_tp_feedback(
                 "challenge": report.score_challenge,
                 "total": report.score_total,
             },
-            "flags": json.loads(report.flags_json or "[]"),
-            "explanation": report.explanation_text,
+            "flags": student_flags,
+            "explanation": student_explanation,
             "refactor_suggestions": json.loads(report.refactor_suggestions_json or "[]"),
             "public_test_errors": extract_test_errors(sub.tests_raw_json),
         }
