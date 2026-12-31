@@ -833,3 +833,35 @@ export async function downloadClassAnalyticsCsv(
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   return filename;
 }
+
+// --- Desktop Salle d'Examen & Telemetrie comportementale discrete (PDF #2 & #20) ---
+
+export interface ExamTelemetryEventPayload {
+  event_type:
+    | "window_blur"
+    | "alt_tab"
+    | "fullscreen_exit"
+    | "visibility_hidden"
+    | "large_paste"
+    | "focus_restored"
+    | "exam_started"
+    | "exam_ended";
+  source?: "desktop_pywebview" | "web_browser";
+  phase?: "questions" | "challenge" | "general";
+  duration_ms?: number;
+  pasted_chars?: number;
+  detail?: string;
+}
+
+export function sendExamTelemetryEvents(
+  submissionId: string,
+  events: ExamTelemetryEventPayload[]
+): Promise<{ recorded: number; status: string }> {
+  return request<{ recorded: number; status: string }>(
+    `/desktop/submissions/${encodeURIComponent(submissionId)}/exam-events`,
+    {
+      method: "POST",
+      body: JSON.stringify({ events }),
+    }
+  );
+}
