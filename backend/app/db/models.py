@@ -75,6 +75,8 @@ class Assignment(Base):
     docker_image: Mapped[str] = mapped_column(String(160), default="codecheck-runner:latest")
     image_status: Mapped[str] = mapped_column(String(20), default="ready")
     image_build_log: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Option prof : autoriser le Mode Audit Autonome avant rendu (0 % faux positifs pour PFE/projets longs)
+    allow_self_audit: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
 # Table des soumissions d'etudiants (1 TP -> 0..* soumissions)

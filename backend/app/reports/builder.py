@@ -298,6 +298,7 @@ def build_or_refresh_report(db: Session, submission: Submission, llm: LLMClient)
                 db,
                 submission,
                 assignment_instructions=(assignment_obj.instructions or "") if assignment_obj else "",
+                allow_self_audit=bool(getattr(assignment_obj, "allow_self_audit", False)) if assignment_obj else False,
             )
             if corr_matches and "audit_correlation_signal" not in effective_flags:
                 effective_flags.append("audit_correlation_signal")

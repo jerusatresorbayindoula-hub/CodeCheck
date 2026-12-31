@@ -29,6 +29,7 @@ class AssignmentOut(BaseModel):
     docker_image: str = "codecheck-runner:latest"
     image_status: str = "ready"
     image_build_log: str | None = None
+    allow_self_audit: bool = False
 
 
 class AssignmentCreate(BaseModel):
@@ -43,6 +44,7 @@ class AssignmentCreate(BaseModel):
     public_test_cases: list[TestCaseSpec] = Field(default_factory=list)
     hidden_test_cases: list[TestCaseSpec] = Field(default_factory=list)
     dependencies: list[str] = Field(default_factory=list)
+    allow_self_audit: bool = False
 
 
 class SubmissionCreate(BaseModel):

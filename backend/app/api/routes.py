@@ -108,6 +108,7 @@ def _serialize_assignment(a: Assignment) -> AssignmentOut:
         docker_image=a.docker_image or SANDBOX_DOCKER_IMAGE,
         image_status=a.image_status or "ready",
         image_build_log=a.image_build_log,
+        allow_self_audit=bool(getattr(a, "allow_self_audit", False)),
     )
 
 
@@ -275,6 +276,7 @@ def create_assignment(
         docker_image=docker_image,
         image_status=image_status,
         image_build_log=image_build_log,
+        allow_self_audit=bool(payload.allow_self_audit),
     )
     db.add(assignment)
     db.commit()
@@ -1023,6 +1025,35 @@ def submit_examiner_answer(
         free_text_note=payload.free_text_note,
     )
     return _serialize_examiner_state(sub.id, state)
+
+
+# Spec 01 (#18) : signaux neutres de correlation Mode Audit -> TP (strictement reserve au prof proprietaire)
+@router.get("/submissions/{submission_id}/audit-signals")
+def get_submission_audit_signals(
+    submission_id: str,
+    teacher: User = Depends(require_teacher),
+    db: Session = Depends(get_db),
+):
+    from app.agents.audit_correlation_agent import AuditCorrelationAgent
+
+    sub = db.get(Submission, submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    assignment, _ = _require_submission_access(sub, teacher, db)
+    allow_self = bool(getattr(assignment, "allow_self_audit", False)) if assignment else False
+    signals = AuditCorrelationAgent().check_submission_correlation(
+        db,
+        sub,
+        assignment_instructions=(assignment.instructions or "") if assignment else "",
+        allow_self_audit=allow_self,
+    )
+    return {
+        "submission_id": sub.id,
+        "assignment_id": sub.assignment_id,
+        "allow_self_audit": allow_self,
+        "count": len(signals),
+        "signals": signals,
+    }
 
 
 # Etape 7 : vue classe (cas les plus souvent rates) reservee a l'enseignant connecte

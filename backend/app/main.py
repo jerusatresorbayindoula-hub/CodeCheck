@@ -137,6 +137,8 @@ def _ensure_schema_columns() -> None:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN image_status VARCHAR(20) NULL"))
             if "image_build_log" not in a_cols:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN image_build_log TEXT NULL"))
+            if "allow_self_audit" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN allow_self_audit BOOLEAN DEFAULT 0"))
             if engine.dialect.name == "mysql":
                 for col_name in ("public_test_cases_json", "hidden_test_cases_json"):
                     conn.execute(text(f"ALTER TABLE assignments MODIFY COLUMN {col_name} LONGTEXT NULL"))
