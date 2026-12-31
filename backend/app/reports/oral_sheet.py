@@ -83,7 +83,7 @@ def build_oral_sheet(submission: Submission) -> dict:
             }
         )
 
-    # Reponses libres de l'Examinateur (transmises a l'enseignant sans notation automatique)
+    # Reponses libres de l'Examinateur + transcription de la Soutenance Orale Vocale
     exam_state = load_examiner_state(submission)
     free_text_answers = [
         {
@@ -97,6 +97,25 @@ def build_oral_sheet(submission: Submission) -> dict:
         for h in exam_state.get("history", [])
         if h.get("free_text") or h.get("free_text_note")
     ]
+
+    oral_defense = exam_state.get("oral_defense")
+    if isinstance(oral_defense, dict):
+        for turn in oral_defense.get("transcript", []):
+            mode_tag = "Voix" if turn.get("input_mode") == "voice" else "Texte"
+            free_text_answers.append(
+                {
+                    "function": turn.get("function", ""),
+                    "lineno": turn.get("lineno", 1),
+                    "question": f"[Soutenance orale · {mode_tag}] {turn.get('question', '')}",
+                    "answer": turn.get("student_transcript", ""),
+                    "note": (
+                        f"Relance déclenchée : {turn['triggered_followup']}"
+                        if turn.get("triggered_followup")
+                        else ("Réponse à relance" if turn.get("is_followup") else "Réponse directe")
+                    ),
+                    "evidence": f"{turn.get('file', '')}:{turn.get('lineno', 1)}",
+                }
+            )
 
     return {
         "duration_minutes": 2,

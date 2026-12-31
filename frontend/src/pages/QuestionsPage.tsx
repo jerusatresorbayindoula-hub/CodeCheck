@@ -2,7 +2,8 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { Check, Cpu, ListChecks, Loader2, X } from "lucide-react";
+import { Check, Cpu, ListChecks, Loader2, Mic, X } from "lucide-react";
+import OralDefensePanel from "../components/OralDefensePanel";
 import {
   getLastSubmissionId,
   getQuestions,
@@ -308,7 +309,7 @@ function QuestionsPage() {
 
   const submissionId = paramId || getLastSubmissionId() || "";
 
-  const [mode, setMode] = useState<"examiner" | "classic">("examiner");
+  const [mode, setMode] = useState<"examiner" | "classic" | "oral">("examiner");
 
   const [examinerState, setExaminerState] =
     useState<ExaminerStateResponse | null>(null);
@@ -538,6 +539,39 @@ function QuestionsPage() {
               <button
                 type="button"
                 onClick={() => {
+                  setMode("oral");
+                  setErreur("");
+                }}
+                style={{
+                  padding: "8px 14px",
+                  borderRadius: "8px",
+                  border:
+                    mode === "oral"
+                      ? "1px solid var(--bleu)"
+                      : "1px solid var(--bordure)",
+                  background:
+                    mode === "oral"
+                      ? "rgba(38, 132, 255, 0.16)"
+                      : "var(--fond-secondaire)",
+                  color:
+                    mode === "oral"
+                      ? "var(--bleu-clair)"
+                      : "var(--texte)",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                }}
+              >
+                <Mic size={15} />
+                Soutenance orale vocale
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
                   setMode("classic");
                   setErreur("");
                 }}
@@ -597,6 +631,8 @@ function QuestionsPage() {
               {t("retourSuivi")}
             </Link>
           </section>
+        ) : mode === "oral" ? (
+          <OralDefensePanel submissionId={submissionId} language={langue} />
         ) : mode === "examiner" && examinerState ? (
           examinerState.status === "concluded" || verrouille ? (
             <section className="questions-carte questions-fin">

@@ -1,0 +1,406 @@
+"""Agent d'Injection de Bug automatique (BugHuntAgent — PDF Innovation #7).
+
+Principe (0 prepa prof, 0 LLM, 100 % AST + Sandbox verifie) :
+1. Prend le propre code Python fonctionnel de l'etudiant.
+2. Genere des mutations AST subtiles (<= -> <, >= -> >, + -> -, == -> !=, and -> or,
+   suppression d'une garde `if not x:`, decalage de borne).
+3. Verifie reellement en sandbox (Docker ou sonde isolee) qu'au moins 1 cas de test/sonde
+   qui passait sur le code original CASSE apres l'injection.
+4. Sert ce code bugge sous chrono a l'etudiant ; evalue la reparation + diff avant/apres.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import difflib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from app.agents.base import AgentStepTrace
+from app.languages.base import LanguageAdapter
+from app.sandbox.case_evaluator import values_match
+from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
+
+_PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
+_PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
+
+
+def _run_probe(
+    adapter: LanguageAdapter,
+    tmp_dir: Path,
+    rel_file: str,
+    func_name: str,
+    args: list,
+) -> dict:
+    """Execute la sonde dans Docker si actif, sinon via probe.py en sous-processus borne."""
+    if getattr(adapter, "supports_server_side_cases", False):
+        return adapter.call_function(tmp_dir, rel_file, func_name, args)
+
+    target_path = (tmp_dir / rel_file).resolve()
+    if not target_path.exists() or not _PROBE_SCRIPT.exists():
+        return adapter.call_function(tmp_dir, rel_file, func_name, args)
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
+            cwd=str(tmp_dir),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        out = proc.stdout or ""
+        if _PROBE_MARKER in out:
+            payload_line = out.split(_PROBE_MARKER, 1)[1].strip().splitlines()[0]
+            return json.loads(payload_line)
+        return {"ok": False, "value": None, "exception": "ExecutionError"}
+    except Exception as exc:
+        return {"ok": False, "value": None, "exception": type(exc).__name__}
+
+
+def _discover_probe_cases(source_code: str, public_test_cases: list[dict] | None = None) -> list[dict]:
+    """Construit des cas d'execution pertinents depuis les tests publics ou l'AST du fichier."""
+    cases: list[dict] = []
+    for c in public_test_cases or []:
+        if isinstance(c, dict) and c.get("function") and isinstance(c.get("args"), list):
+            cases.append({"function": c["function"], "args": c["args"]})
+
+    try:
+        tree = ast.parse(source_code)
+    except SyntaxError:
+        return cases
+
+    # Ajoute des cas de sonde automatiques sur les fonctions 1-arg et 2-args du fichier
+    sample_inputs_1 = [[[10, 14, 16]], [[0, 10, 20, -2, 25]], [[]], [[5, 10, 15, 20]], [10], [0]]
+    sample_inputs_2 = [[100, 10], [10, 20], [5, 0]]
+    seen = {(c["function"], json.dumps(c["args"], sort_keys=True)) for c in cases}
+
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+            n_args = len(node.args.args)
+            pool = sample_inputs_1 if n_args == 1 else (sample_inputs_2 if n_args == 2 else [])
+            for args in pool:
+                key = (node.name, json.dumps(args, sort_keys=True))
+                if key not in seen:
+                    seen.add(key)
+                    cases.append({"function": node.name, "args": args})
+    return cases[:18]
+
+
+def _generate_ast_mutations(source_code: str) -> list[dict]:
+    """Genere une liste ordonnee de mutations AST subtiles (toutes syntaxiquement valides)."""
+    try:
+        tree = ast.parse(source_code)
+    except SyntaxError:
+        return []
+
+    mutations: list[dict] = []
+
+    def _collect_nodes(node_type):
+        return [n for n in ast.walk(tree) if isinstance(n, node_type)]
+
+    # 1. Comparateurs de borne (<= <-> <, >= <-> >, == <-> !=)
+    cmp_swaps = {
+        ast.LtE: (ast.Lt, "mutation_borne_comparaison", "Comparateur <= remplacé par <"),
+        ast.Lt: (ast.LtE, "mutation_borne_comparaison", "Comparateur < remplacé par <="),
+        ast.GtE: (ast.Gt, "mutation_borne_comparaison", "Comparateur >= remplacé par >"),
+        ast.Gt: (ast.GtE, "mutation_borne_comparaison", "Comparateur > remplacé par >="),
+        ast.Eq: (ast.NotEq, "mutation_egalite", "Comparateur == remplacé par !="),
+    }
+
+    for idx, cmp_node in enumerate(_collect_nodes(ast.Compare)):
+        for op_idx, op in enumerate(cmp_node.ops):
+            swap = cmp_swaps.get(type(op))
+            if not swap:
+                continue
+            new_op_cls, mtype, desc = swap
+            cloned = copy.deepcopy(tree)
+            target_cmp = [n for n in ast.walk(cloned) if isinstance(n, ast.Compare)][idx]
+            target_cmp.ops[op_idx] = new_op_cls()
+            ast.fix_missing_locations(cloned)
+            mutated_code = ast.unparse(cloned)
+            if mutated_code != source_code:
+                mutations.append(
+                    {
+                        "code": mutated_code,
+                        "mutation_type": mtype,
+                        "description_prof": desc,
+                        "lineno": getattr(cmp_node, "lineno", 1),
+                    }
+                )
+
+    # 2. Suppression d'une garde `if not x:` (ex. liste vide)
+    for idx, if_node in enumerate(_collect_nodes(ast.If)):
+        if isinstance(if_node.test, ast.UnaryOp) and isinstance(if_node.test.op, ast.Not):
+            cloned = copy.deepcopy(tree)
+            target_if = [n for n in ast.walk(cloned) if isinstance(n, ast.If)][idx]
+            target_if.test = ast.Constant(value=False)
+            ast.fix_missing_locations(cloned)
+            mutated_code = ast.unparse(cloned)
+            if mutated_code != source_code:
+                mutations.append(
+                    {
+                        "code": mutated_code,
+                        "mutation_type": "suppression_garde",
+                        "description_prof": "Garde `if not ...:` désactivée (cas limite non protégé)",
+                        "lineno": getattr(if_node, "lineno", 1),
+                    }
+                )
+
+    # 3. Operateurs arithmetiques (+ <-> -, * -> +)
+    arith_swaps = {
+        ast.Add: (ast.Sub, "mutation_arithmetique", "Opérateur + remplacé par -"),
+        ast.Sub: (ast.Add, "mutation_arithmetique", "Opérateur - remplacé par +"),
+        ast.FloorDiv: (ast.Div, "mutation_arithmetique", "Division entière // remplacée par /"),
+    }
+    for idx, bin_node in enumerate(_collect_nodes(ast.BinOp)):
+        swap = arith_swaps.get(type(bin_node.op))
+        if not swap:
+            continue
+        new_op_cls, mtype, desc = swap
+        cloned = copy.deepcopy(tree)
+        target_bin = [n for n in ast.walk(cloned) if isinstance(n, ast.BinOp)][idx]
+        target_bin.op = new_op_cls()
+        ast.fix_missing_locations(cloned)
+        mutated_code = ast.unparse(cloned)
+        if mutated_code != source_code:
+            mutations.append(
+                {
+                    "code": mutated_code,
+                    "mutation_type": mtype,
+                    "description_prof": desc,
+                    "lineno": getattr(bin_node, "lineno", 1),
+                }
+            )
+
+    # 4. Operateurs booleens (and <-> or)
+    for idx, bool_node in enumerate(_collect_nodes(ast.BoolOp)):
+        new_cls = ast.Or if isinstance(bool_node.op, ast.And) else ast.And
+        cloned = copy.deepcopy(tree)
+        target_bool = [n for n in ast.walk(cloned) if isinstance(n, ast.BoolOp)][idx]
+        target_bool.op = new_cls()
+        ast.fix_missing_locations(cloned)
+        mutated_code = ast.unparse(cloned)
+        if mutated_code != source_code:
+            mutations.append(
+                {
+                    "code": mutated_code,
+                    "mutation_type": "mutation_booleenne",
+                    "description_prof": "Opérateur booléen and/or inversé",
+                    "lineno": getattr(bool_node, "lineno", 1),
+                }
+            )
+
+    return mutations[:12]
+
+
+class BugHuntAgent:
+    """Injecte un bug AST verifie par execution sandbox dans le code de l'etudiant et evalue la reparation."""
+
+    name = "BugHuntAgent"
+    role = "Injection de bug AST vérifiée en sandbox et évaluation de la réparation (0 LLM)"
+    uses_llm = False
+
+    def __init__(self, adapter: LanguageAdapter):
+        self.adapter = adapter
+
+    def generate_bug_hunt(
+        self,
+        *,
+        source_code: str,
+        target_file: str,
+        files_snapshot_json: str | None = None,
+        public_test_cases: list[dict] | None = None,
+    ) -> tuple[dict, AgentStepTrace]:
+        t0 = time.perf_counter()
+        safe_rel = normalize_safe_relpath(target_file, require_py=True)
+        probe_cases = _discover_probe_cases(source_code, public_test_cases)
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_bughunt_"))
+        try:
+            # 1. Mesure le comportement de reference sur le code original de l'etudiant
+            materialize_workspace_files(
+                tmp_dir,
+                files_snapshot_json=files_snapshot_json,
+                override_relpath=safe_rel,
+                override_content=source_code,
+            )
+            baseline: list[dict] = []
+            for case in probe_cases:
+                res = _run_probe(self.adapter, tmp_dir, safe_rel, case["function"], case["args"])
+                baseline.append({"case": case, "result": res})
+
+            # 2. Teste chaque mutation AST jusqu'a en trouver une qui casse reellement au moins 1 cas
+            mutations = _generate_ast_mutations(source_code)
+            selected: dict | None = None
+            broken_cases: list[dict] = []
+
+            for mut in mutations:
+                materialize_workspace_files(
+                    tmp_dir,
+                    files_snapshot_json=files_snapshot_json,
+                    override_relpath=safe_rel,
+                    override_content=mut["code"],
+                )
+                diffs_found: list[dict] = []
+                for item in baseline:
+                    c = item["case"]
+                    orig = item["result"]
+                    mut_res = _run_probe(self.adapter, tmp_dir, safe_rel, c["function"], c["args"])
+                    if (
+                        orig.get("ok") != mut_res.get("ok")
+                        or orig.get("value") != mut_res.get("value")
+                        or orig.get("exception") != mut_res.get("exception")
+                    ):
+                        args_disp = ", ".join(repr(a) for a in c["args"])
+                        expected_disp = orig.get("value") if orig.get("ok") else orig.get("exception")
+                        actual_disp = mut_res.get("value") if mut_res.get("ok") else mut_res.get("exception")
+                        diffs_found.append(
+                            {
+                                "function": c["function"],
+                                "args": c["args"],
+                                "expected_ok": bool(orig.get("ok")),
+                                "expected_value": orig.get("value"),
+                                "expected_exception": orig.get("exception"),
+                                "symptom_fr": (
+                                    f"`{c['function']}({args_disp})` produit `{actual_disp}` "
+                                    f"au lieu de `{expected_disp}`."
+                                ),
+                            }
+                        )
+                if diffs_found:
+                    selected = mut
+                    broken_cases = diffs_found[:4]
+                    break
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if selected is None:
+            raise ValueError(
+                "Impossible d'injecter un bug vérifiable sur ce fichier (aucune mutation testable trouvée)."
+            )
+
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        trace = AgentStepTrace(
+            agent=self.name,
+            role=self.role,
+            action="inject_verified_ast_bug",
+            status="ok",
+            duration_ms=duration_ms,
+            summary=(
+                f"Bug AST injecté ({selected['mutation_type']}) dans `{safe_rel}` et vérifié "
+                f"({len(broken_cases)} cas impacté(s))."
+            ),
+            uses_llm=False,
+        )
+
+        # Construit les cas de reference complets pour verifier la reparation sans regression
+        verification_cases = [
+            {
+                "function": item["case"]["function"],
+                "args": item["case"]["args"],
+                "expected_ok": bool(item["result"].get("ok")),
+                "expected_value": item["result"].get("value"),
+                "expected_exception": item["result"].get("exception"),
+            }
+            for item in baseline
+        ]
+
+        return (
+            {
+                "target_file": safe_rel,
+                "buggy_code": selected["code"],
+                "mutation_type": selected["mutation_type"],
+                "description_prof": selected["description_prof"],
+                "injected_line": selected["lineno"],
+                "prompt_fr": (
+                    f"Un bug subtil a été injecté automatiquement dans votre fichier `{safe_rel}`. "
+                    f"Symptôme observé en sandbox : {broken_cases[0]['symptom_fr']} "
+                    "Retrouvez l'erreur dans votre propre code et réparez-la avant la fin du chronomètre !"
+                ),
+                "broken_symptoms": [b["symptom_fr"] for b in broken_cases],
+                "verification_cases": verification_cases,
+            },
+            trace,
+        )
+
+    def evaluate_fix(
+        self,
+        *,
+        buggy_code: str,
+        repaired_code: str,
+        target_file: str,
+        verification_cases: list[dict],
+        files_snapshot_json: str | None = None,
+    ) -> tuple[dict, AgentStepTrace]:
+        t0 = time.perf_counter()
+        safe_rel = normalize_safe_relpath(target_file, require_py=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_bughunt_eval_"))
+        passed = 0
+        total = len(verification_cases)
+        failed_details: list[str] = []
+
+        try:
+            materialize_workspace_files(
+                tmp_dir,
+                files_snapshot_json=files_snapshot_json,
+                override_relpath=safe_rel,
+                override_content=repaired_code,
+            )
+            for vc in verification_cases:
+                res = _run_probe(self.adapter, tmp_dir, safe_rel, vc["function"], vc["args"])
+                if vc["expected_ok"]:
+                    ok = values_match(res, vc["expected_value"], is_exception=False)
+                else:
+                    ok = values_match(res, vc["expected_exception"], is_exception=True)
+                if ok:
+                    passed += 1
+                else:
+                    args_disp = ", ".join(repr(a) for a in vc["args"])
+                    exp_disp = vc["expected_value"] if vc["expected_ok"] else vc["expected_exception"]
+                    got_disp = res.get("value") if res.get("ok") else res.get("exception")
+                    failed_details.append(
+                        f"`{vc['function']}({args_disp})` attendu `{exp_disp}`, obtenu `{got_disp}`"
+                    )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        diff_lines = list(
+            difflib.unified_diff(
+                buggy_code.splitlines(),
+                repaired_code.splitlines(),
+                fromfile=f"bugge/{safe_rel}",
+                tofile=f"repare/{safe_rel}",
+                lineterm="",
+            )
+        )
+        fixed = total > 0 and passed == total
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        trace = AgentStepTrace(
+            agent=self.name,
+            role=self.role,
+            action="evaluate_bug_hunt_fix",
+            status="ok",
+            duration_ms=duration_ms,
+            summary=f"Réparation Bug Hunt évaluée en sandbox : {passed}/{total} cas validés.",
+            uses_llm=False,
+        )
+        return (
+            {
+                "fixed": fixed,
+                "tests_passed": passed,
+                "tests_total": total,
+                "failed_details": failed_details[:4],
+                "diff": "\n".join(diff_lines),
+                "verdict_fr": (
+                    f"Bug retrouvé et réparé ({passed}/{total} cas vérifiés en sandbox) !"
+                    if fixed
+                    else f"Le bug n'est pas encore entièrement corrigé ({passed}/{total} cas validés)."
+                ),
+            },
+            trace,
+        )

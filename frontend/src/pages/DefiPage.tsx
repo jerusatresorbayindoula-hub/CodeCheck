@@ -1,13 +1,17 @@
 
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { Clock } from "lucide-react";
+import { Bug, Clock } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   getChallenge,
   getLastSubmissionId,
   setLastSubmissionId,
+  startBugHunt,
+  submitBugHunt,
   submitChallenge,
+  type BugHuntStartResponse,
+  type BugHuntSubmitResponse,
 } from "../api/client";
 import type { ChallengeResponse, ChallengeResult } from "../types/api";
 import "./DefiPage.css";
@@ -154,6 +158,10 @@ function DefiPage() {
   const submissionId = paramId || getLastSubmissionId() || "";
 
   const [challenge, setChallenge] = useState<ChallengeResponse | null>(null);
+  const [defiMode, setDefiMode] = useState<"classic" | "bughunt">("classic");
+  const [bugHunt, setBugHunt] = useState<BugHuntStartResponse | null>(null);
+  const [bugHuntResult, setBugHuntResult] = useState<BugHuntSubmitResponse | null>(null);
+  const [bugHuntLoading, setBugHuntLoading] = useState(false);
   const [code, setCode] = useState("");
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
   const [chargement, setChargement] = useState(Boolean(submissionId));
@@ -205,6 +213,32 @@ function DefiPage() {
 
   const timeExpired = remainingSeconds !== null && remainingSeconds <= 0;
 
+  async function activerBugHunt() {
+    if (!submissionId) return;
+    setDefiMode("bughunt");
+    setErreur("");
+    setBugHuntResult(null);
+    if (bugHunt) {
+      setCode(bugHunt.buggy_code);
+      return;
+    }
+    setBugHuntLoading(true);
+    try {
+      const data = await startBugHunt(submissionId);
+      setBugHunt(data);
+      setCode(data.buggy_code);
+      setRemainingSeconds(data.remaining_seconds);
+    } catch (err) {
+      setErreur(
+        err instanceof Error
+          ? err.message
+          : "Impossible d'injecter un bug automatique sur cette soumission."
+      );
+    } finally {
+      setBugHuntLoading(false);
+    }
+  }
+
   async function verifierCode() {
     if (!submissionId || timeExpired) return;
 
@@ -217,8 +251,13 @@ function DefiPage() {
     setVerification(true);
 
     try {
-      const res = await submitChallenge(submissionId, code);
-      setResultat(res);
+      if (defiMode === "bughunt") {
+        const res = await submitBugHunt(submissionId, code);
+        setBugHuntResult(res);
+      } else {
+        const res = await submitChallenge(submissionId, code);
+        setResultat(res);
+      }
     } catch (err) {
       setErreur(err instanceof Error ? err.message : t.erreurTests);
     } finally {
@@ -229,8 +268,13 @@ function DefiPage() {
   function reinitialiserCode() {
     if (timeExpired) return;
 
-    setCode(challenge?.starter_code || "");
+    setCode(
+      defiMode === "bughunt"
+        ? bugHunt?.buggy_code || ""
+        : challenge?.starter_code || ""
+    );
     setResultat(null);
+    setBugHuntResult(null);
     setErreur("");
   }
 
@@ -264,9 +308,37 @@ function DefiPage() {
           </section>
         ) : (
           <>
+            <div style={{ display: "flex", gap: "10px", marginBottom: "16px", flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className={defiMode === "classic" ? "defi-bouton-principal" : "defi-bouton-secondaire"}
+                onClick={() => {
+                  setDefiMode("classic");
+                  setCode(challenge?.starter_code || "");
+                  setErreur("");
+                }}
+              >
+                {t.defiPratique}
+              </button>
+              <button
+                type="button"
+                className={defiMode === "bughunt" ? "defi-bouton-principal" : "defi-bouton-secondaire"}
+                onClick={activerBugHunt}
+                disabled={bugHuntLoading}
+                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+              >
+                <Bug size={15} />
+                {bugHuntLoading
+                  ? "Injection de bug AST..."
+                  : "Mode Injection de Bug (Bug Hunt)"}
+              </button>
+            </div>
+
             <section className="defi-carte">
               <div className="defi-carte-entete">
-                <span className="defi-badge">{t.defiPratique}</span>
+                <span className="defi-badge">
+                  {defiMode === "bughunt" ? "Bug Hunt AST · Auto-injecté" : t.defiPratique}
+                </span>
 
                 <div
                   style={{
@@ -298,9 +370,58 @@ function DefiPage() {
                 </div>
               </div>
 
-              <h2>{t.modificationDemandee}</h2>
+              <h2>
+                {defiMode === "bughunt"
+                  ? "Retrouvez et réparez le bug injecté dans votre propre code"
+                  : t.modificationDemandee}
+              </h2>
 
-              <p>{challenge?.prompt || t.consigneParDefaut}</p>
+              <p>
+                {defiMode === "bughunt"
+                  ? bugHunt?.prompt || "Chargement du bug injecté..."
+                  : challenge?.prompt || t.consigneParDefaut}
+              </p>
+
+              {defiMode === "bughunt" && bugHunt && bugHunt.broken_symptoms.length > 0 && (
+                <ul style={{ margin: "8px 0 10px", paddingLeft: "20px", color: "#fb923c", fontSize: "13.5px" }}>
+                  {bugHunt.broken_symptoms.map((sym, idx) => (
+                    <li key={idx}>{sym}</li>
+                  ))}
+                </ul>
+              )}
+
+              {defiMode === "bughunt" && bugHuntResult && (
+                <div
+                  style={{
+                    marginTop: "10px",
+                    padding: "12px 14px",
+                    borderRadius: "10px",
+                    border: `1px solid ${bugHuntResult.fixed ? "#4ade80" : "#f87171"}`,
+                    background: bugHuntResult.fixed
+                      ? "rgba(34, 197, 94, 0.12)"
+                      : "rgba(239, 68, 68, 0.12)",
+                  }}
+                >
+                  <strong style={{ color: bugHuntResult.fixed ? "#4ade80" : "#f87171" }}>
+                    {bugHuntResult.verdict_fr}
+                  </strong>
+                  {bugHuntResult.diff && (
+                    <pre
+                      style={{
+                        marginTop: "8px",
+                        padding: "10px",
+                        borderRadius: "8px",
+                        background: "#0b1120",
+                        color: "#e2e8f0",
+                        fontSize: "12px",
+                        overflowX: "auto",
+                      }}
+                    >
+                      {bugHuntResult.diff}
+                    </pre>
+                  )}
+                </div>
+              )}
 
               <p className="defi-conseil">
                 {t.conseil} <code>{fichierCible}</code> {t.conseilSuite}
