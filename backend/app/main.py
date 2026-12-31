@@ -11,6 +11,7 @@ from app.api.audit_routes import router as audit_router
 from app.api.mcp_routes import router as mcp_router
 from app.api.oral_bughunt_routes import router as oral_bughunt_router
 from app.api.routes import router as api_router
+from app.api.system_routes import router as system_router
 from app.auth.routes import router as auth_router
 from app.auth.security import hash_password
 from app.config import (
@@ -216,6 +217,7 @@ app.include_router(api_router)
 app.include_router(audit_router)
 app.include_router(oral_bughunt_router)
 app.include_router(mcp_router)
+app.include_router(system_router)
 
 
 # Route simple pour verifier que le serveur tourne bien

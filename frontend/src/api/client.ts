@@ -666,3 +666,38 @@ export function proveAuditFix(
     }
   );
 }
+
+// --- Routeur Multi-LLMs & Mode Hors-Ligne Ollama (#22) ---
+
+export interface LLMProviderStatus {
+  provider: string;
+  model: string;
+  is_cloud: boolean;
+  status: string;
+  avg_latency_ms: number | null;
+  consecutive_failures: number;
+}
+
+export interface LLMHealthResponse {
+  mode: "auto" | "offline" | "single";
+  active_provider: string;
+  ollama_reachable: boolean;
+  ollama_models: string[];
+  providers: LLMProviderStatus[];
+}
+
+export function getLlmHealth(): Promise<LLMHealthResponse> {
+  return request<LLMHealthResponse>("/system/llm-health");
+}
+
+export function setLlmMode(
+  mode: "auto" | "offline" | "single"
+): Promise<{ mode: string; health: LLMHealthResponse }> {
+  return request<{ mode: string; health: LLMHealthResponse }>(
+    "/system/llm-mode",
+    {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }
+  );
+}

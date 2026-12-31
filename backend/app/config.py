@@ -37,6 +37,23 @@ DOCKER_IMAGE = SANDBOX_DOCKER_IMAGE
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
+# Routeur Multi-LLMs & Mode Hors-Ligne Ollama (#22)
+CODECHECK_OFFLINE_MODE = os.getenv("CODECHECK_OFFLINE_MODE", "false").lower() in {"1", "true", "yes"}
+CODECHECK_LLM_MODE = (
+    "offline" if CODECHECK_OFFLINE_MODE else os.getenv("CODECHECK_LLM_MODE", "auto").strip().lower()
+)
+CODECHECK_DEFAULT_PROVIDER = os.getenv("CODECHECK_DEFAULT_PROVIDER", "gemini").strip().lower()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-3-5-haiku-latest")
+OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5-coder:7b")
+
 # Configuration Auth JWT & GitHub OAuth (etudiants via GitHub, profs via Email/Mot de passe)
 JWT_SECRET = os.getenv("JWT_SECRET", "codecheck-dev-secret-change-me-2026")
 JWT_EXPIRE_HOURS = int(os.getenv("JWT_EXPIRE_HOURS", "24"))
