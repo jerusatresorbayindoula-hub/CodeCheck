@@ -31,5 +31,12 @@ def record_agent_trace(submission: Submission, trace: AgentStepTrace) -> None:
                 existing = parsed
         except json.JSONDecodeError:
             existing = []
-    existing.append(asdict(trace))
+    entry = asdict(trace)
+    existing.append(entry)
     submission.agent_trace_json = json.dumps(existing, ensure_ascii=False)
+    try:
+        from app.agents.trace_emitter import TRACE_BUS, normalize_trace_event
+
+        TRACE_BUS.publish(submission.id, normalize_trace_event(entry, len(existing) - 1))
+    except Exception:
+        pass
