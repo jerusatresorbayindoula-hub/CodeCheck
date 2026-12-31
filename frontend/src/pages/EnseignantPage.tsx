@@ -26,6 +26,7 @@ import {
   listSubmissions,
 } from "../api/client";
 import CodeInspectorModal from "../components/CodeInspectorModal";
+import LLMStatusBadge from "../components/LLMStatusBadge";
 import { useAuth } from "../context/AuthContext";
 import type {
   AssignmentOut,
@@ -591,6 +592,8 @@ function EnseignantPage() {
                   gap: "12px",
                 }}
               >
+                <LLMStatusBadge />
+
                 <span className="enseignant-illustration">
                   <GraduationCap size={30} strokeWidth={1.7} />
                 </span>

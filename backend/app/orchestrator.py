@@ -15,6 +15,7 @@ from app.languages.mock_python import MockPythonAdapter
 from app.llm.base import LLMClient
 from app.llm.fallback import FallbackLLMClient
 from app.llm.gemini import GeminiLLMClient
+from app.llm.router import get_shared_router
 from app.sandbox.docker_runner import DockerSandboxRunner
 
 logger = logging.getLogger("codecheck.orchestrator")
@@ -38,6 +39,8 @@ def get_language_adapter(docker_image: str | None = None) -> LanguageAdapter:
 
 def get_llm_client() -> LLMClient:
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).strip().lower()
+    if provider in {"router", "auto", "multi"}:
+        return get_shared_router()
     if provider == "gemini":
         api_key = os.getenv("GEMINI_API_KEY", config.GEMINI_API_KEY)
         model = os.getenv("GEMINI_MODEL", config.GEMINI_MODEL)

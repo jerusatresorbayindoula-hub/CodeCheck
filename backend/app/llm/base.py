@@ -1,7 +1,24 @@
-from typing import Protocol
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
+
+TaskType = Literal["default", "voice_oral", "code_analysis", "tutor", "offline_exam"]
 
 
-# Interface commune pour le LLM (Gemini ou Fallback sans cle API)
+@dataclass
+class LLMResponse:
+    """Reponse enrichie pour l'observabilite Multi-Agent (#21) et le Benchmark (#23)."""
+
+    text: str
+    provider: str  # "gemini" | "groq" | "deepseek" | "openai" | "claude" | "ollama" | "fallback"
+    model: str
+    latency_ms: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    estimated_cost_fcfa: float = 0.0
+    failover_chain: list[str] = field(default_factory=list)
+
+
+# Interface commune pour le LLM (Gemini, MultiLLMRouter ou Fallback sans cle API)
 class LLMClient(Protocol):
     is_remote_llm: bool
 
