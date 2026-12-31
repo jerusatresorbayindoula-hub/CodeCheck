@@ -82,12 +82,24 @@ class SandboxTestAgent:
         repo_url: str,
         target_file: str,
         public_test_cases: list[dict] | None = None,
+        preloaded_files_json: str | None = None,
     ) -> tuple[Path, list[dict], str | None, str, AgentStepTrace]:
+        import tempfile
         from app.sandbox.case_evaluator import resolve_target_file_in_repo
+        from app.sandbox.docker_runner import materialize_workspace_files
 
         t0 = time.perf_counter()
-        repo_dir = self.adapter.checkout_repo(repo_url)
-        files = capture_repo_files(repo_dir)
+        if repo_url.startswith("upload://") and preloaded_files_json:
+            tmp_root = Path(tempfile.mkdtemp(prefix="codecheck_repo_"))
+            repo_dir = tmp_root / "repo"
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            materialize_workspace_files(repo_dir, files_snapshot_json=preloaded_files_json)
+            files = capture_repo_files(repo_dir)
+            source_label = "Dossier / ZIP importé"
+        else:
+            repo_dir = self.adapter.checkout_repo(repo_url)
+            files = capture_repo_files(repo_dir)
+            source_label = "Dépôt cloné"
 
         resolved_target = target_file
         if not target_file or target_file.strip().lower() == "auto":
@@ -119,7 +131,7 @@ class SandboxTestAgent:
             status="ok",
             duration_ms=duration_ms,
             summary=(
-                f"Dépôt cloné et {len(files)} fichier(s) capturé(s) pour inspection "
+                f"{source_label} et {len(files)} fichier(s) capturé(s) pour inspection "
                 f"(fichier principal : {resolved_target})."
             ),
             uses_llm=False,

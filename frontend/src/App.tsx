@@ -18,6 +18,7 @@ import {
   getGithubStatus,
   listAssignments,
   setLastSubmissionId,
+  uploadSubmission,
 } from "./api/client";
 
 import { AuthProvider, useAuth } from "./context/AuthContext";
@@ -31,6 +32,7 @@ import RapportPage from "./pages/RapportPage";
 import EnseignantPage from "./pages/EnseignantPage";
 import CreerTpPage from "./pages/CreerTpPage";
 import TuteurIAPage from "./pages/outils-ia/TuteurIAPage";
+import AuditProjetPage from "./pages/AuditProjetPage";
 
 /* =========================================================
    TRADUCTIONS DE L'APPLICATION PRINCIPALE
@@ -370,6 +372,8 @@ function Layout({ children }: { children: ReactNode }) {
 
           <Link to="/#soumission">{texte.soumettreTP}</Link>
 
+          <Link to="/audit-projet">Audit Projet</Link>
+
           <Link to="/enseignant">{texte.enseignant}</Link>
 
           <label
@@ -601,6 +605,8 @@ function AccueilPage() {
   const [assignmentId, setAssignmentId] = useState(tpFromLink || "tp1");
   const [studentName, setStudentName] = useState("");
   const [repoUrl, setRepoUrl] = useState("");
+  const [sourceMode, setSourceMode] = useState<"github" | "upload">("github");
+  const [uploadFiles, setUploadFiles] = useState<File[]>([]);
   const [erreur, setErreur] = useState("");
   const [chargement, setChargement] = useState(false);
 
@@ -668,19 +674,36 @@ function AccueilPage() {
     const nomEtudiant = studentName.trim();
     const adresseDepot = repoUrl.trim();
 
-    if (!identifiantTP || !nomEtudiant || !adresseDepot) {
+    if (!identifiantTP || !nomEtudiant) {
       setErreur(texte.champsObligatoires);
+      return;
+    }
+
+    if (sourceMode === "github" && !adresseDepot) {
+      setErreur(texte.champsObligatoires);
+      return;
+    }
+
+    if (sourceMode === "upload" && uploadFiles.length === 0) {
+      setErreur("Sélectionnez un dossier local ou une archive .zip à importer.");
       return;
     }
 
     setChargement(true);
 
     try {
-      const resultat = await createSubmission({
-        assignment_id: identifiantTP,
-        student_name: nomEtudiant,
-        repo_url: adresseDepot,
-      });
+      const resultat =
+        sourceMode === "upload"
+          ? await uploadSubmission({
+              assignment_id: identifiantTP,
+              student_name: nomEtudiant,
+              files: uploadFiles,
+            })
+          : await createSubmission({
+              assignment_id: identifiantTP,
+              student_name: nomEtudiant,
+              repo_url: adresseDepot,
+            });
 
       setStatut(resultat.status);
       setLastSubmissionId(resultat.submission_id);
@@ -829,58 +852,170 @@ function AccueilPage() {
               disabled={chargement}
             />
 
-            <label htmlFor="repo">{texte.urlDepot}</label>
-
-            <input
-              type="url"
-              id="repo"
-              name="repository-url"
-              placeholder="https://github.com/nom/projet"
-              value={repoUrl}
-              onChange={(e) => setRepoUrl(e.target.value)}
-              required
-              disabled={chargement}
-              aria-describedby="repo-aide"
-            />
-
-            <p
-              id="repo-aide"
-              style={{
-                color: "var(--texte-secondaire)",
-                fontSize: "13px",
-                marginTop: "-4px",
-              }}
-            >
-              {texte.aideDepot}
-            </p>
-
-            {repos.length > 0 && (
-              <select
-                aria-label={texte.choisirDepot}
-                value=""
-                onChange={(e) => {
-                  if (e.target.value) setRepoUrl(e.target.value);
-                }}
-                disabled={chargement}
+            <div style={{ display: "flex", gap: "8px", marginTop: "6px" }}>
+              <button
+                type="button"
+                onClick={() => setSourceMode("github")}
                 style={{
-                  width: "100%",
-                  padding: "10px",
-                  border: "1px solid var(--bordure)",
+                  flex: 1,
+                  padding: "9px 12px",
                   borderRadius: "8px",
-                  fontSize: "14px",
-                  background: "var(--fond-secondaire)",
-                  color: "var(--texte)",
+                  border: sourceMode === "github" ? "1.5px solid var(--bleu)" : "1px solid var(--bordure)",
+                  background: sourceMode === "github" ? "rgba(38, 132, 255, 0.16)" : "var(--fond-secondaire)",
+                  color: sourceMode === "github" ? "var(--bleu-clair)" : "var(--texte-secondaire)",
+                  fontWeight: 600,
+                  cursor: "pointer",
                 }}
               >
-                <option value="">{texte.choisirDepot}</option>
+                Dépôt GitHub
+              </button>
+              <button
+                type="button"
+                onClick={() => setSourceMode("upload")}
+                style={{
+                  flex: 1,
+                  padding: "9px 12px",
+                  borderRadius: "8px",
+                  border: sourceMode === "upload" ? "1.5px solid var(--bleu)" : "1px solid var(--bordure)",
+                  background: sourceMode === "upload" ? "rgba(38, 132, 255, 0.16)" : "var(--fond-secondaire)",
+                  color: sourceMode === "upload" ? "var(--bleu-clair)" : "var(--texte-secondaire)",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                Importer un dossier / .zip
+              </button>
+            </div>
 
-                {repos.map((repo) => (
-                  <option key={repo.full_name} value={repo.html_url}>
-                    {repo.full_name}
-                    {repo.language ? ` (${repo.language})` : ""}
-                  </option>
-                ))}
-              </select>
+            {sourceMode === "github" ? (
+              <>
+                <label htmlFor="repo">{texte.urlDepot}</label>
+
+                <input
+                  type="url"
+                  id="repo"
+                  name="repository-url"
+                  placeholder="https://github.com/nom/projet"
+                  value={repoUrl}
+                  onChange={(e) => setRepoUrl(e.target.value)}
+                  required
+                  disabled={chargement}
+                  aria-describedby="repo-aide"
+                />
+
+                <p
+                  id="repo-aide"
+                  style={{
+                    color: "var(--texte-secondaire)",
+                    fontSize: "13px",
+                    marginTop: "-4px",
+                  }}
+                >
+                  {texte.aideDepot}
+                </p>
+
+                {repos.length > 0 && (
+                  <select
+                    aria-label={texte.choisirDepot}
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) setRepoUrl(e.target.value);
+                    }}
+                    disabled={chargement}
+                    style={{
+                      width: "100%",
+                      padding: "10px",
+                      border: "1px solid var(--bordure)",
+                      borderRadius: "8px",
+                      fontSize: "14px",
+                      background: "var(--fond-secondaire)",
+                      color: "var(--texte)",
+                    }}
+                  >
+                    <option value="">{texte.choisirDepot}</option>
+
+                    {repos.map((repo) => (
+                      <option key={repo.full_name} value={repo.html_url}>
+                        {repo.full_name}
+                        {repo.language ? ` (${repo.language})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </>
+            ) : (
+              <div
+                style={{
+                  padding: "14px",
+                  borderRadius: "10px",
+                  border: "1.5px dashed var(--bordure)",
+                  background: "var(--fond-secondaire)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: "10px",
+                }}
+              >
+                <label style={{ fontWeight: 600 }}>
+                  Importer un dossier de projet ou une archive .zip
+                </label>
+                <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
+                  <label
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--bleu)",
+                      background: "rgba(38, 132, 255, 0.14)",
+                      color: "var(--bleu-clair)",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Choisir un dossier
+                    <input
+                      type="file"
+                      multiple
+                      style={{ display: "none" }}
+                      webkitdirectory=""
+                      onChange={(e) =>
+                        setUploadFiles(Array.from(e.target.files || []))
+                      }
+                      disabled={chargement}
+                    />
+                  </label>
+                  <label
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--bordure)",
+                      background: "var(--fond)",
+                      color: "var(--texte)",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Choisir un .zip
+                    <input
+                      type="file"
+                      accept=".zip"
+                      style={{ display: "none" }}
+                      onChange={(e) =>
+                        setUploadFiles(Array.from(e.target.files || []))
+                      }
+                      disabled={chargement}
+                    />
+                  </label>
+                </div>
+                <small style={{ color: "var(--texte-secondaire)" }}>
+                  Anti-ZipSlip, anti-symlinks et anti-ZipBomb actifs (max 50 fichiers / 5 Mo).
+                </small>
+                {uploadFiles.length > 0 && (
+                  <small style={{ color: "#4ade80", fontWeight: 600 }}>
+                    {uploadFiles.length} fichier(s) prêt(s) à être envoyé(s).
+                  </small>
+                )}
+              </div>
             )}
 
             <button
@@ -1066,6 +1201,15 @@ function App() {
           element={
             <Layout>
               <TuteurIAPage />
+            </Layout>
+          }
+        />
+
+        <Route
+          path="/audit-projet"
+          element={
+            <Layout>
+              <AuditProjetPage />
             </Layout>
           }
         />
