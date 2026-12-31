@@ -1,0 +1,12 @@
+# Image sandbox CodeCheck Rust (rustc edition 2021, 100% natif sans dependance externe)
+FROM rust:1.83-slim
+
+RUN useradd -m -u 1000 runner \
+    && mkdir -p /opt/codecheck
+
+COPY probe_rust.rs /opt/codecheck/probe_rust.rs
+RUN rustc --edition 2021 -O /opt/codecheck/probe_rust.rs -o /opt/codecheck/cc_rust_probe \
+    && chmod 555 /opt/codecheck/probe_rust.rs /opt/codecheck/cc_rust_probe
+
+WORKDIR /workspace
+USER 1000:1000

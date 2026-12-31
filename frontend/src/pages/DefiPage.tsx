@@ -485,7 +485,17 @@ function DefiPage() {
                 </div>
 
                 <span>{fichierCible}</span>
-                <span>Python</span>
+                <span>
+                  {(() => {
+                    const lang = (challenge?.language || "").toLowerCase();
+                    if (lang === "javascript" || fichierCible.endsWith(".js") || fichierCible.endsWith(".mjs")) return "JavaScript / Node.js";
+                    if (lang === "java" || fichierCible.endsWith(".java")) return "Java";
+                    if (lang === "php" || fichierCible.endsWith(".php")) return "PHP";
+                    if (lang === "dart" || fichierCible.endsWith(".dart")) return "Dart";
+                    if (lang === "rust" || fichierCible.endsWith(".rs")) return "Rust";
+                    return "Python";
+                  })()}
+                </span>
               </div>
 
               <label htmlFor="code-solution">{t.votreSolution}</label>

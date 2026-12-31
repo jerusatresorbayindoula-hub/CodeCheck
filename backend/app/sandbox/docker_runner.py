@@ -22,8 +22,13 @@ SYNTAX_ERROR_RE = re.compile(r"SyntaxError:\s*(.+)")
 _RELPATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def normalize_safe_relpath(filename: str, *, require_py: bool = True) -> str:
-    """Valide un chemin relatif sur dans le depot (ex: 'stats.py' ou 'src/panier.py').
+def normalize_safe_relpath(
+    filename: str,
+    *,
+    require_py: bool = True,
+    allowed_extensions: tuple[str, ...] | set[str] | None = None,
+) -> str:
+    """Valide un chemin relatif sur dans le depot (ex: 'stats.py', 'src/stats.js', 'Stats.java').
     Bloque strictement '..', chemins absolus, lecteurs Windows, backslashes malveillants et noms vides.
     """
     raw = (filename or "").strip().replace("\\", "/")
@@ -37,7 +42,13 @@ def normalize_safe_relpath(filename: str, *, require_py: bool = True) -> str:
         raise ValueError(f"Nom de fichier cible invalide : {filename}")
 
     normalized = "/".join(parts)
-    if require_py and not normalized.endswith(".py"):
+    if allowed_extensions is not None:
+        exts = tuple(e.lower() for e in allowed_extensions)
+        if not normalized.lower().endswith(exts):
+            raise ValueError(
+                f"Extension de fichier cible non autorisée pour ce langage : {filename} (attendu : {', '.join(exts)})."
+            )
+    elif require_py and not normalized.endswith(".py"):
         raise ValueError(f"Nom de fichier cible invalide : {filename}")
     return normalized
 
@@ -51,6 +62,7 @@ def materialize_workspace_files(
     files_snapshot_json: str | None = None,
     override_relpath: str | None = None,
     override_content: str | None = None,
+    allowed_override_extensions: tuple[str, ...] | set[str] | None = None,
 ) -> None:
     """Reconstruit l'arborescence complete du depot etudiant dans tmp_dir (multi-dossiers/multi-fichiers).
     Permissions 0755/0644 pour que Docker --user 1000:1000 puisse tout lire sous Linux/WSL2.
@@ -98,7 +110,11 @@ def materialize_workspace_files(
             pass
 
     if override_relpath is not None and override_content is not None:
-        safe_override = normalize_safe_relpath(override_relpath, require_py=True)
+        safe_override = normalize_safe_relpath(
+            override_relpath,
+            require_py=(allowed_override_extensions is None),
+            allowed_extensions=allowed_override_extensions,
+        )
         dest = (tmp_root / safe_override).resolve()
         if not dest.is_relative_to(tmp_root):
             raise ValueError(f"Chemin cible hors workspace : {override_relpath}")

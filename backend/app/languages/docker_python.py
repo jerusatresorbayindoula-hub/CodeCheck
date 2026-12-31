@@ -6,6 +6,7 @@ from app.sandbox.repo_fetcher import RepoFetcher
 
 # Vrai adapteur Python : clone sur l'hote via RepoFetcher et execute tout dans Docker (--network none)
 class PythonDockerAdapter:
+    language = "python"
     supports_server_side_cases = True
 
     def __init__(

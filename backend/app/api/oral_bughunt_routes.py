@@ -178,7 +178,9 @@ def start_bug_hunt(
             else None
         )
         public_cases = _parse_json_list(getattr(assignment, "public_test_cases_json", None))
-        agent = BugHuntAgent(get_language_adapter(docker_image=target_image))
+        agent = BugHuntAgent(
+            get_language_adapter(docker_image=target_image, language=assignment.language or "python")
+        )
         try:
             hunt_data, trace = agent.generate_bug_hunt(
                 source_code=source_code,
@@ -268,7 +270,9 @@ def submit_bug_hunt(
             if (assignment.image_status == "ready" and assignment.docker_image)
             else None
         )
-        agent = BugHuntAgent(get_language_adapter(docker_image=target_image))
+        agent = BugHuntAgent(
+            get_language_adapter(docker_image=target_image, language=assignment.language or "python")
+        )
         eval_res, trace = agent.evaluate_fix(
             buggy_code=hunt_data["buggy_code"],
             repaired_code=payload.code,

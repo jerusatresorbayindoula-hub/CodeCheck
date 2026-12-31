@@ -10,8 +10,10 @@ from app.agents.orchestrator_agent import (
 from app.db.database import SessionLocal
 from app.db.models import Assignment, Submission
 from app.languages.base import LanguageAdapter
+from app.languages.docker_multilang import DOCKER_ADAPTER_BY_LANGUAGE, MockMultiLangAdapter
 from app.languages.docker_python import PythonDockerAdapter
 from app.languages.mock_python import MockPythonAdapter
+from app.languages.registry import get_default_docker_image, normalize_language
 from app.llm.base import LLMClient
 from app.llm.fallback import FallbackLLMClient
 from app.llm.gemini import GeminiLLMClient
@@ -29,12 +31,21 @@ __all__ = [
 ]
 
 
-def get_language_adapter(docker_image: str | None = None) -> LanguageAdapter:
+def get_language_adapter(
+    docker_image: str | None = None,
+    language: str = "python",
+) -> LanguageAdapter:
+    lang = normalize_language(language)
     mode = os.getenv("LANGUAGE_ADAPTER", config.LANGUAGE_ADAPTER).strip().lower()
     if mode == "docker":
-        image = docker_image or config.SANDBOX_DOCKER_IMAGE
-        return PythonDockerAdapter(runner=DockerSandboxRunner(image=image))
-    return MockPythonAdapter()
+        image = docker_image or get_default_docker_image(lang)
+        if lang == "python":
+            return PythonDockerAdapter(runner=DockerSandboxRunner(image=image))
+        adapter_cls = DOCKER_ADAPTER_BY_LANGUAGE[lang]
+        return adapter_cls(image=image)
+    if lang == "python":
+        return MockPythonAdapter()
+    return MockMultiLangAdapter(language=lang)
 
 
 def get_llm_client() -> LLMClient:
@@ -56,14 +67,17 @@ def get_llm_client() -> LLMClient:
 # Pipeline execute en arriere-plan (BackgroundTasks) via le systeme multi-agent
 def process_submission_pipeline(submission_id: str, session_factory=SessionLocal) -> None:
     target_image: str | None = None
+    target_language = "python"
     with session_factory() as db:
         sub = db.get(Submission, submission_id)
         if sub:
             assignment = db.get(Assignment, sub.assignment_id)
-            if assignment and assignment.image_status == "ready" and assignment.docker_image:
-                target_image = assignment.docker_image
+            if assignment:
+                target_language = assignment.language or "python"
+                if assignment.image_status == "ready" and assignment.docker_image:
+                    target_image = assignment.docker_image
 
-    adapter = get_language_adapter(docker_image=target_image)
+    adapter = get_language_adapter(docker_image=target_image, language=target_language)
     llm = get_llm_client()
     orchestrator = OrchestratorAgent(adapter=adapter, llm=llm)
     orchestrator.run_submission_pipeline(submission_id, session_factory=session_factory)
