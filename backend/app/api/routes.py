@@ -191,6 +191,11 @@ def create_assignment(
     db: Session = Depends(get_db),
 ):
     tp_id = (payload.id or _slugify_tp_id(payload.title)).strip()
+    if payload.id is not None and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,49}$", tp_id):
+        raise HTTPException(
+            status_code=400,
+            detail="Identifiant de TP invalide : utilisez uniquement lettres, chiffres, tirets ou points (2 à 50 caractères).",
+        )
     if db.get(Assignment, tp_id):
         raise HTTPException(status_code=409, detail=f"Un TP avec l'identifiant `{tp_id}` existe déjà.")
 
@@ -331,6 +336,11 @@ def create_submission(
     assignment = db.get(Assignment, payload.assignment_id)
     if not assignment:
         raise HTTPException(status_code=404, detail=f"TP introuvable : {payload.assignment_id}")
+    if current_user.role == "teacher" and assignment.teacher_id and assignment.teacher_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Vous ne pouvez soumettre ou tester que sur vos propres TP.",
+        )
 
     if assignment.image_status == "building":
         raise HTTPException(
@@ -384,6 +394,11 @@ async def create_submission_upload(
     assignment = db.get(Assignment, assignment_id)
     if not assignment:
         raise HTTPException(status_code=404, detail=f"TP introuvable : {assignment_id}")
+    if current_user.role == "teacher" and assignment.teacher_id and assignment.teacher_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Vous ne pouvez soumettre ou tester que sur vos propres TP.",
+        )
 
     if assignment.image_status == "building":
         raise HTTPException(

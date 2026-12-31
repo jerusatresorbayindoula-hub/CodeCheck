@@ -60,9 +60,10 @@ _NON_VERIFIABLE_HINTS = (
     "figma",
 )
 
-# Ex: moyenne([10, 14]) == 12  ou  calculer_ttc(100, 0.2) -> 120.0
+# Ex: moyenne([10, 14]) == 12  ou  calculer_ttc(100, 0.2) -> 120.0  ou  f(1) == 2 et f(5) == 10
 _INLINE_SPEC_CALL_RE = re.compile(
-    r"([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]{0,160})\)\s*(?:==|->|=>|doit retourner|retourne|renvoie|vaut|=)\s*([^\n;,]+)",
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]{0,160})\)\s*(?:==|->|=>|doit retourner|retourne|renvoie|vaut|=)\s*"
+    r"(\[[^\]\n]*\]|\{[^\}\n]*\}|\([^)\n]*\)|'[^'\n]*'|\"[^\"\n]*\"|-?\d+(?:\.\d+)?|\b(?:True|False|None|ValueError|TypeError|ZeroDivisionError|KeyError|IndexError|RuntimeError)\b)",
     re.IGNORECASE,
 )
 
@@ -514,6 +515,10 @@ class SpecAuditAgent:
                             grp["requirements"].append(req_id)
 
                 status = "verifiee" if passed_req == len(cases) else "en_echec"
+                first_failure_diag = next(
+                    (e["diagnosis_fr"] for e in execs_req if not e.get("passed") and e.get("diagnosis_fr")),
+                    "Test en échec.",
+                )
                 req_results.append(
                     {
                         "id": req_id,
@@ -522,7 +527,7 @@ class SpecAuditAgent:
                         "reason_fr": (
                             f"{passed_req}/{len(cases)} test(s) vérifié(s) en sandbox."
                             if status == "verifiee"
-                            else f"{len(cases) - passed_req}/{len(cases)} test(s) en échec : {execs_req[0]['diagnosis_fr']}"
+                            else f"{len(cases) - passed_req}/{len(cases)} test(s) en échec : {first_failure_diag}"
                         ),
                         "tests_passed": passed_req,
                         "tests_total": len(cases),

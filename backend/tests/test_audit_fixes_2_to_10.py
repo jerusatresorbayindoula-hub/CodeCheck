@@ -451,3 +451,111 @@ def test_pass3_docker_run_probe_handles_forged_marker_and_malformed_json(tmp_pat
     assert res_trunc["exception"] == "SandboxError"
 
 
+def test_pass4_multi_zip_upload_enforces_global_file_limit():
+    """Plusieurs petits .zip combines ne peuvent plus contourner la limite globale de 50 fichiers."""
+    import io
+    import zipfile
+
+    import pytest
+    from app.sandbox.upload_handler import UploadSecurityError, collect_safe_uploaded_files
+
+    def _make_zip(prefix: str, count: int) -> bytes:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for i in range(count):
+                zf.writestr(f"{prefix}_{i}.py", "x = 1\n")
+        return buf.getvalue()
+
+    with pytest.raises(UploadSecurityError, match="Trop de fichiers"):
+        collect_safe_uploaded_files(
+            [("a.zip", _make_zip("a", 30)), ("b.zip", _make_zip("b", 30))]
+        )
+
+
+def test_pass4_teacher_cannot_submit_to_another_teachers_tp_and_invalid_tp_id_rejected():
+    """Un prof B ne peut pas soumettre sur le TP du prof A (403) et un ID de TP malforme est rejete (400)."""
+    import uuid
+
+    with TestClient(app) as client:
+        suffix = uuid.uuid4().hex[:6]
+        r_reg = client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "Prof B Submit",
+                "email": f"profb-sub-{suffix}@isi.sn",
+                "password": "Password123!",
+                "invite_code": config.TEACHER_INVITE_CODE,
+                "class_code": f"PB-{suffix.upper()}",
+            },
+        )
+        assert r_reg.status_code == 200
+        prof_b = {"Authorization": f"Bearer {r_reg.json()['access_token']}"}
+
+        # 1. Prof B bloque sur TP1 (appartient a prof@isi.sn)
+        r_sub = client.post(
+            "/api/submissions",
+            headers=prof_b,
+            json={"assignment_id": "tp1", "student_name": "Fake", "repo_url": "local://bon"},
+        )
+        assert r_sub.status_code == 403
+
+        r_up = client.post(
+            "/api/submissions/upload",
+            headers=prof_b,
+            data={"assignment_id": "tp1", "student_name": "Fake"},
+            files=[("files", ("stats.py", b"def moyenne(x): return 1\n", "text/x-python"))],
+        )
+        assert r_up.status_code == 403
+
+        # 2. ID personnalise invalide -> 400
+        r_bad_id = client.post(
+            "/api/assignments",
+            headers=prof_b,
+            json={
+                "id": "../bad/id",
+                "class_code": f"PB-{suffix.upper()}",
+                "title": "TP Mauvais ID",
+                "challenge_target_file": "stats.py",
+            },
+        )
+        assert r_bad_id.status_code == 400
+
+
+def test_pass4_sandbox_agent_cleans_upload_temp_dir_even_under_mock():
+    """SandboxTestAgent.cleanup supprime le dossier temporaire upload:// meme sous MockPythonAdapter."""
+    import json
+
+    from app.agents.sandbox_agent import SandboxTestAgent
+
+    agent = SandboxTestAgent(MockPythonAdapter())
+    preloaded = json.dumps([{"path": "stats.py", "content": "def moyenne(x): return sum(x)/len(x)\n"}])
+    repo_dir, _files, _snap, _target, _trace = agent.checkout_and_capture(
+        "upload://test.zip",
+        "stats.py",
+        preloaded_files_json=preloaded,
+    )
+    temp_parent = repo_dir.parent
+    assert temp_parent.exists()
+    agent.cleanup(repo_dir)
+    assert not temp_parent.exists()
+
+
+def test_pass4_spec_audit_picks_first_failed_diagnosis_when_first_test_passes():
+    """Si le 1er test d'une exigence passe et le 2e echoue, reason_fr affiche le diagnostic du 2e test."""
+    spec_agent = SpecAuditAgent(MockPythonAdapter())
+    files = [
+        {
+            "path": "calc.py",
+            "content": "def doubler(x):\n    return 2 if x == 1 else 999\n",
+        }
+    ]
+    specs = "EX-01 : doubler(1) == 2 et doubler(5) == 10"
+    report, _ = spec_agent.audit_project(files=files, specs_text=specs)
+    req = report["requirements"][0]
+    assert req["status"] == "en_echec"
+    assert req["tests_passed"] == 1
+    assert req["tests_total"] == 2
+    assert "999" in req["reason_fr"]
+
+
+
