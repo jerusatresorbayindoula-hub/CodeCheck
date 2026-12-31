@@ -139,6 +139,7 @@ class AnswersSubmittedResponse(BaseModel):
 class ChallengeResponse(BaseModel):
     prompt: str
     target_file: str
+    language: str = "python"
     starter_code: str
     time_limit_seconds: int = 60
     remaining_seconds: int = 60

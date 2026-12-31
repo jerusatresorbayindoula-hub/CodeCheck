@@ -15,17 +15,35 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from app.analysis.multilang_analyzer import analyze_source
 from app.languages.base import LanguageAdapter
+from app.languages.registry import allowed_extensions_for_language, normalize_language
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
-_SKIP_SCAN_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "tests", "test", "tests_publics", "tests_caches"}
+_SKIP_SCAN_DIRS = {
+    ".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv",
+    "target", ".dart_tool", "vendor", "tests", "test", "tests_publics", "tests_caches",
+}
 _INFRA_EXCEPTIONS = frozenset(
     {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs", "FileNotFoundError"}
 )
 
 
-def build_function_file_map(repo_dir: Path) -> dict[str, str]:
-    """Scanne tous les fichiers .py non-tests du depot (tous sous-dossiers) via AST
+def _is_test_source_filename(lname: str) -> bool:
+    return (
+        lname.startswith("test_")
+        or lname.endswith("_test.py")
+        or lname.endswith(".test.js")
+        or lname.endswith(".test.mjs")
+        or lname.endswith(".spec.js")
+        or lname.endswith("test.java")
+        or lname.endswith("test.php")
+        or lname.endswith("_test.dart")
+    )
+
+
+def build_function_file_map(repo_dir: Path, language: str = "python") -> dict[str, str]:
+    """Scanne tous les fichiers source non-tests du depot (tous sous-dossiers)
     et retourne {nom_fonction: chemin_relatif_posix}.
     Ignore strictement les liens symboliques.
     """
@@ -33,13 +51,18 @@ def build_function_file_map(repo_dir: Path) -> dict[str, str]:
     if not repo_dir.exists() or not repo_dir.is_dir():
         return fn_map
 
+    lang = normalize_language(language)
+    exts = allowed_extensions_for_language(lang)
     repo_root = repo_dir.resolve()
-    for path in sorted(repo_dir.rglob("*.py")):
+    candidates: list[Path] = []
+    for ext in exts:
+        candidates.extend(repo_dir.rglob(f"*{ext}"))
+
+    for path in sorted(set(candidates)):
         rel_parts = path.relative_to(repo_dir).parts
         if any(part in _SKIP_SCAN_DIRS for part in rel_parts):
             continue
-        lname = path.name.lower()
-        if lname.startswith("test_") or lname.endswith("_test.py"):
+        if _is_test_source_filename(path.name.lower()):
             continue
         if path.is_symlink():
             continue
@@ -50,12 +73,11 @@ def build_function_file_map(repo_dir: Path) -> dict[str, str]:
             if not resolved.is_relative_to(repo_root):
                 continue
             source = resolved.read_text(encoding="utf-8", errors="ignore")
-            tree = ast.parse(source)
             rel = path.relative_to(repo_dir).as_posix()
-            for node in tree.body:
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if node.name not in fn_map:
-                        fn_map[node.name] = rel
+            for fn in analyze_source(source, rel, language=lang):
+                fn_name = fn.get("name")
+                if fn_name and fn_name not in fn_map:
+                    fn_map[fn_name] = rel
         except (OSError, SyntaxError):
             continue
     return fn_map
@@ -65,23 +87,26 @@ def resolve_target_file_in_repo(
     repo_dir: Path,
     configured_target: str | None,
     cases: list[dict] | None = None,
+    language: str = "python",
 ) -> str | None:
-    """Resout le fichier Python principal a analyser :
+    """Resout le fichier principal a analyser (mono ou multi-langages) :
     - Si un fichier explicite existe dans le depot, on le garde.
     - Sinon (mode 'auto' ou fichier deplace dans un sous-dossier), on detecte automatiquement
-      le fichier .py qui definit le plus de fonctions demandees dans `cases` (ou le 1er module avec `def`).
+      le fichier qui definit le plus de fonctions demandees dans `cases` (ou le 1er module analysable).
     """
+    lang = normalize_language(language)
+    exts = allowed_extensions_for_language(lang)
     raw = (configured_target or "").strip()
     if raw and raw.lower() != "auto":
         try:
-            safe_rel = normalize_safe_relpath(raw, require_py=True)
+            safe_rel = normalize_safe_relpath(raw, require_py=False, allowed_extensions=exts)
             candidate = repo_dir / safe_rel
             if candidate.exists() and not candidate.is_symlink():
                 return safe_rel
         except ValueError:
             pass
 
-    fn_map = build_function_file_map(repo_dir)
+    fn_map = build_function_file_map(repo_dir, language=lang)
     if not fn_map:
         return None
 
@@ -95,7 +120,6 @@ def resolve_target_file_in_repo(
         if votes:
             return max(votes.items(), key=lambda kv: (kv[1], -len(kv[0])))[0]
 
-    # Repli : premier fichier Python contenant au moins une fonction
     return next(iter(fn_map.values()), None)
 
 
@@ -184,7 +208,8 @@ def evaluate_cases_server_side(
     timeouts = 0
     test_errors: list[dict] = []
     case_results: list[dict] = []
-    fn_file_map = build_function_file_map(repo_dir)
+    adapter_lang = normalize_language(getattr(adapter, "language", "python"))
+    fn_file_map = build_function_file_map(repo_dir, language=adapter_lang)
     auto_mode = not target_file or target_file.strip().lower() == "auto"
 
     for idx, case in enumerate(cases, start=1):
@@ -208,9 +233,8 @@ def evaluate_cases_server_side(
             if fn_file_map[func_name] != target_norm:
                 try:
                     t_src = (repo_dir / target_norm).read_text(encoding="utf-8", errors="ignore")
-                    t_tree = ast.parse(t_src)
                     defined_in_target = {
-                        n.name for n in t_tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        fn["name"] for fn in analyze_source(t_src, target_norm, language=adapter_lang)
                     }
                     if func_name not in defined_in_target:
                         effective_target = fn_file_map[func_name]
@@ -343,7 +367,9 @@ def evaluate_hidden_cases_server_side(
     """Evalue le code modifie du defi via run_probe + comparaison serveur (ZERO fuite de logs).
     Reconstruit toute l'arborescence multi-dossiers du depot avant d'ecraser le fichier modifie.
     """
-    safe_rel = normalize_safe_relpath(target_file, require_py=True)
+    adapter_lang = normalize_language(getattr(adapter, "language", "python"))
+    exts = allowed_extensions_for_language(adapter_lang)
+    safe_rel = normalize_safe_relpath(target_file, require_py=False, allowed_extensions=exts)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_chal_cases_"))
     try:
@@ -352,6 +378,7 @@ def evaluate_hidden_cases_server_side(
             files_snapshot_json=files_snapshot_json,
             override_relpath=safe_rel,
             override_content=modified_code,
+            allowed_override_extensions=exts,
         )
 
         result = evaluate_cases_server_side(adapter, tmp_dir, safe_rel, hidden_cases)

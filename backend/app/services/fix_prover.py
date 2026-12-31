@@ -268,7 +268,8 @@ def prove_submission_fix(
         if (assignment.image_status == "ready" and assignment.docker_image)
         else None
     )
-    adapter = get_language_adapter(docker_image=target_image)
+    tp_lang = assignment.language or "python"
+    adapter = get_language_adapter(docker_image=target_image, language=tp_lang)
 
     t0 = time.perf_counter()
     tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_fixproof_"))
@@ -278,7 +279,7 @@ def prove_submission_fix(
             tmp_dir,
             files_snapshot_json=json.dumps(merged_snapshot_list, ensure_ascii=False),
         )
-        effective_target = resolve_target_file_in_repo(tmp_dir, target_file, public_cases) or target_file
+        effective_target = resolve_target_file_in_repo(tmp_dir, target_file, public_cases, language=tp_lang) or target_file
         after_passed, after_total = _run_public_cases_on_dir(
             adapter,
             tmp_dir,

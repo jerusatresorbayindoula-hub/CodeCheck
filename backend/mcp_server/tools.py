@@ -264,6 +264,7 @@ def tool_create_tp_with_sandbox(
     *,
     title: str,
     class_code: str,
+    language: str = "python",
     description: str = "",
     instructions: str = "",
     challenge_prompt: str = "",
@@ -273,10 +274,17 @@ def tool_create_tp_with_sandbox(
     hidden_test_cases: list[dict] | None = None,
     auth_token: str | None = None,
 ) -> dict[str, Any]:
+    from app.languages.registry import (
+        allowed_extensions_for_language,
+        get_default_docker_image,
+        normalize_language,
+    )
+
     with SessionLocal() as db:
         teacher = _require_teacher_user(db, auth_token)
+        norm_lang = normalize_language(language)
         try:
-            validated_deps = validate_dependencies(dependencies or [])
+            validated_deps = validate_dependencies(dependencies or [], language=norm_lang)
         except DependencyValidationError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -313,11 +321,16 @@ def tool_create_tp_with_sandbox(
 
         safe_target = (challenge_target_file or "auto").strip()
         if safe_target.lower() != "auto":
-            safe_target = normalize_safe_relpath(safe_target, require_py=True)
+            safe_target = normalize_safe_relpath(
+                safe_target,
+                require_py=False,
+                allowed_extensions=allowed_extensions_for_language(norm_lang),
+            )
             if len(safe_target) > 120:
                 raise ValueError("Chemin du fichier cible trop long (max 120 caractères).")
 
         has_deps = len(validated_deps) > 0
+        base_lang_image = get_default_docker_image(norm_lang)
         default_tp_dir = ASSIGNMENTS_DIR / "tp1"
         assignment = Assignment(
             id=tp_id,
@@ -328,7 +341,7 @@ def tool_create_tp_with_sandbox(
             title=title_clean,
             description=description.strip() or title_clean,
             instructions=instructions.strip() or description.strip(),
-            language="python",
+            language=norm_lang,
             public_tests_path=str((default_tp_dir / "tests_publics").resolve()),
             hidden_tests_path=str((default_tp_dir / "tests_caches").resolve()),
             challenge_prompt=challenge_prompt.strip() or instructions.strip() or "Modifiez la fonction principale.",
@@ -336,9 +349,13 @@ def tool_create_tp_with_sandbox(
             public_test_cases_json=json.dumps(validated_pub, ensure_ascii=False),
             hidden_test_cases_json=json.dumps(validated_hid, ensure_ascii=False),
             dependencies_json=json.dumps(validated_deps, ensure_ascii=False),
-            docker_image=make_tp_image_tag(tp_id) if has_deps else SANDBOX_DOCKER_IMAGE,
+            docker_image=make_tp_image_tag(tp_id) if has_deps else base_lang_image,
             image_status="ready" if not has_deps else "building",
-            image_build_log="Image sandbox prête." if not has_deps else f"Dépendances enregistrées : {', '.join(validated_deps)}",
+            image_build_log=(
+                f"Image sandbox prête (`{base_lang_image}`)."
+                if not has_deps
+                else f"Dépendances enregistrées : {', '.join(validated_deps)}"
+            ),
         )
         db.add(assignment)
         try:
@@ -351,12 +368,14 @@ def tool_create_tp_with_sandbox(
             threading.Thread(
                 target=build_assignment_image,
                 args=(assignment.id, validated_deps),
+                kwargs={"language": norm_lang},
                 daemon=False,
             ).start()
 
         return {
             "assignment_id": assignment.id,
             "title": assignment.title,
+            "language": assignment.language,
             "class_code": assignment.class_code,
             "challenge_target_file": assignment.challenge_target_file,
             "dependencies": validated_deps,
@@ -560,6 +579,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "title": {"type": "string"},
                 "class_code": {"type": "string"},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "javascript", "java", "php", "dart", "rust"],
+                    "default": "python",
+                },
                 "description": {"type": "string"},
                 "instructions": {"type": "string"},
                 "challenge_prompt": {"type": "string"},

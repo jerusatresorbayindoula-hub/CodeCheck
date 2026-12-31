@@ -234,8 +234,21 @@ def create_assignment(
     if db.get(Assignment, tp_id):
         raise HTTPException(status_code=409, detail=f"Un TP avec l'identifiant `{tp_id}` existe déjà.")
 
+    from app.languages.registry import (
+        allowed_extensions_for_language,
+        get_default_docker_image,
+        get_language_spec,
+        normalize_language,
+    )
+
     try:
-        validated_deps = validate_dependencies(payload.dependencies)
+        norm_language = normalize_language(payload.language)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    lang_spec = get_language_spec(norm_language)
+    try:
+        validated_deps = validate_dependencies(payload.dependencies, language=norm_language)
     except DependencyValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -244,14 +257,21 @@ def create_assignment(
         safe_target_file = "auto"
     else:
         try:
-            safe_target_file = normalize_safe_relpath(raw_target, require_py=True)
+            safe_target_file = normalize_safe_relpath(
+                raw_target,
+                require_py=False,
+                allowed_extensions=allowed_extensions_for_language(norm_language),
+            )
         except ValueError as exc:
             raise HTTPException(
                 status_code=400,
-                detail=f"Chemin du fichier cible invalide (`{raw_target}`). Laissez vide (auto) ou saisissez ex. `stats.py` / `src/panier.py`.",
+                detail=(
+                    f"Chemin du fichier cible invalide (`{raw_target}`) pour {lang_spec.label}. "
+                    f"Laissez vide (auto) ou saisissez ex. `{lang_spec.default_target_file}`."
+                ),
             ) from exc
 
-    if safe_target_file != "stats.py" and len(payload.public_test_cases) == 0:
+    if (norm_language != "python" or safe_target_file != "stats.py") and len(payload.public_test_cases) == 0:
         raise HTTPException(
             status_code=400,
             detail=(
@@ -278,12 +298,13 @@ def create_assignment(
         )
 
     has_custom_deps = len(validated_deps) > 0
-    docker_image = make_tp_image_tag(tp_id) if has_custom_deps else SANDBOX_DOCKER_IMAGE
+    base_lang_image = get_default_docker_image(norm_language)
+    docker_image = make_tp_image_tag(tp_id) if has_custom_deps else base_lang_image
     image_status = "building" if has_custom_deps else "ready"
     image_build_log = (
         f"Construction de l'image Docker en cours ({', '.join(validated_deps)})..."
         if has_custom_deps
-        else "Image sandbox standard prête."
+        else f"Image sandbox {lang_spec.label} standard prête (`{base_lang_image}`)."
     )
 
     # Reutilise par defaut le dossier de tests Python tp1 pour que le nouveau TP soit testable immediatement
@@ -297,7 +318,7 @@ def create_assignment(
         title=payload.title.strip(),
         description=payload.description.strip(),
         instructions=payload.instructions.strip(),
-        language=payload.language.strip().lower() or "python",
+        language=norm_language,
         public_tests_path=str((default_tp_dir / "tests_publics").resolve()),
         hidden_tests_path=str((default_tp_dir / "tests_caches").resolve()),
         challenge_prompt=(
@@ -330,7 +351,7 @@ def create_assignment(
     db.refresh(assignment)
 
     if has_custom_deps:
-        background_tasks.add_task(build_assignment_image, tp_id, validated_deps)
+        background_tasks.add_task(build_assignment_image, tp_id, validated_deps, language=norm_language)
 
     return _serialize_assignment(assignment, include_build_log=True)
 
@@ -354,11 +375,14 @@ def rebuild_assignment_image(
             detail="Une construction d'image Docker est déjà en cours pour ce TP.",
         )
 
+    from app.languages.registry import get_default_docker_image
+
     deps = _parse_json_list(assignment.dependencies_json)
+    tp_lang = assignment.language or "python"
     if not deps:
-        assignment.docker_image = SANDBOX_DOCKER_IMAGE
+        assignment.docker_image = get_default_docker_image(tp_lang)
         assignment.image_status = "ready"
-        assignment.image_build_log = "Image sandbox standard prête."
+        assignment.image_build_log = f"Image sandbox standard prête (`{assignment.docker_image}`)."
         db.commit()
         db.refresh(assignment)
         return _serialize_assignment(assignment, include_build_log=True)
@@ -368,7 +392,7 @@ def rebuild_assignment_image(
     assignment.image_build_log = f"Reconstruction de l'image Docker en cours ({', '.join(deps)})..."
     db.commit()
     db.refresh(assignment)
-    background_tasks.add_task(build_assignment_image, assignment.id, deps)
+    background_tasks.add_task(build_assignment_image, assignment.id, deps, language=tp_lang)
     return _serialize_assignment(assignment, include_build_log=True)
 
 
@@ -891,6 +915,7 @@ def get_challenge(
     return ChallengeResponse(
         prompt=assignment.challenge_prompt,
         target_file=effective_target,
+        language=assignment.language or "python",
         starter_code=starter_code,
         time_limit_seconds=CHALLENGE_TIME_LIMIT_SECONDS,
         remaining_seconds=remaining,
@@ -960,7 +985,9 @@ def submit_challenge(
         )
         effective_target = _effective_target_file(sub, assignment)
         hidden_cases = _parse_json_list(getattr(assignment, "hidden_test_cases_json", None))
-        challenge_agent = ChallengeEvaluatorAgent(get_language_adapter(docker_image=target_image))
+        challenge_agent = ChallengeEvaluatorAgent(
+            get_language_adapter(docker_image=target_image, language=assignment.language or "python")
+        )
         res, trace = challenge_agent.evaluate(
             modified_code=payload.code,
             target_file=effective_target,
@@ -1147,7 +1174,7 @@ def start_examiner(
             else None
         )
         examiner = ExaminerAgent(
-            adapter=get_language_adapter(docker_image=target_image),
+            adapter=get_language_adapter(docker_image=target_image, language=assignment.language or "python"),
             llm=get_llm_client(),
         )
         state = examiner.advance_until_question_or_done(db, sub, assignment)
@@ -1203,7 +1230,7 @@ def submit_examiner_answer(
             else None
         )
         examiner = ExaminerAgent(
-            adapter=get_language_adapter(docker_image=target_image),
+            adapter=get_language_adapter(docker_image=target_image, language=assignment.language or "python"),
             llm=get_llm_client(),
         )
         state = examiner.submit_answer(

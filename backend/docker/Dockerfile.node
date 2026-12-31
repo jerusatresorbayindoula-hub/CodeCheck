@@ -1,0 +1,16 @@
+# Image sandbox CodeCheck Node.js / JavaScript (ultra-rapide ~50 ms + AST Acorn)
+FROM node:20-alpine
+
+# Utilisateur non-root UID 1000 (sur Alpine, l'utilisateur `node` a deja l'UID 1000)
+RUN mkdir -p /opt/codecheck \
+    && cd /opt/codecheck \
+    && npm init -y >/dev/null 2>&1 \
+    && npm install --no-audit --no-fund acorn@8.14.0 >/dev/null 2>&1
+
+ENV NODE_PATH=/opt/codecheck/node_modules
+
+COPY probe.mjs /opt/codecheck/probe.mjs
+RUN chmod 555 /opt/codecheck/probe.mjs
+
+WORKDIR /workspace
+USER 1000:1000

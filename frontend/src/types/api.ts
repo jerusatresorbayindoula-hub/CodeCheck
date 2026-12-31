@@ -151,9 +151,24 @@ export interface AnswersSubmittedResponse {
   total: number;
 }
 
+export interface SupportedLanguageInfo {
+  id: string;
+  label: string;
+  extensions: string[];
+  default_target_file: string;
+  docker_image: string;
+  dockerfile: string;
+  monaco_language: string;
+  package_manager: string | null;
+  supports_dynamic_deps: boolean;
+  example_exception: string;
+  suggested_dependencies: string[];
+}
+
 export interface ChallengeResponse {
   prompt: string;
   target_file: string;
+  language?: string;
   starter_code: string;
   time_limit_seconds?: number;
   remaining_seconds?: number;

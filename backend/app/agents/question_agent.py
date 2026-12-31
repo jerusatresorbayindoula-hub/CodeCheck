@@ -2,18 +2,25 @@ import time
 from pathlib import Path
 
 from app.agents.base import AgentStepTrace
-from app.analysis.ast_analyzer import analyze_python_source
+from app.analysis.multilang_analyzer import analyze_source
 from app.languages.base import LanguageAdapter
+from app.languages.registry import allowed_extensions_for_language, normalize_language
 from app.llm.base import LLMClient
 from app.questions.generator import generate_qlc_questions
 
 
-def _is_test_py_path(rel_path: str) -> bool:
+def _is_test_source_path(rel_path: str) -> bool:
     name = Path(rel_path).name.lower()
     parts = [p.lower() for p in Path(rel_path).parts]
     return (
         name.startswith("test_")
         or name.endswith("_test.py")
+        or name.endswith(".test.js")
+        or name.endswith(".test.mjs")
+        or name.endswith(".spec.js")
+        or name.endswith("test.java")
+        or name.endswith("test.php")
+        or name.endswith("_test.dart")
         or any(p in {"tests", "test", "tests_publics", "tests_caches"} for p in parts)
     )
 
@@ -22,8 +29,11 @@ def analyze_repo_python_files(
     target_file: str,
     target_source: str,
     repo_files: list[dict] | None = None,
+    language: str = "python",
 ) -> tuple[list[dict], dict[str, str]]:
-    """Analyse l'AST du fichier cible ET des autres modules .py du depot (multi-dossiers/multi-fichiers)."""
+    """Analyse statiquement le fichier cible ET les autres modules du depot (Python, JS, Java, PHP, Dart, Rust)."""
+    lang = normalize_language(language)
+    exts = allowed_extensions_for_language(lang)
     sources_by_file: dict[str, str] = {}
     functions: list[dict] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -31,7 +41,7 @@ def analyze_repo_python_files(
     norm_target = target_file.replace("\\", "/").lstrip("./")
     if target_source:
         sources_by_file[norm_target] = target_source
-        for fn in analyze_python_source(target_source, norm_target):
+        for fn in analyze_source(target_source, norm_target, language=lang):
             key = (fn["file"], fn["name"])
             if key not in seen_keys:
                 seen_keys.add(key)
@@ -42,11 +52,11 @@ def analyze_repo_python_files(
             continue
         rel = str(entry.get("path") or "").replace("\\", "/").lstrip("./")
         content = str(entry.get("content") or "")
-        if not rel.endswith(".py") or rel == norm_target or _is_test_py_path(rel):
+        if not rel.lower().endswith(exts) or rel == norm_target or _is_test_source_path(rel):
             continue
         sources_by_file[rel] = content
         try:
-            extra_fns = analyze_python_source(content, rel)
+            extra_fns = analyze_source(content, rel, language=lang)
         except SyntaxError:
             continue
         for fn in extra_fns:
@@ -79,10 +89,12 @@ class ASTQuestionAgent:
         repo_files: list[dict] | None = None,
     ) -> tuple[list[dict], AgentStepTrace]:
         t0 = time.perf_counter()
+        adapter_lang = getattr(self.adapter, "language", "python")
         functions, sources_by_file = analyze_repo_python_files(
             target_file=target_file,
             target_source=source_code,
             repo_files=repo_files,
+            language=adapter_lang,
         )
         if not functions:
             duration_ms = int((time.perf_counter() - t0) * 1000)

@@ -33,6 +33,13 @@ SANDBOX_DOCKER_IMAGE = os.getenv(
 )
 DOCKER_IMAGE = SANDBOX_DOCKER_IMAGE
 
+# Images Docker sandbox multi-langages (Spec #10 + PHP, Dart, Rust)
+SANDBOX_DOCKER_IMAGE_NODE = os.getenv("SANDBOX_DOCKER_IMAGE_NODE", "codecheck-runner-node:latest")
+SANDBOX_DOCKER_IMAGE_JAVA = os.getenv("SANDBOX_DOCKER_IMAGE_JAVA", "codecheck-runner-java:latest")
+SANDBOX_DOCKER_IMAGE_PHP = os.getenv("SANDBOX_DOCKER_IMAGE_PHP", "codecheck-runner-php:latest")
+SANDBOX_DOCKER_IMAGE_DART = os.getenv("SANDBOX_DOCKER_IMAGE_DART", "codecheck-runner-dart:latest")
+SANDBOX_DOCKER_IMAGE_RUST = os.getenv("SANDBOX_DOCKER_IMAGE_RUST", "codecheck-runner-rust:latest")
+
 # Configuration Gemini LLM (cle uniquement dans .env)
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")

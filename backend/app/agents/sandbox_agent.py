@@ -155,11 +155,12 @@ def _validate_pytest_code_ast(code: str) -> tuple[bool, str | None]:
     return True, None
 
 # Limites de securite pour le snapshot multi-fichiers inspectable par l'enseignant
-_SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
-_SKIP_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock"}
+_SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "target", ".dart_tool", "vendor"}
+_SKIP_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "cargo.lock", "composer.lock", "pubspec.lock"}
 _ALLOWED_EXTENSIONS = {
     ".py", ".txt", ".md", ".json", ".yml", ".yaml", ".toml", ".cfg", ".ini",
-    ".js", ".ts", ".java", ".c", ".cpp", ".h", ".html", ".css",
+    ".js", ".mjs", ".cjs", ".ts", ".java", ".php", ".dart", ".rs",
+    ".c", ".cpp", ".h", ".html", ".css",
 }
 _MAX_FILES = 25
 _MAX_FILE_BYTES = 65_536
@@ -254,9 +255,10 @@ class SandboxTestAgent:
                 files = capture_repo_files(repo_dir)
                 source_label = "Dépôt cloné"
 
+            adapter_lang = getattr(self.adapter, "language", "python")
             resolved_target = target_file
             if not target_file or target_file.strip().lower() == "auto":
-                detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
+                detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases, language=adapter_lang)
                 resolved_target = detected or "auto"
 
             target_snapshot: str | None = None
@@ -266,7 +268,7 @@ class SandboxTestAgent:
                 except FileNotFoundError:
                     # Si le fichier explicite n'etait pas a la racine, tente l'auto-detection multi-dossiers si des cas existent
                     if public_test_cases:
-                        detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
+                        detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases, language=adapter_lang)
                         if detected:
                             resolved_target = detected
                             try:

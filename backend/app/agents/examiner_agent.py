@@ -110,7 +110,10 @@ def _execute_in_temp_workspace(
     files_snapshot_json: str | None = None,
 ) -> dict:
     """Execute la sonde sur le snapshot complet du depot etudiant (mono ou multi-dossiers) dans un dossier isole."""
-    safe_rel = normalize_safe_relpath(target_file, require_py=True)
+    from app.languages.registry import allowed_extensions_for_language
+
+    exts = allowed_extensions_for_language(getattr(adapter, "language", "python"))
+    safe_rel = normalize_safe_relpath(target_file, require_py=False, allowed_extensions=exts)
     tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_exam_"))
     try:
         materialize_workspace_files(
@@ -118,6 +121,7 @@ def _execute_in_temp_workspace(
             files_snapshot_json=files_snapshot_json,
             override_relpath=safe_rel if not files_snapshot_json else None,
             override_content=source_code if not files_snapshot_json else None,
+            allowed_override_extensions=exts,
         )
         # S'assure que le fichier cible existe meme si files_snapshot_json etait partiel
         if not (tmp_dir / safe_rel).exists() and source_code:
@@ -125,6 +129,7 @@ def _execute_in_temp_workspace(
                 tmp_dir,
                 override_relpath=safe_rel,
                 override_content=source_code,
+                allowed_override_extensions=exts,
             )
         return adapter.call_function(tmp_dir, safe_rel, func_name, args)
     finally:
