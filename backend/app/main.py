@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect, select, text
 
+from app.api.mcp_routes import router as mcp_router
 from app.api.routes import router as api_router
 from app.auth.routes import router as auth_router
 from app.auth.security import hash_password
@@ -210,6 +211,7 @@ app.add_middleware(
 
 app.include_router(auth_router)
 app.include_router(api_router)
+app.include_router(mcp_router)
 
 
 # Route simple pour verifier que le serveur tourne bien
