@@ -29,6 +29,7 @@ import {
 } from "../api/client";
 import CodeInspectorModal from "../components/CodeInspectorModal";
 import LLMStatusBadge from "../components/LLMStatusBadge";
+import SkillsHeatmapPanel from "../components/SkillsHeatmapPanel";
 import { useAuth } from "../context/AuthContext";
 import type {
   AssignmentOut,
@@ -942,6 +943,8 @@ function EnseignantPage() {
                     </div>
                   </div>
                 )}
+
+              <SkillsHeatmapPanel assignmentId={selectedTp || undefined} langue={langue} />
 
               {dataError && (
                 <p style={{ color: "#f87171", fontSize: "14px" }}>
