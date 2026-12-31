@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import threading
 from datetime import datetime, timezone
 from typing import Any
@@ -114,7 +115,11 @@ def normalize_trace_event(raw: dict[str, Any], index: int = 0) -> dict[str, Any]
     }
 
 
-def build_submission_trace_snapshot(sub: Submission) -> dict[str, Any]:
+def build_submission_trace_snapshot(
+    sub: Submission,
+    *,
+    include_sensitive: bool = True,
+) -> dict[str, Any]:
     """Construit le graphe complet + KPIs (latence totale, part 0 LLM, cout estime) pour une soumission."""
     raw_items: list[dict] = []
     if sub.agent_trace_json:
@@ -142,7 +147,20 @@ def build_submission_trace_snapshot(sub: Submission) -> dict[str, Any]:
     ]
 
     for idx, item in enumerate(raw_items):
-        events.append(normalize_trace_event(item, idx))
+        norm = normalize_trace_event(item, idx)
+        if not include_sensitive and norm.get("agent_name") == "BugHuntAgent":
+            # Masque tout type de mutation AST cote etudiant (y compris sur traces historiques)
+            norm["proof_summary"] = re.sub(
+                r"\s*\(mutation_[a-z_]+|suppression_garde\)",
+                "",
+                norm.get("proof_summary") or "",
+            )
+            norm["proof_summary"] = re.sub(
+                r"\((?:mutation_[a-z_]+|suppression_garde)\)",
+                "",
+                norm["proof_summary"],
+            ).replace("  ", " ")
+        events.append(norm)
 
     # Ajoute les noeuds futurs en pending/running si le pipeline est encore en cours
     seen_actions = {e["action"] for e in events}

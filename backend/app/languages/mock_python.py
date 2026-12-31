@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from app.config import DEMO_REPOS_DIR
+from app.config import DEMO_REPOS_DIR, is_host_probe_allowed
 from app.sandbox.repo_fetcher import ALLOWED_LOCAL_DEMOS, RepoFetchError
 
 
@@ -75,13 +75,13 @@ class MockPythonAdapter:
         import subprocess
         import sys
 
-        # Si le vrai fichier existe dans repo_dir (ex. TP custom cree par un prof),
-        # on execute reellement probe.py en sous-processus borne pour calculer la VRAIE reponse
-        # au lieu de renvoyer une valeur simulee "[10, 15]" !
+        # En environnement de test (pytest) ou opt-in explicite ALLOW_HOST_PROBE=true,
+        # execute probe.py en sous-processus borne ; bloque hors Docker en production.
         probe_script = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
         candidate_path = (repo_dir / target_file).resolve() if repo_dir and target_file else None
         if (
-            candidate_path is not None
+            is_host_probe_allowed()
+            and candidate_path is not None
             and candidate_path.exists()
             and candidate_path.is_file()
             and probe_script.exists()

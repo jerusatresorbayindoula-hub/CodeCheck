@@ -323,3 +323,26 @@ def extract_specs_text(filename: str, raw_bytes: bytes) -> str:
             return re.sub(r"\s+", " ", decoded).strip()
 
     return raw_bytes.decode("utf-8", errors="replace").strip()
+
+
+async def read_upload_bounded(
+    upload_file,
+    *,
+    max_bytes: int = MAX_UPLOAD_TOTAL_BYTES,
+    chunk_size: int = 64 * 1024,
+) -> bytes:
+    """Lit un UploadFile par blocs bornes pour prevenir un DoS RAM avant la validation 5 Mo."""
+    chunks: list[bytes] = []
+    total = 0
+    limit = max(0, int(max_bytes))
+    while True:
+        chunk = await upload_file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise UploadSecurityError(
+                f"Taille maximale d'upload dépassée (limite : {MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)} Mo)."
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)

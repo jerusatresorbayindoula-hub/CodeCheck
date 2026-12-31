@@ -34,7 +34,7 @@ def get_submission_trace(
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
     _require_submission_access(sub, current_user, db)
-    return build_submission_trace_snapshot(sub)
+    return build_submission_trace_snapshot(sub, include_sensitive=(current_user.role == "teacher"))
 
 
 @router.get("/submissions/{submission_id}/stream")
@@ -49,7 +49,8 @@ async def stream_submission_trace(
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
     _require_submission_access(sub, current_user, db)
 
-    initial_snapshot = build_submission_trace_snapshot(sub)
+    include_sensitive = current_user.role == "teacher"
+    initial_snapshot = build_submission_trace_snapshot(sub, include_sensitive=include_sensitive)
 
     async def event_generator() -> AsyncGenerator[str, None]:
         # 1. Replay immediat de l'etat deja persiste en DB (0 evenement perdu apres refresh)
@@ -71,7 +72,7 @@ async def stream_submission_trace(
                     fresh = poll_db.get(Submission, submission_id)
                     if not fresh:
                         break
-                    snap = build_submission_trace_snapshot(fresh)
+                    snap = build_submission_trace_snapshot(fresh, include_sensitive=include_sensitive)
                     yield f"event: snapshot\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
                     if snap["status"] in {"ready", "failed"}:
                         yield f"event: complete\ndata: {json.dumps({'status': snap['status']})}\n\n"

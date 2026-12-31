@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from app.agents.base import AgentStepTrace
+from app.config import is_host_probe_allowed
 from app.languages.base import LanguageAdapter
 from app.sandbox.case_evaluator import values_match
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
@@ -38,9 +39,17 @@ def _run_probe(
     func_name: str,
     args: list,
 ) -> dict:
-    """Execute la sonde dans Docker si actif, sinon via probe.py en sous-processus borne."""
+    """Execute la sonde dans Docker si actif, sinon via probe.py en sous-processus borne (tests uniquement)."""
     if getattr(adapter, "supports_server_side_cases", False):
         return adapter.call_function(tmp_dir, rel_file, func_name, args)
+
+    if not is_host_probe_allowed():
+        return {
+            "ok": False,
+            "value": None,
+            "exception": "SandboxRequiredError",
+            "error": "Exécution hors Docker désactivée par sécurité (activez LANGUAGE_ADAPTER=docker).",
+        }
 
     target_path = (tmp_dir / rel_file).resolve()
     if not target_path.exists() or not _PROBE_SCRIPT.exists():
@@ -292,7 +301,7 @@ class BugHuntAgent:
             status="ok",
             duration_ms=duration_ms,
             summary=(
-                f"Bug AST injecté ({selected['mutation_type']}) dans `{safe_rel}` et vérifié "
+                f"Bug AST injecté dans `{safe_rel}` et vérifié en sandbox "
                 f"({len(broken_cases)} cas impacté(s))."
             ),
             uses_llm=False,

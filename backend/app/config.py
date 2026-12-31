@@ -68,3 +68,14 @@ GITHUB_REDIRECT_URI = os.getenv(
 ALLOW_DEMO_AUTH = os.getenv("ALLOW_DEMO_AUTH", "true").lower() in {"1", "true", "yes"}
 
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")
+
+
+def is_host_probe_allowed() -> bool:
+    """Autorise l'execution de probe.py sur l'hote UNIQUEMENT sous pytest ou opt-in explicite.
+
+    En production/demo hors Docker (`LANGUAGE_ADAPTER=mock`), empeche l'execution arbitraire
+    de code etudiant sur le serveur hote.
+    """
+    if os.getenv("PYTEST_CURRENT_TEST"):
+        return True
+    return os.getenv("ALLOW_HOST_PROBE", "false").strip().lower() in {"1", "true", "yes", "on"}

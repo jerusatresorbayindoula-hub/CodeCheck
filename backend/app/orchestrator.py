@@ -38,9 +38,14 @@ def get_language_adapter(docker_image: str | None = None) -> LanguageAdapter:
 
 
 def get_llm_client() -> LLMClient:
+    router = get_shared_router()
+    # Respecte strictement le bouton Mode Hors-Ligne (LLMStatusBadge / /api/system/llm-mode)
+    # meme lorsque LLM_PROVIDER=gemini est configure dans .env (0 appel cloud sortant).
+    if router.mode == "offline":
+        return router
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).strip().lower()
     if provider in {"router", "auto", "multi"}:
-        return get_shared_router()
+        return router
     if provider == "gemini":
         api_key = os.getenv("GEMINI_API_KEY", config.GEMINI_API_KEY)
         model = os.getenv("GEMINI_MODEL", config.GEMINI_MODEL)

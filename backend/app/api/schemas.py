@@ -141,6 +141,7 @@ class ChallengeResponse(BaseModel):
     expired: bool = False
     attempts_used: int = 0
     max_attempts: int = 3
+    bug_hunt_active: bool = False
 
 
 class ChallengeSubmit(BaseModel):

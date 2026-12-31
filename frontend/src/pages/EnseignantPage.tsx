@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   Clock,
   Code2,
+  Download,
   FileBarChart2,
   FileText,
   FolderOpen,
@@ -21,6 +22,7 @@ import {
 } from "lucide-react";
 
 import {
+  downloadClassAnalyticsCsv,
   getClassAnalytics,
   listAssignments,
   listSubmissions,
@@ -328,6 +330,7 @@ function EnseignantPage() {
   const [assignments, setAssignments] = useState<AssignmentOut[]>([]);
   const [selectedTp, setSelectedTp] = useState("");
   const [copiedTpLink, setCopiedTpLink] = useState("");
+  const [exportingCsv, setExportingCsv] = useState(false);
   const [submissions, setSubmissions] = useState<SubmissionListItem[]>([]);
   const [classAnalytics, setClassAnalytics] =
     useState<ClassAnalyticsResponse | null>(null);
@@ -343,6 +346,20 @@ function EnseignantPage() {
     navigator.clipboard?.writeText(url).catch(() => {});
     setCopiedTpLink(url);
     window.setTimeout(() => setCopiedTpLink(""), 4000);
+  }
+
+  async function handleExportCsv() {
+    setExportingCsv(true);
+    setDataError("");
+    try {
+      await downloadClassAnalyticsCsv(selectedTp || undefined);
+    } catch (err) {
+      setDataError(
+        err instanceof Error ? err.message : "Impossible d'exporter le CSV."
+      );
+    } finally {
+      setExportingCsv(false);
+    }
   }
 
   useEffect(() => {
@@ -719,6 +736,36 @@ function EnseignantPage() {
                       )}
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={handleExportCsv}
+                    disabled={exportingCsv}
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: "8px",
+                      border: "1px solid var(--bordure)",
+                      background: "var(--fond-secondaire)",
+                      color: "var(--texte)",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                      cursor: exportingCsv ? "wait" : "pointer",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "6px",
+                    }}
+                  >
+                    <Download size={14} />
+                    {exportingCsv
+                      ? langue === "en"
+                        ? "Exporting..."
+                        : "Export..."
+                      : langue === "en"
+                        ? "Export CSV"
+                        : langue === "wo"
+                          ? "Yebbi CSV"
+                          : "Exporter CSV"}
+                  </button>
 
                   <span className="enseignant-badge">
                     {loadingData

@@ -64,6 +64,7 @@ export interface AssignmentOut {
   docker_image?: string;
   image_status?: "building" | "ready" | "failed" | string;
   image_build_log?: string | null;
+  allow_self_audit?: boolean;
 }
 
 export interface AssignmentCreate {
@@ -78,6 +79,7 @@ export interface AssignmentCreate {
   public_test_cases?: TestCaseSpec[];
   hidden_test_cases?: TestCaseSpec[];
   dependencies?: string[];
+  allow_self_audit?: boolean;
 }
 
 export interface SubmissionCreate {
@@ -158,6 +160,7 @@ export interface ChallengeResponse {
   expired?: boolean;
   attempts_used?: number;
   max_attempts?: number;
+  bug_hunt_active?: boolean;
 }
 
 export interface ChallengeResult {
