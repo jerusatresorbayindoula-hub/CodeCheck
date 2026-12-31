@@ -267,6 +267,39 @@ class ClassAnalyticsResponse(BaseModel):
     most_missed_cases: list[ClassMissedCase] = []
 
 
+class RequirementTestResultOut(BaseModel):
+    test: str
+    outcome: str
+    error: str | None = None
+
+
+class RequirementCoverageCountsOut(BaseModel):
+    total: int = 0
+    passed: int = 0
+    failed: int = 0
+    skipped: int = 0
+    unknown: int = 0
+
+
+class RequirementCoverageItemOut(BaseModel):
+    id: str
+    title: str
+    verifiable: bool = True
+    status: Literal["verified", "failed", "unverified"]
+    label: str
+    reason: str = ""
+    tests: list[RequirementTestResultOut] = []
+    missing_tests: list[str] = []
+    counts: RequirementCoverageCountsOut = Field(default_factory=RequirementCoverageCountsOut)
+
+
+class CoverageSummaryOut(BaseModel):
+    total: int = 0
+    verified: int = 0
+    failed: int = 0
+    unverified: int = 0
+
+
 class ReportResponse(BaseModel):
     report_id: str
     submission_id: str
@@ -283,6 +316,8 @@ class ReportResponse(BaseModel):
     teacher_note: str | None = None
     agent_trace: list[AgentTraceItem] = []
     oral_sheet: OralSheetOut | None = None
+    requirements_coverage: list[RequirementCoverageItemOut] = []
+    coverage_summary: CoverageSummaryOut | None = None
 
 
 class CodeFileItem(BaseModel):

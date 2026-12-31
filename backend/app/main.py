@@ -139,8 +139,26 @@ def _ensure_schema_columns() -> None:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN image_build_log TEXT NULL"))
             if "allow_self_audit" not in a_cols:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN allow_self_audit BOOLEAN DEFAULT 0"))
+            if "requirements_json" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN requirements_json TEXT NULL"))
+            if "generated_tests_code" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN generated_tests_code TEXT NULL"))
+            if "generated_tests_mapping_json" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN generated_tests_mapping_json TEXT NULL"))
+            if "tests_validation_status" not in a_cols:
+                conn.execute(
+                    text("ALTER TABLE assignments ADD COLUMN tests_validation_status VARCHAR(20) DEFAULT 'none'")
+                )
+            if "tests_validated_at" not in a_cols:
+                conn.execute(text("ALTER TABLE assignments ADD COLUMN tests_validated_at DATETIME NULL"))
             if engine.dialect.name == "mysql":
-                for col_name in ("public_test_cases_json", "hidden_test_cases_json"):
+                for col_name in (
+                    "public_test_cases_json",
+                    "hidden_test_cases_json",
+                    "requirements_json",
+                    "generated_tests_code",
+                    "generated_tests_mapping_json",
+                ):
                     conn.execute(text(f"ALTER TABLE assignments MODIFY COLUMN {col_name} LONGTEXT NULL"))
 
     if "submissions" in tables:

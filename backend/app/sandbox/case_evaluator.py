@@ -19,6 +19,9 @@ from app.languages.base import LanguageAdapter
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
 _SKIP_SCAN_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "tests", "test", "tests_publics", "tests_caches"}
+_INFRA_EXCEPTIONS = frozenset(
+    {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs", "FileNotFoundError"}
+)
 
 
 def build_function_file_map(repo_dir: Path) -> dict[str, str]:
@@ -113,10 +116,12 @@ def _parse_python_value(raw: object) -> tuple[bool, object]:
 def values_match(probe_result: dict, expected: object, is_exception: bool = False) -> bool:
     """Compare de maniere deterministe le resultat de la sonde avec la valeur attendue."""
     if is_exception:
-        return (
-            not probe_result.get("ok")
-            and str(probe_result.get("exception") or "").strip() == str(expected).strip()
-        )
+        if probe_result.get("ok"):
+            return False
+        exc_name = str(probe_result.get("exception") or "").strip()
+        if exc_name in _INFRA_EXCEPTIONS or exc_name == "TimeoutError":
+            return False
+        return exc_name == str(expected).strip()
 
     if not probe_result.get("ok"):
         return False
@@ -156,12 +161,21 @@ def evaluate_cases_server_side(
 ) -> dict:
     """Execute chaque cas dans la sandbox via call_function (run_probe) et compare cote serveur."""
     if not cases:
-        return {"status": "ok", "passed": 0, "failed": 0, "total": 0, "error": None, "test_errors": []}
+        return {
+            "status": "ok",
+            "passed": 0,
+            "failed": 0,
+            "total": 0,
+            "error": None,
+            "test_errors": [],
+            "case_results": [],
+        }
 
     passed = 0
     failed = 0
     timeouts = 0
     test_errors: list[dict] = []
+    case_results: list[dict] = []
     fn_file_map = build_function_file_map(repo_dir)
     auto_mode = not target_file or target_file.strip().lower() == "auto"
 
@@ -173,6 +187,8 @@ def evaluate_cases_server_side(
         expected = case.get("expected")
         is_exc = bool(case.get("is_exception", False))
         case_name = str(case.get("name") or f"cas_{idx}_{func_name}")
+        raw_req_id = case.get("requirement_id")
+        req_id = raw_req_id.strip() if isinstance(raw_req_id, str) and raw_req_id.strip() else None
 
         # En mode auto ou multi-dossiers, trouve automatiquement le fichier exact definissant `func_name`
         effective_target = target_file
@@ -197,21 +213,93 @@ def evaluate_cases_server_side(
             probe = {"ok": False, "value": None, "exception": "FileNotFoundError"}
         else:
             probe = adapter.call_function(repo_dir, effective_target, func_name, args)
-        if not probe.get("ok") and probe.get("exception") == "TimeoutError":
-            timeouts += 1
+        probe_ok = bool(probe.get("ok"))
+        probe_exc = probe.get("exception")
+        probe_exc_name = str(probe_exc or "").strip()
+        safe_file = effective_target if effective_target and effective_target != "auto" else "auto"
+        expected_label = f"exception {expected}" if is_exc else repr(expected)
 
-        if values_match(probe, expected, is_exception=is_exc):
-            passed += 1
-        else:
+        # 1. Erreurs d'infrastructure : jamais comptabilisees comme reussites
+        if not probe_ok and probe_exc_name in _INFRA_EXCEPTIONS:
             failed += 1
-            got = probe.get("value") if probe.get("ok") else probe.get("exception")
-            expected_label = f"exception {expected}" if is_exc else repr(expected)
+            error_msg = f"{func_name}({', '.join(repr(a) for a in args)}) : attendu {expected_label}, obtenu {probe_exc}"
             test_errors.append(
                 {
                     "test": case_name,
-                    "file": effective_target if effective_target and effective_target != "auto" else "auto",
+                    "file": safe_file,
                     "line": None,
-                    "error": f"{func_name}({', '.join(repr(a) for a in args)}) : attendu {expected_label}, obtenu {got}",
+                    "error": error_msg,
+                }
+            )
+            case_results.append(
+                {
+                    "test": case_name,
+                    "function": func_name,
+                    "file": safe_file,
+                    "outcome": "error",
+                    "requirement_id": req_id,
+                    "error": error_msg,
+                }
+            )
+            continue
+
+        # 2. Timeouts : toujours classes timeout, jamais reussites
+        if not probe_ok and probe_exc_name == "TimeoutError":
+            timeouts += 1
+            failed += 1
+            error_msg = f"{func_name}({', '.join(repr(a) for a in args)}) : attendu {expected_label}, obtenu {probe_exc}"
+            test_errors.append(
+                {
+                    "test": case_name,
+                    "file": safe_file,
+                    "line": None,
+                    "error": error_msg,
+                }
+            )
+            case_results.append(
+                {
+                    "test": case_name,
+                    "function": func_name,
+                    "file": safe_file,
+                    "outcome": "timeout",
+                    "requirement_id": req_id,
+                    "error": error_msg,
+                }
+            )
+            continue
+
+        # 3. Resultat normal ou exception produite par le code teste
+        if values_match(probe, expected, is_exception=is_exc):
+            passed += 1
+            case_results.append(
+                {
+                    "test": case_name,
+                    "function": func_name,
+                    "file": safe_file,
+                    "outcome": "passed",
+                    "requirement_id": req_id,
+                }
+            )
+        else:
+            failed += 1
+            got = probe.get("value") if probe_ok else probe_exc
+            error_msg = f"{func_name}({', '.join(repr(a) for a in args)}) : attendu {expected_label}, obtenu {got}"
+            test_errors.append(
+                {
+                    "test": case_name,
+                    "file": safe_file,
+                    "line": None,
+                    "error": error_msg,
+                }
+            )
+            case_results.append(
+                {
+                    "test": case_name,
+                    "function": func_name,
+                    "file": safe_file,
+                    "outcome": "failed",
+                    "requirement_id": req_id,
+                    "error": error_msg,
                 }
             )
 
@@ -223,6 +311,7 @@ def evaluate_cases_server_side(
             "total": len(cases),
             "error": "Délai d'exécution dépassé : boucle infinie probable dans le code soumis.",
             "test_errors": test_errors,
+            "case_results": case_results,
         }
 
     return {
@@ -232,6 +321,7 @@ def evaluate_cases_server_side(
         "total": len(cases),
         "error": None,
         "test_errors": test_errors,
+        "case_results": case_results,
     }
 
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from app.agents.base import AgentStepTrace, record_agent_trace
 from app.agents.question_agent import ASTQuestionAgent
 from app.agents.sandbox_agent import SandboxTestAgent
+from app.analysis.coverage import build_requirement_coverage
 from app.db.database import SessionLocal
 from app.db.models import Assignment, Question, Submission
 from app.languages.base import LanguageAdapter
@@ -90,14 +91,54 @@ class OrchestratorAgent:
                 record_agent_trace(sub, capture_trace)
                 db.commit()
 
-                # Etape 2 : SandboxTestAgent execute les tests publics (comparaison serveur via run_probe si cas definis)
+                # Parse les exigences et la suite pytest eventuellement validee par l'enseignant
+                try:
+                    requirements = json.loads(getattr(assignment, "requirements_json", None) or "[]")
+                    if not isinstance(requirements, list):
+                        requirements = []
+                except json.JSONDecodeError:
+                    requirements = []
+
+                try:
+                    tests_mapping = json.loads(
+                        getattr(assignment, "generated_tests_mapping_json", None) or "[]"
+                    )
+                    if not isinstance(tests_mapping, list):
+                        tests_mapping = []
+                except json.JSONDecodeError:
+                    tests_mapping = []
+
+                tests_validation_status = (
+                    (getattr(assignment, "tests_validation_status", None) or "none").strip().lower()
+                )
+                validated_tests_code = (
+                    getattr(assignment, "generated_tests_code", None)
+                    if tests_validation_status == "validated"
+                    else None
+                )
+
+                # Etape 2 : SandboxTestAgent execute les tests publics (jamais un brouillon `draft` !)
                 test_res, test_trace = self.sandbox_agent.run_public_tests(
                     repo_dir,
                     Path(assignment.public_tests_path),
                     target_file=resolved_target_file,
                     public_test_cases=public_cases,
+                    validated_tests_code=validated_tests_code,
+                    validated_tests_mapping=tests_mapping if tests_validation_status == "validated" else [],
+                    tests_validation_status=tests_validation_status,
+                )
+                # Calcule et persiste la couverture 3 etats AVANT tout retour anticipe sur echec
+                coverage = build_requirement_coverage(
+                    requirements=requirements,
+                    test_results=test_res.get("case_results") or [],
+                    execution_status=test_res.get("status"),
+                    test_suite_status=tests_validation_status,
                 )
                 test_res["resolved_target_file"] = resolved_target_file
+                test_res["requirements_coverage"] = coverage["requirements"]
+                test_res["coverage_summary"] = coverage["summary"]
+                test_res["coverage_execution_status"] = coverage["execution_status"]
+                test_res["coverage_test_suite_status"] = coverage["test_suite_status"]
                 sub.tests_passed = test_res.get("passed", 0)
                 sub.tests_total = test_res.get("total", 0)
                 sub.tests_raw_json = json.dumps(test_res, ensure_ascii=False)

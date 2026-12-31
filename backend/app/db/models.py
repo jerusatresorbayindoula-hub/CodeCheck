@@ -77,6 +77,12 @@ class Assignment(Base):
     image_build_log: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Option prof : autoriser le Mode Audit Autonome avant rendu (0 % faux positifs pour PFE/projets longs)
     allow_self_audit: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Exigences du cahier des charges & tests pytest generes/valides par l'enseignant
+    requirements_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
+    generated_tests_code: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
+    generated_tests_mapping_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
+    tests_validation_status: Mapped[str] = mapped_column(String(20), default="none")
+    tests_validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 # Table des soumissions d'etudiants (1 TP -> 0..* soumissions)
