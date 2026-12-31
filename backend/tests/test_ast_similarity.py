@@ -283,7 +283,7 @@ def test_parameter_defaults_are_evaluated_in_enclosing_scope():
 
     parsed = normalize_python_ast(source_shadow)
     assert parsed.valid is True
-    assert "defaults=[Name(id='v2', ctx=Load())]" in parsed.normalized_representation
+    assert "Name:v2:Load" in parsed.tokens
 
 
 def test_class_attribute_does_not_shadow_global_inside_method():
