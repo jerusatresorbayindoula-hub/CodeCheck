@@ -154,3 +154,123 @@ def test_hidden_challenge_never_leaks_pytest_output(tmp_path):
     # STRICT : uniquement status, passed, total (jamais les logs ou assertions des tests caches)
     assert set(res.keys()) == {"status", "passed", "total"}
     assert res == {"status": "ok", "passed": 2, "total": 4}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "",
+        "{}",
+        "{not-valid-json",
+        "[]",
+        '{"tests": []}',
+        '{"summary": {}}',
+        '{"summary": {"passed": "oops", "total": 1}}',
+    ],
+)
+def test_public_tests_return_error_on_missing_or_invalid_json_report(tmp_path, payload):
+    runner = DockerSandboxRunner()
+    mock_proc = MagicMock(stdout=f"pytest output\n{PYTEST_MARKER}\n{payload}", stderr="")
+
+    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+        res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path)
+
+    assert res["status"] == "error"
+    assert res["passed"] == 0
+    assert res["failed"] == 0
+    assert res["total"] == 0
+    assert res["case_results"] == []
+    assert res["error"]
+
+
+def test_public_tests_preserves_blocking_error_when_report_missing(tmp_path):
+    runner = DockerSandboxRunner()
+    mock_proc = MagicMock(
+        stdout=f"ModuleNotFoundError: No module named 'pandas'\n{PYTEST_MARKER}\n{{}}",
+        stderr="",
+    )
+
+    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+        res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path)
+
+    assert res["status"] == "error"
+    assert "Dépendance non autorisée (`pandas`)" in res["error"]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ["", "{}", "{bad", "[]", '{"tests": []}', '{"summary": {}}'],
+)
+def test_hidden_challenge_returns_error_on_missing_or_invalid_json_report(tmp_path, payload):
+    runner = DockerSandboxRunner()
+    mock_proc = MagicMock(stdout=f"{PYTEST_MARKER}\n{payload}", stderr="")
+
+    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+        res = runner.run_hidden_challenge_tests("def moyenne(n): return 0", "stats.py", tmp_path)
+
+    assert res == {"status": "error", "passed": 0, "total": 0}
+
+
+def test_requirement_id_ignores_pytest_report_and_uses_only_server_mapping(tmp_path):
+    runner = DockerSandboxRunner()
+    fake_report = {
+        "summary": {"passed": 3, "total": 3},
+        "tests": [
+            {
+                "nodeid": "tests/test_gen.py::test_spoofed",
+                "outcome": "passed",
+                "requirement_id": "REQ-SPOOFED",
+            },
+            {
+                "nodeid": "tests/test_gen.py::test_mapped",
+                "outcome": "passed",
+                "requirement_id": "REQ-FAKE",
+            },
+            {
+                "nodeid": "tests/test_gen.py::test_param[case1]",
+                "outcome": "passed",
+                "requirement_id": "REQ-PARAM-FAKE",
+            },
+        ],
+    }
+    mock_proc = MagicMock(stdout=f"{PYTEST_MARKER}\n{json.dumps(fake_report)}", stderr="")
+    server_map = {
+        "test_mapped": "REQ-SERVER",
+        "test_param": "REQ-PARAM-SERVER",
+    }
+
+    with patch("app.sandbox.docker_runner.subprocess.run", return_value=mock_proc):
+        res = runner.run_public_tests(DEMO_REPOS_DIR / "bon", tmp_path, requirement_map=server_map)
+
+    assert res["status"] == "ok"
+    by_test = {item["test"]: item["requirement_id"] for item in res["case_results"]}
+    assert by_test == {
+        "test_spoofed": None,
+        "test_mapped": "REQ-SERVER",
+        "test_param[case1]": "REQ-PARAM-SERVER",
+    }
+
+
+def test_base_docker_cmd_keeps_all_hardening_protections(tmp_path):
+    runner = DockerSandboxRunner(image="codecheck-runner:latest", timeout_seconds=30)
+    repo_dir = DEMO_REPOS_DIR / "bon"
+
+    for tests_dir in (None, tmp_path):
+        cmd = runner._base_docker_cmd("cc-test", repo_dir, tests_dir)
+        pairs = list(zip(cmd, cmd[1:]))
+        assert ("--network", "none") in pairs
+        assert ("--cap-drop", "ALL") in pairs
+        assert ("--security-opt", "no-new-privileges") in pairs
+        assert ("--user", "1000:1000") in pairs
+        assert "--read-only" in cmd
+        assert ("--tmpfs", "/tmp:rw,nosuid,size=64m") in pairs
+        assert ("--memory", "256m") in pairs
+        assert ("--memory-swap", "256m") in pairs
+        assert ("--cpus", "1.0") in pairs
+        assert ("--pids-limit", "64") in pairs
+        assert any(arg.endswith(":/workspace:ro") for arg in cmd)
+        if tests_dir is not None:
+            assert any(arg.endswith(":/tests:ro") for arg in cmd)
+        else:
+            assert not any(arg.endswith(":/tests:ro") for arg in cmd)
+        assert cmd[-1] == "codecheck-runner:latest"

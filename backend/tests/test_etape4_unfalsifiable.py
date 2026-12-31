@@ -118,3 +118,106 @@ def test_real_docker_cheating_repo_gets_zero_and_good_repo_gets_full_score():
         tri_res = evaluate_cases_server_side(adapter, repo, "tri.py", tri_cases)
         assert tri_res["passed"] == 2
         assert tri_res["total"] == 2
+
+
+@pytest.mark.parametrize(
+    "infra_exc",
+    ["SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs", "FileNotFoundError"],
+)
+def test_infra_errors_never_count_as_passed_even_when_expected(tmp_path: Path, infra_exc: str):
+    (tmp_path / "stats.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    class _FakeInfraAdapter:
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return {"ok": False, "value": None, "exception": infra_exc}
+
+    assert not values_match(
+        {"ok": False, "value": None, "exception": infra_exc},
+        infra_exc,
+        is_exception=True,
+    )
+
+    res = evaluate_cases_server_side(
+        _FakeInfraAdapter(),
+        tmp_path,
+        "stats.py",
+        [{"name": "cas_infra", "function": "f", "args": [], "expected": infra_exc, "is_exception": True, "requirement_id": "REQ-1"}],
+    )
+    assert res["status"] == "ok"
+    assert res["passed"] == 0
+    assert res["failed"] == 1
+    assert res["total"] == 1
+    assert res["case_results"][0]["outcome"] == "error"
+    assert res["case_results"][0]["requirement_id"] == "REQ-1"
+    assert len(res["test_errors"]) == 1
+
+
+def test_timeout_never_counts_as_passed_and_stays_timeout(tmp_path: Path):
+    (tmp_path / "stats.py").write_text("def f():\n    while True: pass\n", encoding="utf-8")
+
+    class _FakeTimeoutAdapter:
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return {"ok": False, "value": None, "exception": "TimeoutError"}
+
+    assert not values_match(
+        {"ok": False, "value": None, "exception": "TimeoutError"},
+        "TimeoutError",
+        is_exception=True,
+    )
+
+    res = evaluate_cases_server_side(
+        _FakeTimeoutAdapter(),
+        tmp_path,
+        "stats.py",
+        [{"name": "cas_timeout", "function": "f", "args": [], "expected": "TimeoutError", "is_exception": True}],
+    )
+    assert res["status"] == "timeout"
+    assert res["passed"] == 0
+    assert res["failed"] == 1
+    assert res["case_results"][0]["outcome"] == "timeout"
+
+
+def test_sandbox_error_mixed_with_real_exception_and_value_pass(tmp_path: Path):
+    (tmp_path / "stats.py").write_text("def f(x):\n    return x\n", encoding="utf-8")
+
+    responses = iter(
+        [
+            {"ok": False, "value": None, "exception": "SandboxError"},
+            {"ok": False, "value": None, "exception": "ValueError"},
+            {"ok": True, "value": "42", "exception": None},
+            {"ok": False, "value": None, "exception": "TypeError"},
+        ]
+    )
+
+    class _SeqAdapter:
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return next(responses)
+
+    cases = [
+        {"name": "c_sandbox", "function": "f", "args": [0], "expected": "SandboxError", "is_exception": True},
+        {"name": "c_valerr", "function": "f", "args": [-1], "expected": "ValueError", "is_exception": True},
+        {"name": "c_ok", "function": "f", "args": [42], "expected": 42},
+        {"name": "c_wrong_exc", "function": "f", "args": ["a"], "expected": "ValueError", "is_exception": True},
+    ]
+    res = evaluate_cases_server_side(_SeqAdapter(), tmp_path, "stats.py", cases)
+    assert res["status"] == "ok"
+    assert res["passed"] == 2
+    assert res["failed"] == 2
+    assert res["total"] == 4
+    assert [c["outcome"] for c in res["case_results"]] == ["error", "passed", "passed", "failed"]
+
+
+def test_auto_missing_target_file_not_counted_as_passed(tmp_path: Path):
+    class _NeverCalledAdapter:
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            raise AssertionError("Ne devrait pas etre appele quand le fichier est introuvable")
+
+    res = evaluate_cases_server_side(
+        _NeverCalledAdapter(),
+        tmp_path,
+        "auto",
+        [{"name": "c_missing", "function": "absent", "args": [], "expected": "FileNotFoundError", "is_exception": True}],
+    )
+    assert res["passed"] == 0
+    assert res["failed"] == 1
+    assert res["case_results"][0]["outcome"] == "error"
