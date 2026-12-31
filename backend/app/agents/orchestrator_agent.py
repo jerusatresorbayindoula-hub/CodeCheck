@@ -79,6 +79,9 @@ class OrchestratorAgent:
                         sub.repo_url,
                         assignment.challenge_target_file,
                         public_test_cases=public_cases,
+                        preloaded_files_json=(
+                            sub.files_snapshot_json if sub.repo_url.startswith("upload://") else None
+                        ),
                     )
                 )
                 sub.files_snapshot_json = json.dumps(files, ensure_ascii=False)

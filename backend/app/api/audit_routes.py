@@ -1,0 +1,239 @@
+"""Routes API du Mode Audit de Projet Autonome (/api/audit/*).
+
+Permet a un etudiant d'uploader un dossier / .zip (ou projet demo) + son cahier des charges,
+d'executer les tests en 3 etats + audit securite deterministe (0 LLM), et de « Prouver un correctif »
+sur une copie isolee avec diff avant/apres.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import asdict
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.agents.audit_correlation_agent import AuditCorrelationAgent
+from app.agents.spec_audit_agent import SpecAuditAgent, get_demo_audit_project
+from app.auth.security import require_user
+from app.db.database import get_db
+from app.db.models import ProjectAudit, User
+from app.orchestrator import get_language_adapter, get_llm_client
+from app.sandbox.upload_handler import (
+    UploadSecurityError,
+    collect_safe_uploaded_files,
+    extract_specs_text,
+)
+
+router = APIRouter(prefix="/api/audit", tags=["Audit Projet"])
+
+
+class ProveFixRequest(BaseModel):
+    target_file: str = Field(..., min_length=1, max_length=200)
+    proposed_code: str = Field(..., min_length=1, max_length=200_000)
+
+
+def _serialize_audit(audit: ProjectAudit) -> dict:
+    try:
+        result = json.loads(audit.result_json or "{}")
+    except json.JSONDecodeError:
+        result = {}
+    try:
+        files = json.loads(audit.files_snapshot_json or "[]")
+    except json.JSONDecodeError:
+        files = []
+    try:
+        traces = json.loads(audit.agent_trace_json or "[]")
+    except json.JSONDecodeError:
+        traces = []
+
+    return {
+        "audit_id": audit.id,
+        "project_name": audit.project_name,
+        "source_type": audit.source_type,
+        "specs_text": audit.specs_text,
+        "overall_score": audit.overall_score,
+        "files": files,
+        "agent_traces": traces,
+        "created_at": audit.created_at.isoformat() if audit.created_at else None,
+        **result,
+    }
+
+
+@router.get("/demo-project")
+def get_demo_project():
+    """Retourne un projet de demonstration complet (code avec bugs + failles + cahier des charges)."""
+    return get_demo_audit_project()
+
+
+@router.post("/run")
+async def run_project_audit(
+    project_name: str = Form(default="Mon projet"),
+    specs_text: str = Form(default=""),
+    use_demo: bool = Form(default=False),
+    relative_paths: list[str] = Form(default=[]),
+    files: list[UploadFile] = File(default=[]),
+    specs_file: UploadFile | None = File(default=None),
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Execute un audit complet : cahier des charges (3 etats) + securite statique + empreinte."""
+    source_type = "demo" if use_demo else "upload"
+
+    if use_demo:
+        demo = get_demo_audit_project()
+        captured_files = demo["files"]
+        effective_specs = specs_text.strip() or demo["specs_text"]
+        effective_name = project_name.strip() if project_name.strip() != "Mon projet" else demo["project_name"]
+    else:
+        if not files:
+            raise HTTPException(
+                status_code=400,
+                detail="Veuillez importer un dossier ou une archive .zip (ou activer le projet de démonstration).",
+            )
+        raw_items: list[tuple[str, bytes]] = []
+        for idx, up in enumerate(files):
+            rel_override = (
+                relative_paths[idx].strip()
+                if idx < len(relative_paths) and relative_paths[idx].strip()
+                else (up.filename or f"file_{idx}.py")
+            )
+            content_bytes = await up.read()
+            raw_items.append((rel_override, content_bytes))
+
+        try:
+            captured_files = collect_safe_uploaded_files(raw_items)
+        except UploadSecurityError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        effective_specs = specs_text.strip()
+        if specs_file is not None and specs_file.filename:
+            try:
+                specs_bytes = await specs_file.read()
+                extracted = extract_specs_text(specs_file.filename, specs_bytes)
+                if extracted:
+                    effective_specs = f"{effective_specs}\n\n{extracted}".strip() if effective_specs else extracted
+            except UploadSecurityError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        effective_name = project_name.strip() or "Projet importé"
+
+    if not effective_specs:
+        raise HTTPException(
+            status_code=400,
+            detail="Veuillez fournir un cahier des charges (texte collé ou fichier .md/.txt/.pdf).",
+        )
+
+    adapter = get_language_adapter()
+    llm = get_llm_client()
+    spec_agent = SpecAuditAgent(adapter, llm)
+
+    result, traces = spec_agent.audit_project(
+        files=captured_files,
+        specs_text=effective_specs,
+    )
+
+    audit_id = str(uuid.uuid4())
+    audit = ProjectAudit(
+        id=audit_id,
+        user_id=current_user.id,
+        project_name=effective_name[:160],
+        source_type=source_type,
+        specs_text=effective_specs,
+        files_snapshot_json=json.dumps(captured_files, ensure_ascii=False),
+        result_json=json.dumps(result, ensure_ascii=False),
+        agent_trace_json=json.dumps([asdict(t) for t in traces], ensure_ascii=False),
+        overall_score=float(result.get("overall_score", 0.0)),
+    )
+    db.add(audit)
+    db.flush()
+
+    # Enregistre l'empreinte AST/exigences pour correlation anti-triche a posteriori
+    AuditCorrelationAgent().record_audit_fingerprint(
+        db,
+        audit_id=audit_id,
+        user_id=current_user.id,
+        files=captured_files,
+        specs_text=effective_specs,
+    )
+    db.commit()
+    db.refresh(audit)
+
+    return _serialize_audit(audit)
+
+
+@router.get("/mine")
+def list_my_audits(
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    stmt = select(ProjectAudit).order_by(ProjectAudit.created_at.desc()).limit(30)
+    if current_user.role != "teacher":
+        stmt = stmt.where(ProjectAudit.user_id == current_user.id)
+    audits = list(db.scalars(stmt).all())
+    out = []
+    for a in audits:
+        try:
+            res = json.loads(a.result_json or "{}")
+        except json.JSONDecodeError:
+            res = {}
+        out.append(
+            {
+                "audit_id": a.id,
+                "project_name": a.project_name,
+                "source_type": a.source_type,
+                "overall_score": a.overall_score,
+                "coverage_counts": res.get("coverage_counts", {}),
+                "security_total": (res.get("security") or {}).get("total", 0),
+                "created_at": a.created_at.isoformat() if a.created_at else None,
+            }
+        )
+    return out
+
+
+@router.get("/{audit_id}")
+def get_project_audit(
+    audit_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    audit = db.get(ProjectAudit, audit_id)
+    if not audit:
+        raise HTTPException(status_code=404, detail="Audit introuvable.")
+    if current_user.role != "teacher" and audit.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
+    return _serialize_audit(audit)
+
+
+@router.post("/{audit_id}/prove-fix")
+def prove_audit_fix(
+    audit_id: str,
+    payload: ProveFixRequest,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Teste une correction sur une copie isolee dans la sandbox (avant/apres + diff) sans alterer l'audit."""
+    audit = db.get(ProjectAudit, audit_id)
+    if not audit:
+        raise HTTPException(status_code=404, detail="Audit introuvable.")
+    if current_user.role != "teacher" and audit.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
+
+    try:
+        original_files = json.loads(audit.files_snapshot_json or "[]")
+    except json.JSONDecodeError:
+        original_files = []
+
+    spec_agent = SpecAuditAgent(get_language_adapter(), get_llm_client())
+    try:
+        return spec_agent.prove_fix(
+            original_files=original_files,
+            specs_text=audit.specs_text or "",
+            target_file=payload.target_file,
+            proposed_code=payload.proposed_code,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
