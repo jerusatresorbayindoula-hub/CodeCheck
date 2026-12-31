@@ -213,3 +213,28 @@ class AuditFingerprint(Base):
     signatures_json: Mapped[str] = mapped_column(Text, default="[]")
     spec_ngrams_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# Preuves de correctifs executes sur copie isolee sans jamais alterer la note officielle (#12)
+class FixProof(Base):
+    __tablename__ = "fix_proofs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    submission_id: Mapped[str | None] = mapped_column(
+        ForeignKey("submissions.id", ondelete="CASCADE"), nullable=True
+    )
+    audit_id: Mapped[str | None] = mapped_column(
+        ForeignKey("project_audits.id", ondelete="CASCADE"), nullable=True
+    )
+    author_user_id: Mapped[str] = mapped_column(String(36))
+    author_role: Mapped[str] = mapped_column(String(20), default="student")
+    patched_files_json: Mapped[str] = mapped_column(LONG_TEXT, default="{}")
+    unified_diff: Mapped[str] = mapped_column(LONG_TEXT, default="")
+    before_passed: Mapped[int] = mapped_column(Integer, default=0)
+    before_total: Mapped[int] = mapped_column(Integer, default=0)
+    after_passed: Mapped[int] = mapped_column(Integer, default=0)
+    after_total: Mapped[int] = mapped_column(Integer, default=0)
+    security_fixed_count: Mapped[int] = mapped_column(Integer, default=0)
+    is_proven_green: Mapped[bool] = mapped_column(Boolean, default=False)
+    execution_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
