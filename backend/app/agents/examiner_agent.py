@@ -11,8 +11,10 @@ Principe (dossier d'audit pages 6, 9 et 14) :
 """
 
 import ast
+import hashlib
 import json
 import os
+import random
 import shutil
 import tempfile
 import time
@@ -51,22 +53,52 @@ def _extract_snippet(source: str, func_name: str, fallback_line: int = 1) -> tup
     return "\n".join(lines[start - 1 : end]), start
 
 
-def _ensure_choices_include_answer(expected: str, raw_choices: list | None) -> list[str]:
-    """Garantit que les 4 choix contiennent toujours la vraie reponse prouvee par execution."""
-    fallback_pool = ["None", "0", "ValueError", "TypeError", "[]", "False"]
-    cleaned: list[str] = [expected]
-    seen = {expected.strip()}
+_INFRA_ERRORS = {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs"}
+
+
+def _ensure_choices_include_answer(
+    expected: str,
+    raw_choices: list | None,
+    seed_text: str = "",
+) -> list[str]:
+    """Garantit 4 choix uniques contenant toujours la vraie reponse prouvee, melanges de facon deterministe."""
+    fallback_pool = ["None", "0", "True", "False", "ValueError", "TypeError", "[]"]
+    exp_clean = str(expected).strip()
+    cleaned: list[str] = [exp_clean]
+    seen = {exp_clean, exp_clean.strip("'\"")}
     for cand in list(raw_choices or []) + fallback_pool:
         if not isinstance(cand, str):
             continue
         txt = cand.strip()
-        if not txt or txt in seen:
+        if not txt or txt in seen or txt.strip("'\"") in seen:
             continue
         seen.add(txt)
+        seen.add(txt.strip("'\""))
         cleaned.append(txt)
         if len(cleaned) == 4:
             break
+    if seed_text:
+        seed = int(hashlib.sha256(seed_text.encode("utf-8")).hexdigest()[:8], 16)
+        random.Random(seed).shuffle(cleaned)
     return cleaned
+
+
+def _ensure_question_matches_proof(question_text: str, proof: dict) -> str:
+    """Verifie que l'enonce mentionne bien l'appel exactement execute dans la preuve (evite toute derive LLM)."""
+    fn = str(proof.get("function") or "")
+    args = proof.get("args") or []
+    args_str = ", ".join(repr(a) for a in args)
+    exact_call = f"{fn}({args_str})"
+    q = (question_text or "").strip()
+    if not q:
+        return f"Dans votre code, que renvoie (ou quelle exception lève) l'appel `{exact_call}` ?"
+    # Si le LLM n'a pas repris l'appel exact (ex. a change les arguments), on ancre l'appel exact prouve !
+    if fn not in q or (args_str and args_str.replace(" ", "") not in q.replace(" ", "")):
+        return (
+            f"Pour l'appel exact `{exact_call}` exécuté sur votre code ({proof.get('file', 'fichier')}), "
+            "que renvoie (ou quelle exception lève) votre fonction ?"
+        )
+    return q
 
 
 def _execute_in_temp_workspace(
@@ -233,6 +265,20 @@ class ExaminerAgent:
             target_source=source_code,
             repo_files=repo_files,
         )
+        # Attache les arguments reels des public_test_cases du TP prof sur chaque fonction (TP custom !)
+        try:
+            pub_cases = json.loads(getattr(assignment, "public_test_cases_json", None) or "[]")
+            if not isinstance(pub_cases, list):
+                pub_cases = []
+        except json.JSONDecodeError:
+            pub_cases = []
+        cases_by_fn: dict[str, list[list]] = {}
+        for c in pub_cases:
+            if isinstance(c, dict) and c.get("function") and isinstance(c.get("args"), list):
+                cases_by_fn.setdefault(str(c["function"]), []).append(c["args"])
+        for fn in functions:
+            if fn["name"] in cases_by_fn:
+                fn["sample_args"] = cases_by_fn[fn["name"]]
         fn_map = {f["name"]: f for f in functions}
         combined_code = _format_multi_file_context(sources_by_file) or source_code
 
@@ -303,6 +349,17 @@ class ExaminerAgent:
                     files_snapshot_json=submission.files_snapshot_json,
                 )
                 result_val = str(probe["value"]) if probe.get("ok") else str(probe.get("exception") or "Error")
+                # Ne transforme JAMAIS une erreur d'infrastructure sandbox en "bonne reponse" de QCM !
+                if not probe.get("ok") and result_val in _INFRA_ERRORS:
+                    consecutive_errors += 1
+                    state["journal"].append(
+                        {
+                            "step": state["step_count"],
+                            "choix": choix,
+                            "resultat": f"erreur technique sandbox ({result_val}), choisissez un autre cas",
+                        }
+                    )
+                    continue
                 pkey = f"p{len(state['proofs']) + 1}"
                 state["proofs"][pkey] = {
                     "function": fn_name,
@@ -340,12 +397,19 @@ class ExaminerAgent:
                 proof_file = proof.get("file") or target_file
                 proof_source = sources_by_file.get(proof_file, source_code)
                 free_text = bool(choix.get("free_text", False))
-                question_text = str(choix.get("question") or "").strip()
-                if not question_text:
-                    args_str = ", ".join(repr(a) for a in proof.get("args", []))
-                    question_text = f"Dans votre code, que renvoie `{proof['function']}({args_str})` ?"
+                question_text = _ensure_question_matches_proof(
+                    str(choix.get("question") or "").strip(), proof
+                )
 
-                choices = [] if free_text else _ensure_choices_include_answer(proof["result"], choix.get("choices"))
+                choices = (
+                    []
+                    if free_text
+                    else _ensure_choices_include_answer(
+                        proof["result"],
+                        choix.get("choices"),
+                        seed_text=f"{submission.id}|{pkey}|{proof['result']}",
+                    )
+                )
                 snippet, start_line = _extract_snippet(proof_source, proof["function"], proof.get("lineno", 1))
                 q_id = f"exam-{len(state['history']) + 1}"
 

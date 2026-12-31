@@ -230,6 +230,11 @@ def _simpler_args_for(fn_name: str, functions: list[dict]) -> list[list]:
 
 
 def _varied_args_for(fn_name: str, functions: list[dict], seed: int) -> list[list]:
+    # Priorite absolue aux vrais exemples d'arguments definis par l'enseignant dans ce TP custom !
+    for f in functions:
+        if f.get("name") == fn_name and isinstance(f.get("sample_args"), list) and f["sample_args"]:
+            return list(f["sample_args"])
+
     lower = fn_name.lower()
     n_params = _param_count(fn_name, functions)
     a = 8 + (seed % 7)
