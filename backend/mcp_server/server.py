@@ -33,9 +33,16 @@ def handle_jsonrpc_message(
     default_auth_token: str | None = None,
 ) -> dict[str, Any] | None:
     """Traite une requete MCP JSON-RPC 2.0 et retourne la reponse (ou None pour une notification)."""
+    if not isinstance(message, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32600, "message": "Requête JSON-RPC invalide (objet JSON attendu)."},
+        }
     msg_id = message.get("id")
     method = message.get("method")
-    params = message.get("params") or {}
+    raw_params = message.get("params")
+    params = raw_params if isinstance(raw_params, dict) else {}
 
     if method == "notifications/initialized":
         return None

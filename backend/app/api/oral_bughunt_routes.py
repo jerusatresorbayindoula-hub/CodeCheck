@@ -115,12 +115,12 @@ def start_bug_hunt(
     state = load_examiner_state(sub)
     existing = state.get("bug_hunt")
 
-    if sub.challenge_started_at is None:
-        sub.challenge_started_at = datetime.now(timezone.utc)
-
     if isinstance(existing, dict) and existing.get("buggy_code"):
-        db.commit()
+        if sub.challenge_started_at is None:
+            sub.challenge_started_at = datetime.now(timezone.utc)
+            db.commit()
         remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+        attempts_used = max(int(existing.get("attempts_used", 0)), int(sub.challenge_attempts or 0))
         return {
             "submission_id": sub.id,
             "target_file": existing["target_file"],
@@ -130,9 +130,28 @@ def start_bug_hunt(
             "time_limit_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
             "remaining_seconds": remaining,
             "expired": remaining <= 0,
-            "attempts_used": existing.get("attempts_used", 0),
+            "attempts_used": attempts_used,
             "max_attempts": MAX_CHALLENGE_ATTEMPTS,
         }
+
+    # Anti-contournement : interdit de lancer un nouveau Bug Hunt si le chrono du defi est deja expire
+    # ou si les tentatives maximales du defi classique sont deja epuisees.
+    if sub.challenge_started_at is not None:
+        remaining_before = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+        if remaining_before <= 0:
+            raise HTTPException(
+                status_code=409,
+                detail="Le temps imparti pour le défi est déjà écoulé.",
+            )
+    prior_attempts = int(sub.challenge_attempts or 0)
+    if prior_attempts >= MAX_CHALLENGE_ATTEMPTS:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Nombre maximal de tentatives déjà atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}) pour ce défi.",
+        )
+
+    if sub.challenge_started_at is None:
+        sub.challenge_started_at = datetime.now(timezone.utc)
 
     effective_target = _effective_target_file(sub, assignment)
     source_code = sub.source_code_snapshot or ""
@@ -156,7 +175,7 @@ def start_bug_hunt(
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    hunt_data["attempts_used"] = 0
+    hunt_data["attempts_used"] = prior_attempts
     hunt_data["fixed"] = False
     state["bug_hunt"] = hunt_data
     save_examiner_state(sub, state)
@@ -173,7 +192,7 @@ def start_bug_hunt(
         "time_limit_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
         "remaining_seconds": remaining,
         "expired": remaining <= 0,
-        "attempts_used": 0,
+        "attempts_used": prior_attempts,
         "max_attempts": MAX_CHALLENGE_ATTEMPTS,
     }
 
@@ -208,7 +227,7 @@ def submit_bug_hunt(
             detail="Le temps imparti pour le défi Bug Hunt est écoulé.",
         )
 
-    attempts = int(hunt_data.get("attempts_used", 0))
+    attempts = max(int(hunt_data.get("attempts_used", 0)), int(sub.challenge_attempts or 0))
     if attempts >= MAX_CHALLENGE_ATTEMPTS:
         raise HTTPException(
             status_code=409,

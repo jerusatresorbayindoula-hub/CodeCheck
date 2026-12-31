@@ -246,10 +246,21 @@ def collect_safe_uploaded_files(
     for raw_name, data in uploaded_items:
         if raw_name.lower().endswith(".zip"):
             # Si un .zip est mixe dans le lot, on l'extrait en toute securite
+            # en appliquant strictement les plafonds globaux (fichiers + octets)
             for item in extract_safe_zip(data):
-                if item["path"] not in seen_paths:
-                    seen_paths.add(item["path"])
-                    captured.append(item)
+                if item["path"] in seen_paths:
+                    continue
+                if len(captured) >= MAX_UPLOAD_FILES:
+                    raise UploadSecurityError(
+                        f"Trop de fichiers envoyés (maximum {MAX_UPLOAD_FILES} fichiers autorisés)."
+                    )
+                total_bytes += len(item["content"].encode("utf-8"))
+                if total_bytes > MAX_UPLOAD_TOTAL_BYTES:
+                    raise UploadSecurityError(
+                        f"Taille totale de l'envoi supérieure à {MAX_UPLOAD_TOTAL_BYTES // (1024 * 1024)} Mo."
+                    )
+                seen_paths.add(item["path"])
+                captured.append(item)
             continue
 
         rel_path = _validate_raw_member_path(raw_name)

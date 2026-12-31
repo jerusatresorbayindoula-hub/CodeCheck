@@ -180,9 +180,12 @@ def list_my_audits(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    stmt = select(ProjectAudit).order_by(ProjectAudit.created_at.desc()).limit(30)
-    if current_user.role != "teacher":
-        stmt = stmt.where(ProjectAudit.user_id == current_user.id)
+    stmt = (
+        select(ProjectAudit)
+        .where(ProjectAudit.user_id == current_user.id)
+        .order_by(ProjectAudit.created_at.desc())
+        .limit(30)
+    )
     audits = list(db.scalars(stmt).all())
     out = []
     for a in audits:
@@ -213,7 +216,7 @@ def get_project_audit(
     audit = db.get(ProjectAudit, audit_id)
     if not audit:
         raise HTTPException(status_code=404, detail="Audit introuvable.")
-    if current_user.role != "teacher" and audit.user_id != current_user.id:
+    if audit.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
     return _serialize_audit(audit)
 
@@ -229,7 +232,7 @@ def prove_audit_fix(
     audit = db.get(ProjectAudit, audit_id)
     if not audit:
         raise HTTPException(status_code=404, detail="Audit introuvable.")
-    if current_user.role != "teacher" and audit.user_id != current_user.id:
+    if audit.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
 
     try:

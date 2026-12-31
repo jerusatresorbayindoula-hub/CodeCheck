@@ -763,14 +763,12 @@ export function proveSubmissionFix(
 // --- Spec 01 (#18) : Signaux neutres de correlation Mode Audit -> TP (enseignant) ---
 
 export interface AuditSignalItem {
-  type?: string;
-  severity?: string;
   audit_id?: string;
-  project_name?: string;
-  similarity?: number;
-  delta_minutes?: number;
+  ast_similarity_pct?: number;
+  signature_similarity_pct?: number;
+  spec_similarity_pct?: number;
   same_account?: boolean;
-  message_fr?: string;
+  signal_fr?: string;
   [key: string]: unknown;
 }
 

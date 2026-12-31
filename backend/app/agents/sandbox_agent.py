@@ -290,4 +290,14 @@ class SandboxTestAgent:
         return test_res, trace
 
     def cleanup(self, repo_dir: Path | None) -> None:
+        import shutil
+
         self.adapter.cleanup_repo(repo_dir)
+        # Nettoie aussi les dossiers temporaires upload:// meme si l'adaptateur (ex. mock) est un no-op
+        if (
+            repo_dir is not None
+            and repo_dir.name == "repo"
+            and repo_dir.parent.name.startswith("codecheck_repo_")
+            and repo_dir.parent.exists()
+        ):
+            shutil.rmtree(repo_dir.parent, ignore_errors=True)

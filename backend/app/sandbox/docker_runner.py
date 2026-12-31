@@ -540,8 +540,8 @@ class DockerSandboxRunner:
                 "evidence": f"{func_name}({args_display}) -> TimeoutError",
             }
 
-        active_marker = nonce_marker if nonce_marker in stdout else PROBE_MARKER
-        if active_marker not in stdout:
+        # Exige strictement le marqueur aleatoire nonce_marker (empeche toute forge via PROBE_MARKER statique)
+        if nonce_marker not in stdout:
             return {
                 "ok": False,
                 "value": None,
@@ -549,8 +549,26 @@ class DockerSandboxRunner:
                 "evidence": f"{func_name}({args_display}) -> SandboxError",
             }
 
-        raw_json = stdout.split(active_marker, 1)[1].strip().splitlines()[0]
-        parsed = json.loads(raw_json)
-        outcome = parsed["value"] if parsed.get("ok") else parsed.get("exception")
+        raw_tail = stdout.split(nonce_marker, 1)[1].strip()
+        raw_lines = raw_tail.splitlines()
+        if not raw_lines:
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "SandboxError",
+                "evidence": f"{func_name}({args_display}) -> SandboxError",
+            }
+        try:
+            parsed = json.loads(raw_lines[0])
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON probe non-objet")
+        except (json.JSONDecodeError, ValueError, TypeError):
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "SandboxError",
+                "evidence": f"{func_name}({args_display}) -> SandboxError",
+            }
+        outcome = parsed.get("value") if parsed.get("ok") else parsed.get("exception")
         parsed["evidence"] = f"{func_name}({args_display}) -> {outcome}"
         return parsed
