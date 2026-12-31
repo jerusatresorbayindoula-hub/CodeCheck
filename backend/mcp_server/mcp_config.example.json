@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "codecheck": {
+      "command": "python",
+      "args": ["-m", "mcp_server.server"],
+      "cwd": "./backend",
+      "env": {
+        "CODECHECK_MCP_TOKEN": "<VOTRE_JWT_ENSEIGNANT_OU_ETUDIANT>"
+      }
+    }
+  }
+}
