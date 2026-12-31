@@ -114,11 +114,29 @@ fn split_json_array(raw: &str) -> Result<Vec<String>, &'static str> {
 
 fn extract_param_types(source: &str, func_name: &str) -> Vec<String> {
     let needle = format!("fn {}", func_name);
-    let idx = match source.find(&needle) {
-        Some(i) => i,
+    let mut search_from = 0usize;
+    let mut found_after: Option<&str> = None;
+    while let Some(rel) = source[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let after_name = &source[start + needle.len()..];
+        let next_ch = after_name.chars().next();
+        let valid_boundary = matches!(next_ch, Some('(' | '<' | ' ' | '\t' | '\n' | '\r'));
+        let prev_ok = start == 0
+            || !source[..start]
+                .chars()
+                .next_back()
+                .map(|c| c.is_ascii_alphanumeric() || c == '_')
+                .unwrap_or(false);
+        if valid_boundary && prev_ok {
+            found_after = Some(after_name);
+            break;
+        }
+        search_from = start + needle.len();
+    }
+    let rest = match found_after {
+        Some(r) => r,
         None => return vec![],
     };
-    let rest = &source[idx + needle.len()..];
     let open = match rest.find('(') {
         Some(i) => i,
         None => return vec![],
@@ -188,13 +206,17 @@ fn rust_expr_for_arg(raw_json: &str, ty: &str) -> String {
     r.to_string()
 }
 
-// Supprime un eventuel `fn main() { ... }` du fichier etudiant pour eviter un conflit de symbole
+// Supprime un eventuel `fn main() { ... }` ou `pub fn main() { ... }` du fichier etudiant
 fn strip_student_main(src: &str) -> String {
     let mut out = String::new();
     let bytes = src.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if src[i..].starts_with("fn main(") {
+        let is_main = src[i..].starts_with("pub fn main(")
+            || src[i..].starts_with("pub fn main (")
+            || src[i..].starts_with("fn main(")
+            || src[i..].starts_with("fn main (");
+        if is_main {
             if let Some(brace_rel) = src[i..].find('{') {
                 let mut j = i + brace_rel + 1;
                 let mut depth = 1i32;
@@ -300,6 +322,7 @@ impl<T: CcToJson, E: std::fmt::Debug> CcToJson for Result<T, E> {{
 
 fn main() {{
     let marker = {marker_lit};
+    std::panic::set_hook(Box::new(|_| {{}}));
     let outcome = std::panic::catch_unwind(|| {{
         let res = {func_name}({call_args_str});
         res.cc_to_json()

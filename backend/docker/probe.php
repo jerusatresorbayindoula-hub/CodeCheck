@@ -23,7 +23,9 @@ if ($argc < 4) {
 }
 
 $rawTarget = trim(str_replace('\\', '/', $argv[1]));
-$rawTarget = ltrim($rawTarget, './');
+while (str_starts_with($rawTarget, './')) {
+    $rawTarget = substr($rawTarget, 2);
+}
 $funcName = trim($argv[2]);
 $argsJson = $argv[3];
 
@@ -49,6 +51,17 @@ if (!file_exists($candidate)) {
 if (is_link($candidate)) {
     cc_emit($marker, ['ok' => false, 'value' => null, 'exception' => 'InvalidTargetPath']);
     exit(0);
+}
+$curParent = dirname($candidate);
+while (strlen($curParent) >= strlen($workspaceRoot) && $curParent !== dirname($curParent)) {
+    if (is_link($curParent)) {
+        cc_emit($marker, ['ok' => false, 'value' => null, 'exception' => 'InvalidTargetPath']);
+        exit(0);
+    }
+    if ($curParent === $workspaceRoot) {
+        break;
+    }
+    $curParent = dirname($curParent);
 }
 $resolved = realpath($candidate);
 if ($resolved === false || $rootReal === false || ($resolved !== $rootReal && !str_starts_with($resolved, $rootReal . DIRECTORY_SEPARATOR))) {

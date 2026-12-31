@@ -441,3 +441,173 @@ module.exports = { moyenne };
     )
     data_exc = json.loads(proc_exc.stdout.rsplit(marker, 1)[1].strip().splitlines()[0])
     assert data_exc == {"ok": False, "value": None, "exception": "RangeError"}
+
+
+@pytest.mark.skipif(shutil.which("dart") is None, reason="Dart SDK non installé localement")
+def test_live_dart_probe_executes_and_isolates_print(tmp_path: Path):
+    """M4 : Execute reellement backend/docker/probe.dart via Dart 3 SDK : print isole, float et ArgumentError."""
+    dart_file = tmp_path / "stats.dart"
+    dart_file.write_text(
+        """
+double moyenne(List<num> notes) {
+  print('BRUIT ETUDIANT');
+  if (notes.isEmpty) throw ArgumentError('liste vide');
+  return notes.reduce((a, b) => a + b) / notes.length;
+}
+""",
+        encoding="utf-8",
+    )
+    marker = "___CC_LIVE_DART_TEST_1a2b3c___"
+    env = dict(os.environ)
+    env["CODECHECK_PROBE_MARKER"] = marker
+
+    proc_ok = subprocess.run(
+        [shutil.which("dart") or "dart", "run", str(DOCKER_DIR / "probe.dart"), "stats.dart", "moyenne", json.dumps([[10, 14, 16]])],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert marker in proc_ok.stdout, proc_ok.stderr
+    data_ok = json.loads(proc_ok.stdout.rsplit(marker, 1)[1].strip().splitlines()[0])
+    assert data_ok["ok"] is True
+    assert abs(data_ok["value"] - 13.3333333333) < 1e-4
+
+    proc_exc = subprocess.run(
+        [shutil.which("dart") or "dart", "run", str(DOCKER_DIR / "probe.dart"), "stats.dart", "moyenne", json.dumps([[]])],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    data_exc = json.loads(proc_exc.stdout.rsplit(marker, 1)[1].strip().splitlines()[0])
+    assert data_exc == {"ok": False, "value": None, "exception": "ArgumentError"}
+
+
+def test_multilang_examiner_oral_defense_and_bughunt_agents():
+    """M1, M2, M3, M7, M8 : Verifie ExaminerAgent, OralDefenseAgent et BugHuntAgent sur JS/Java/Dart/Rust."""
+    from app.agents.bug_hunt_agent import BugHuntAgent
+    from app.agents.examiner_agent import ExaminerAgent
+    from app.agents.oral_defense_agent import _build_oral_questions
+    from app.api.routes import _effective_target_file
+    from app.db.database import SessionLocal
+    from app.db.models import Assignment, Submission
+    from app.llm.fallback import FallbackLLMClient
+
+    # M7 : arrow function JS sans parentheses & skip constructeur Dart
+    js_single = "export const triple = x => x * 3;\n"
+    assert [f["name"] for f in analyze_source(js_single, "a.js", language="javascript")] == ["triple"]
+    dart_cls = "class Calc { Calc(int x) {} }\nint add(int a, int b) { return a + b; }\n"
+    assert [f["name"] for f in analyze_source(dart_cls, "calc.dart", language="dart")] == ["add"]
+
+    # M2 & M8 : OralDefenseAgent + _effective_target_file sur Java
+    java_code = (
+        "public class Stats {\n"
+        "  public static int somme(int a, int b) { return a + b; }\n"
+        "  public static double moyenne(int[] notes) { if (notes.length == 0) throw new IllegalArgumentException(); return 0; }\n"
+        "}\n"
+    )
+    sub_java = Submission(
+        id="sub-oral-java",
+        assignment_id="tp-java-oral",
+        student_name="Awa Java",
+        repo_url="upload://java",
+        status="ready",
+        source_code_snapshot=java_code,
+        files_snapshot_json=json.dumps([{"path": "src/Stats.java", "content": java_code}]),
+    )
+    assign_java = Assignment(
+        id="tp-java-oral",
+        class_code="L3GL-ISI",
+        teacher_name="Prof",
+        title="TP Java",
+        language="java",
+        public_tests_path=".",
+        hidden_tests_path=".",
+        challenge_prompt="Test",
+        challenge_target_file="auto",
+    )
+    assert _effective_target_file(sub_java, assign_java) == "src/Stats.java"
+    oral_qs = _build_oral_questions(sub_java, language="fr", programming_language="java")
+    assert len(oral_qs) == 2
+    assert {q["function"] for q in oral_qs} == {"somme", "moyenne"}
+    assert all(q["file"] == "src/Stats.java" for q in oral_qs)
+
+    # M3 : BugHuntAgent sur JavaScript (mutation <= -> < ou + -> - verifiee par adaptateur)
+    js_code = "export function somme(a, b) {\n  return a + b;\n}\n"
+
+    class _JsInlineAdapter:
+        language = "javascript"
+        supports_server_side_cases = True
+
+        def call_function(self, repo_dir: Path, target_file: str, func_name: str, args: list) -> dict:
+            src = (repo_dir / target_file).read_text(encoding="utf-8")
+            a, b = args[0], args[1]
+            if "a - b" in src:
+                return {"ok": True, "value": a - b, "exception": None}
+            return {"ok": True, "value": a + b, "exception": None}
+
+    bh_agent = BugHuntAgent(_JsInlineAdapter())
+    hunt, _ = bh_agent.generate_bug_hunt(
+        source_code=js_code,
+        target_file="stats.js",
+        public_test_cases=[{"function": "somme", "args": [10, 4], "expected": 14}],
+    )
+    assert "a - b" in hunt["buggy_code"]
+    eval_res, _ = bh_agent.evaluate_fix(
+        buggy_code=hunt["buggy_code"],
+        repaired_code=js_code,
+        target_file="stats.js",
+        verification_cases=hunt["verification_cases"],
+    )
+    assert eval_res["fixed"] is True
+
+    # M1 : ExaminerAgent sur Rust (ne crash plus avec SyntaxError Python !)
+    rust_code = "pub fn doubler(x: i32) -> i32 { x * 2 }\n"
+
+    class _RustInlineAdapter:
+        language = "rust"
+        supports_server_side_cases = True
+
+        def call_function(self, repo_dir: Path, target_file: str, func_name: str, args: list) -> dict:
+            return {"ok": True, "value": args[0] * 2, "exception": None}
+
+    with TestClient(app):
+        with SessionLocal() as db:
+            a_rust = Assignment(
+                id="tp-rust-examiner-m1",
+                class_code="L3GL-ISI",
+                teacher_name="Prof",
+                title="TP Rust",
+                language="rust",
+                public_tests_path=".",
+                hidden_tests_path=".",
+                challenge_prompt="Test",
+                challenge_target_file="auto",
+                public_test_cases_json=json.dumps([{"function": "doubler", "args": [7], "expected": 14}]),
+            )
+            s_rust = Submission(
+                id="sub-rust-examiner-m1",
+                assignment_id=a_rust.id,
+                student_name="Moussa Rust",
+                repo_url="upload://rust",
+                status="ready",
+                source_code_snapshot=rust_code,
+                files_snapshot_json=json.dumps([{"path": "src/stats.rs", "content": rust_code}]),
+            )
+            db.add(a_rust)
+            db.add(s_rust)
+            db.commit()
+            try:
+                ex = ExaminerAgent(adapter=_RustInlineAdapter(), llm=FallbackLLMClient())
+                st = ex.advance_until_question_or_done(db, s_rust, a_rust)
+                assert st["pending_question"] is not None
+                assert st["pending_question"]["function"] == "doubler"
+                assert st["pending_question"]["file"] == "src/stats.rs"
+            finally:
+                db.delete(s_rust)
+                db.delete(a_rust)
+                db.commit()
+

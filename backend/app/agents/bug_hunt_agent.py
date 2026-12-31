@@ -90,12 +90,37 @@ def _run_probe(
         return {"ok": False, "value": None, "exception": type(exc).__name__}
 
 
-def _discover_probe_cases(source_code: str, public_test_cases: list[dict] | None = None) -> list[dict]:
-    """Construit des cas d'execution pertinents depuis les tests publics ou l'AST du fichier."""
+def _discover_probe_cases(
+    source_code: str,
+    public_test_cases: list[dict] | None = None,
+    language: str = "python",
+) -> list[dict]:
+    """Construit des cas d'execution pertinents depuis les tests publics ou l'analyseur du fichier."""
     cases: list[dict] = []
     for c in public_test_cases or []:
         if isinstance(c, dict) and c.get("function") and isinstance(c.get("args"), list):
             cases.append({"function": c["function"], "args": c["args"]})
+
+    if language != "python":
+        from app.analysis.multilang_analyzer import analyze_source
+
+        for fn in analyze_source(source_code, "source", language=language):
+            nargs = len(fn.get("args") or [])
+            fname = fn["name"]
+            if nargs == 1:
+                for sample in ([10, 14, 16], [0, 20, -2, 25], [], [5]):
+                    cases.append({"function": fname, "args": [sample]})
+            elif nargs == 2:
+                cases.append({"function": fname, "args": [10, 2]})
+                cases.append({"function": fname, "args": [0, 5]})
+        dedup_ml: list[dict] = []
+        seen_ml: set[str] = set()
+        for item in cases:
+            key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+            if key not in seen_ml:
+                seen_ml.add(key)
+                dedup_ml.append(item)
+        return dedup_ml[:10]
 
     try:
         tree = ast.parse(source_code)
@@ -226,6 +251,46 @@ def _generate_ast_mutations(source_code: str) -> list[dict]:
     return mutations[:12]
 
 
+def _generate_multilang_mutations(source_code: str) -> list[dict]:
+    """Genere des mutations deterministes d'operateurs pour JS, Java, PHP, Dart et Rust."""
+    import re as _re
+
+    swaps = [
+        (r"<=", "<", "mutation_comparaison", "Opérateur de comparaison <= muté en <"),
+        (r">=", ">", "mutation_comparaison", "Opérateur de comparaison >= muté en >"),
+        (r"===", "!==", "mutation_comparaison", "Opérateur d'égalité === muté en !=="),
+        (r"==", "!=", "mutation_comparaison", "Opérateur d'égalité == muté en !="),
+        (r"&&", "||", "mutation_booleenne", "Opérateur booléen && muté en ||"),
+        (r"\|\|", "&&", "mutation_booleenne", "Opérateur booléen || muté en &&"),
+        (r"(?<!\+)\+(?!\+|=)", "-", "mutation_arithmetique", "Opérateur arithmétique + muté en -"),
+        (r"(?<!-)-(?!-|>|=)", "+", "mutation_arithmetique", "Opérateur arithmétique - muté en +"),
+    ]
+    mutations: list[dict] = []
+    lines = source_code.splitlines()
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("//", "/*", "*", "#", "import ", "package ", "use ")):
+            continue
+        for pattern, repl, mtype, desc in swaps:
+            for match in _re.finditer(pattern, line):
+                mutated_line = line[: match.start()] + repl + line[match.end() :]
+                new_lines = list(lines)
+                new_lines[lineno - 1] = mutated_line
+                mutated_code = "\n".join(new_lines) + ("\n" if source_code.endswith("\n") else "")
+                if mutated_code != source_code:
+                    mutations.append(
+                        {
+                            "code": mutated_code,
+                            "mutation_type": mtype,
+                            "description_prof": desc,
+                            "lineno": lineno,
+                        }
+                    )
+                if len(mutations) >= 12:
+                    return mutations
+    return mutations
+
+
 class BugHuntAgent:
     """Injecte un bug AST verifie par execution sandbox dans le code de l'etudiant et evalue la reparation."""
 
@@ -244,9 +309,13 @@ class BugHuntAgent:
         files_snapshot_json: str | None = None,
         public_test_cases: list[dict] | None = None,
     ) -> tuple[dict, AgentStepTrace]:
+        from app.languages.registry import allowed_extensions_for_language, normalize_language
+
         t0 = time.perf_counter()
-        safe_rel = normalize_safe_relpath(target_file, require_py=True)
-        probe_cases = _discover_probe_cases(source_code, public_test_cases)
+        adapter_lang = normalize_language(getattr(self.adapter, "language", "python"))
+        exts = allowed_extensions_for_language(adapter_lang)
+        safe_rel = normalize_safe_relpath(target_file, require_py=False, allowed_extensions=exts)
+        probe_cases = _discover_probe_cases(source_code, public_test_cases, language=adapter_lang)
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_bughunt_"))
         try:
@@ -256,6 +325,7 @@ class BugHuntAgent:
                 files_snapshot_json=files_snapshot_json,
                 override_relpath=safe_rel,
                 override_content=source_code,
+                allowed_override_extensions=exts,
             )
             baseline: list[dict] = []
             for case in probe_cases:
@@ -265,8 +335,12 @@ class BugHuntAgent:
                     continue
                 baseline.append({"case": case, "result": res})
 
-            # 2. Teste chaque mutation AST jusqu'a en trouver une qui casse reellement au moins 1 cas
-            mutations = _generate_ast_mutations(source_code)
+            # 2. Teste chaque mutation jusqu'a en trouver une qui casse reellement au moins 1 cas
+            mutations = (
+                _generate_ast_mutations(source_code)
+                if adapter_lang == "python"
+                else _generate_multilang_mutations(source_code)
+            )
             selected: dict | None = None
             broken_cases: list[dict] = []
 
@@ -276,6 +350,7 @@ class BugHuntAgent:
                     files_snapshot_json=files_snapshot_json,
                     override_relpath=safe_rel,
                     override_content=mut["code"],
+                    allowed_override_extensions=exts,
                 )
                 diffs_found: list[dict] = []
                 for item in baseline:
@@ -368,8 +443,12 @@ class BugHuntAgent:
         verification_cases: list[dict],
         files_snapshot_json: str | None = None,
     ) -> tuple[dict, AgentStepTrace]:
+        from app.languages.registry import allowed_extensions_for_language, normalize_language
+
         t0 = time.perf_counter()
-        safe_rel = normalize_safe_relpath(target_file, require_py=True)
+        adapter_lang = normalize_language(getattr(self.adapter, "language", "python"))
+        exts = allowed_extensions_for_language(adapter_lang)
+        safe_rel = normalize_safe_relpath(target_file, require_py=False, allowed_extensions=exts)
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_bughunt_eval_"))
         passed = 0
         total = len(verification_cases)
@@ -381,6 +460,7 @@ class BugHuntAgent:
                 files_snapshot_json=files_snapshot_json,
                 override_relpath=safe_rel,
                 override_content=repaired_code,
+                allowed_override_extensions=exts,
             )
             for vc in verification_cases:
                 res = _run_probe(self.adapter, tmp_dir, safe_rel, vc["function"], vc["args"])

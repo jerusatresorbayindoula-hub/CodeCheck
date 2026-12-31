@@ -184,7 +184,7 @@ public class Probe {
         }
     }
 
-    private static Object coerceArg(Object raw, Class<?> targetType) {
+    private static Object coerceArg(Object raw, Class<?> targetType, Type genericType) {
         if (raw == null) return null;
         if (targetType == int.class || targetType == Integer.class) return ((Number) raw).intValue();
         if (targetType == long.class || targetType == Long.class) return ((Number) raw).longValue();
@@ -215,6 +215,17 @@ public class Probe {
                 return arr;
             }
             if (List.class.isAssignableFrom(targetType) || targetType == Collection.class || targetType == Object.class) {
+                if (genericType instanceof ParameterizedType) {
+                    Type[] typeArgs = ((ParameterizedType) genericType).getActualTypeArguments();
+                    if (typeArgs.length == 1 && typeArgs[0] instanceof Class<?>) {
+                        Class<?> elemCls = (Class<?>) typeArgs[0];
+                        List<Object> converted = new ArrayList<>(list.size());
+                        for (Object item : list) {
+                            converted.add(coerceArg(item, elemCls, elemCls));
+                        }
+                        return converted;
+                    }
+                }
                 return list;
             }
         }
@@ -259,7 +270,15 @@ public class Probe {
                 emit(realOut, false, "null", "FileNotFoundError");
                 return;
             }
-            if (Files.isSymbolicLink(targetPath) || !targetPath.toRealPath().startsWith(workspaceRoot.toRealPath())) {
+            Path curCheck = targetPath;
+            while (curCheck != null && !curCheck.equals(workspaceRoot) && curCheck.startsWith(workspaceRoot)) {
+                if (Files.isSymbolicLink(curCheck)) {
+                    emit(realOut, false, "null", "InvalidTargetPath");
+                    return;
+                }
+                curCheck = curCheck.getParent();
+            }
+            if (!targetPath.toRealPath().startsWith(workspaceRoot.toRealPath())) {
                 emit(realOut, false, "null", "InvalidTargetPath");
                 return;
             }
@@ -315,9 +334,11 @@ public class Probe {
                 }
                 chosen.setAccessible(true);
                 Class<?>[] paramTypes = chosen.getParameterTypes();
+                Type[] genericParamTypes = chosen.getGenericParameterTypes();
                 Object[] invokeArgs = new Object[paramTypes.length];
                 for (int i = 0; i < paramTypes.length; i++) {
-                    invokeArgs[i] = coerceArg(parsedArgs.get(i), paramTypes[i]);
+                    Type gType = i < genericParamTypes.length ? genericParamTypes[i] : paramTypes[i];
+                    invokeArgs[i] = coerceArg(parsedArgs.get(i), paramTypes[i], gType);
                 }
                 Object instance = Modifier.isStatic(chosen.getModifiers()) ? null : cls.getDeclaredConstructor().newInstance();
                 Object result = chosen.invoke(instance, invokeArgs);
