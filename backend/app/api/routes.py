@@ -374,7 +374,12 @@ async def create_submission_upload(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    from app.sandbox.upload_handler import UploadSecurityError, collect_safe_uploaded_files
+    from app.sandbox.upload_handler import (
+        MAX_UPLOAD_TOTAL_BYTES,
+        UploadSecurityError,
+        collect_safe_uploaded_files,
+        read_upload_bounded,
+    )
 
     assignment = db.get(Assignment, assignment_id)
     if not assignment:
@@ -396,13 +401,19 @@ async def create_submission_upload(
         raise HTTPException(status_code=400, detail="Le nom de l'étudiant est requis.")
 
     raw_items: list[tuple[str, bytes]] = []
+    remaining_budget = MAX_UPLOAD_TOTAL_BYTES
     for idx, up in enumerate(files):
         rel = (
             relative_paths[idx].strip()
             if idx < len(relative_paths) and relative_paths[idx].strip()
             else (up.filename or f"file_{idx}.py")
         )
-        raw_items.append((rel, await up.read()))
+        try:
+            content_bytes = await read_upload_bounded(up, max_bytes=remaining_budget)
+        except UploadSecurityError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        remaining_budget -= len(content_bytes)
+        raw_items.append((rel, content_bytes))
 
     try:
         captured_files = collect_safe_uploaded_files(raw_items)
@@ -751,16 +762,32 @@ def get_challenge(
 
     remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
 
+    # Anti-triche Bug Hunt : une fois le mode Bug Hunt demarre, ne jamais exposer
+    # le code original intact a l'etudiant via GET /challenge tant que le Bug Hunt est actif.
+    ex_state = load_examiner_state(sub)
+    bug_hunt = ex_state.get("bug_hunt")
+    bug_hunt_active = isinstance(bug_hunt, dict) and bool(bug_hunt.get("buggy_code"))
+    starter_code = sub.challenge_submitted_code or sub.source_code_snapshot or ""
+    if (
+        bug_hunt_active
+        and current_user.role != "teacher"
+        and not bug_hunt.get("fixed")
+        and remaining > 0
+        and (bug_hunt.get("attempts_used") or 0) < MAX_CHALLENGE_ATTEMPTS
+    ):
+        starter_code = str(bug_hunt["buggy_code"])
+
     effective_target = _effective_target_file(sub, assignment)
     return ChallengeResponse(
         prompt=assignment.challenge_prompt,
         target_file=effective_target,
-        starter_code=sub.challenge_submitted_code or sub.source_code_snapshot or "",
+        starter_code=starter_code,
         time_limit_seconds=CHALLENGE_TIME_LIMIT_SECONDS,
         remaining_seconds=remaining,
         expired=(remaining <= 0),
         attempts_used=sub.challenge_attempts or 0,
         max_attempts=MAX_CHALLENGE_ATTEMPTS,
+        bug_hunt_active=bug_hunt_active,
     )
 
 
@@ -783,6 +810,14 @@ def submit_challenge(
         raise HTTPException(
             status_code=409,
             detail="Vous devez d'abord ouvrir le défi afin de démarrer le chronomètre avant de soumettre votre code.",
+        )
+
+    ex_state = load_examiner_state(sub)
+    bug_hunt = ex_state.get("bug_hunt")
+    if isinstance(bug_hunt, dict) and bug_hunt.get("buggy_code") and current_user.role != "teacher":
+        raise HTTPException(
+            status_code=409,
+            detail="Le mode Bug Hunt est actif pour cette soumission : soumettez votre réparation dans l'onglet Bug Hunt.",
         )
 
     remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
@@ -1097,7 +1132,7 @@ def _sanitize_csv_cell(value: object) -> str:
     if value is None:
         return ""
     text = str(value)
-    if text.startswith(_CSV_FORMULA_PREFIXES):
+    if text.startswith(_CSV_FORMULA_PREFIXES) or text.lstrip().startswith(_CSV_FORMULA_PREFIXES):
         return f"'{text}"
     return text
 

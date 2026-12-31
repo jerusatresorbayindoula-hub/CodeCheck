@@ -188,6 +188,18 @@ function DefiPage() {
             ? data.remaining_seconds
             : data.time_limit_seconds ?? 60
         );
+        if (data.bug_hunt_active) {
+          setDefiMode("bughunt");
+          startBugHunt(submissionId)
+            .then((bh) => {
+              setBugHunt(bh);
+              setCode(bh.buggy_code);
+              setRemainingSeconds(bh.remaining_seconds);
+            })
+            .catch(() => {
+              // starter_code deja verrouille sur buggy_code par le backend
+            });
+        }
       })
       .catch((err) => {
         setErreur(
@@ -312,7 +324,14 @@ function DefiPage() {
               <button
                 type="button"
                 className={defiMode === "classic" ? "defi-bouton-principal" : "defi-bouton-secondaire"}
+                disabled={Boolean(bugHunt || challenge?.bug_hunt_active)}
+                title={
+                  bugHunt || challenge?.bug_hunt_active
+                    ? "Mode Bug Hunt verrouillé jusqu'à la fin du défi"
+                    : undefined
+                }
                 onClick={() => {
+                  if (bugHunt || challenge?.bug_hunt_active) return;
                   setDefiMode("classic");
                   setCode(challenge?.starter_code || "");
                   setErreur("");

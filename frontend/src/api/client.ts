@@ -759,3 +759,78 @@ export function proveSubmissionFix(
     }
   );
 }
+
+// --- Spec 01 (#18) : Signaux neutres de correlation Mode Audit -> TP (enseignant) ---
+
+export interface AuditSignalItem {
+  type?: string;
+  severity?: string;
+  audit_id?: string;
+  project_name?: string;
+  similarity?: number;
+  delta_minutes?: number;
+  same_account?: boolean;
+  message_fr?: string;
+  [key: string]: unknown;
+}
+
+export interface SubmissionAuditSignalsResponse {
+  submission_id: string;
+  assignment_id: string;
+  allow_self_audit: boolean;
+  count: number;
+  signals: AuditSignalItem[];
+}
+
+export function getSubmissionAuditSignals(
+  submissionId: string
+): Promise<SubmissionAuditSignalsResponse> {
+  return request<SubmissionAuditSignalsResponse>(
+    `/submissions/${encodeURIComponent(submissionId)}/audit-signals`
+  );
+}
+
+// --- Export CSV Enseignant (GET /api/analytics/class/export.csv) ---
+
+export async function downloadClassAnalyticsCsv(
+  assignmentId?: string
+): Promise<string> {
+  const qs = assignmentId
+    ? `?assignment_id=${encodeURIComponent(assignmentId)}`
+    : "";
+  const token = getStoredToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+
+  const res = await fetch(`${API_BASE}/analytics/class/export.csv${qs}`, {
+    method: "GET",
+    headers,
+  });
+  if (!res.ok) {
+    let detail = `Erreur export CSV (${res.status})`;
+    try {
+      const data = (await res.json()) as { detail?: string };
+      if (data?.detail) detail = data.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+
+  const cd = res.headers.get("Content-Disposition") || "";
+  const match = cd.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1] || "codecheck-export.csv";
+
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+  return filename;
+}

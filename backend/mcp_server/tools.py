@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.security import decode_access_token
-from app.config import ASSIGNMENTS_DIR, SANDBOX_DOCKER_IMAGE
+from app.config import ASSIGNMENTS_DIR, SANDBOX_DOCKER_IMAGE, is_host_probe_allowed
 from app.db.database import SessionLocal
 from app.db.models import Assignment, ClassRoom, Submission, User
 from app.orchestrator import get_language_adapter, get_llm_client
@@ -38,6 +39,7 @@ from app.reports.oral_sheet import build_class_analytics, build_oral_sheet
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 from app.sandbox.image_builder import (
     DependencyValidationError,
+    build_assignment_image,
     make_tp_image_tag,
     validate_dependencies,
 )
@@ -307,6 +309,13 @@ def tool_create_tp_with_sandbox(
         db.add(assignment)
         db.commit()
 
+        if has_deps:
+            threading.Thread(
+                target=build_assignment_image,
+                args=(assignment.id, validated_deps),
+                daemon=True,
+            ).start()
+
         return {
             "assignment_id": assignment.id,
             "title": assignment.title,
@@ -411,6 +420,11 @@ def tool_run_practice_sandbox(
             if getattr(adapter, "supports_server_side_cases", False):
                 probe = adapter.call_function(tmp_dir, safe_rel, function_name, args or [])
             else:
+                if not is_host_probe_allowed():
+                    raise MCPAccessError(
+                        "Exécution hors Docker désactivée par sécurité : activez LANGUAGE_ADAPTER=docker.",
+                        status_code=403,
+                    )
                 proc = subprocess.run(
                     [
                         sys.executable,

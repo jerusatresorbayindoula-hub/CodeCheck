@@ -23,9 +23,11 @@ import {
 import {
   getLastSubmissionId,
   getReport,
+  getSubmissionAuditSignals,
   getSubmissionFixProofs,
   setLastSubmissionId,
   validateReport,
+  type SubmissionAuditSignalsResponse,
   type SubmissionFixProofItem,
   type SubmissionFixProofsResponse,
 } from "../api/client";
@@ -293,6 +295,7 @@ function RapportPage() {
   const [showAgentTrace, setShowAgentTrace] = useState(false);
   const [reviewTab, setReviewTab] = useState<"exigences" | "anomalies" | "soutenance" | "correctif">("exigences");
   const [fixData, setFixData] = useState<SubmissionFixProofsResponse | null>(null);
+  const [auditSignals, setAuditSignals] = useState<SubmissionAuditSignalsResponse | null>(null);
   const [fixModalOpen, setFixModalOpen] = useState(false);
 
   useEffect(() => {
@@ -308,10 +311,12 @@ function RapportPage() {
     Promise.all([
       getReport(submissionId),
       getSubmissionFixProofs(submissionId).catch(() => null),
+      isTeacher ? getSubmissionAuditSignals(submissionId).catch(() => null) : Promise.resolve(null),
     ])
-      .then(([data, fp]) => {
+      .then(([data, fp, sigs]) => {
         setReport(data);
         setFixData(fp);
+        setAuditSignals(sigs);
         if (
           data.teacher_validation === "approved" ||
           data.teacher_validation === "oral_review_needed" ||
@@ -691,6 +696,78 @@ function RapportPage() {
                             </div>
                           ))}
                         </div>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {isTeacher && auditSignals && (
+                  <section className="rapport-conseils">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap", marginBottom: "8px" }}>
+                      <h2 style={{ margin: 0 }}>
+                        Signaux de corrélation Mode Audit (0 LLM)
+                      </h2>
+                      <span
+                        style={{
+                          fontSize: "12px",
+                          fontWeight: 600,
+                          padding: "4px 10px",
+                          borderRadius: "999px",
+                          border: "1px solid var(--bordure)",
+                          background: auditSignals.allow_self_audit
+                            ? "rgba(34, 197, 94, 0.14)"
+                            : auditSignals.count > 0
+                              ? "rgba(251, 146, 60, 0.16)"
+                              : "rgba(34, 197, 94, 0.14)",
+                          color: auditSignals.allow_self_audit
+                            ? "#4ade80"
+                            : auditSignals.count > 0
+                              ? "#fb923c"
+                              : "#4ade80",
+                        }}
+                      >
+                        {auditSignals.allow_self_audit
+                          ? "Auto-audit autorisé sur ce TP"
+                          : auditSignals.count > 0
+                            ? `${auditSignals.count} signal(aux) factuel(s)`
+                            : "Aucun signal détecté"}
+                      </span>
+                    </div>
+
+                    {auditSignals.signals.length === 0 ? (
+                      <p style={{ margin: 0, fontSize: "13.5px", color: "var(--texte-secondaire)" }}>
+                        {auditSignals.allow_self_audit
+                          ? "Ce TP autorise explicitement le Mode Audit Autonome avant rendu (0 % faux positifs)."
+                          : "Aucun audit préalable similaire à cette copie n'a été détecté avant le rendu."}
+                      </p>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                        {auditSignals.signals.map((sig, idx) => (
+                          <div
+                            key={`${sig.audit_id || idx}`}
+                            style={{
+                              padding: "12px 14px",
+                              borderRadius: "10px",
+                              border: "1px solid rgba(251, 146, 60, 0.4)",
+                              background: "var(--fond-secondaire)",
+                              fontSize: "13px",
+                            }}
+                          >
+                            <div style={{ fontWeight: 600, marginBottom: "4px" }}>
+                              {sig.project_name || "Audit préalable"}{" "}
+                              {typeof sig.similarity === "number"
+                                ? `· Similarité AST ${Math.round(sig.similarity * 100)} %`
+                                : ""}
+                              {typeof sig.delta_minutes === "number"
+                                ? ` · ${sig.delta_minutes} min avant rendu`
+                                : ""}
+                            </div>
+                            <p style={{ margin: 0, color: "var(--texte-secondaire)" }}>
+                              {sig.message_fr ||
+                                "Similarité factuelle détectée entre un audit autonome et cette soumission (à vérifier à l'oral)."}
+                            </p>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </section>

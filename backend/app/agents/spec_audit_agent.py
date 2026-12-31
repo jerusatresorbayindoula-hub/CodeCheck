@@ -27,6 +27,7 @@ from pathlib import Path
 
 from app.agents.base import AgentStepTrace
 from app.agents.security_audit_agent import SecurityAuditAgent
+from app.config import is_host_probe_allowed
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
 from app.sandbox.case_evaluator import values_match
@@ -228,7 +229,7 @@ def _try_llm_cases_for_specs(
     functions: list[dict],
 ) -> dict[str, list[dict]]:
     """Demande optionnellement au LLM des cas de test structures a partir des exigences + signatures seules."""
-    if llm is None or not getattr(llm, "is_remote", False) or not requirements or not functions:
+    if llm is None or not getattr(llm, "is_remote_llm", False) or not requirements or not functions:
         return {}
     try:
         sigs = ", ".join(f"{f['file']}:{f['name']}({', '.join(f['args'])})" for f in functions[:25])
@@ -245,7 +246,6 @@ def _try_llm_cases_for_specs(
         raw = llm.chat(
             message=prompt,
             history=[],
-            code_context="",
             language="fr",
         )
         m = re.search(r"\{.*\}", raw, re.DOTALL)
@@ -369,6 +369,14 @@ class SpecAuditAgent:
         """Execute une fonction dans Docker si actif, sinon dans un sous-processus Python borne (mode test)."""
         if getattr(self.adapter, "supports_server_side_cases", False):
             return self.adapter.call_function(tmp_dir, rel_file, func_name, args)
+
+        if not is_host_probe_allowed():
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "SandboxRequiredError",
+                "error": "Exécution hors Docker désactivée par sécurité (activez LANGUAGE_ADAPTER=docker).",
+            }
 
         target_path = (tmp_dir / rel_file).resolve()
         if not target_path.exists() or not _PROBE_SCRIPT.exists():

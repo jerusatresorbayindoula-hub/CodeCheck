@@ -377,6 +377,7 @@ function CreerTpPage() {
   const [selectedDeps, setSelectedDeps] = useState<string[]>([]);
   const [depSearch, setDepSearch] = useState("");
   const [dependenciesRaw, setDependenciesRaw] = useState("");
+  const [allowSelfAudit, setAllowSelfAudit] = useState(false);
   const [consignes, setConsignes] = useState("");
   const [publicCases, setPublicCases] = useState<CaseRow[]>([
     { functionName: "", argsJson: "[]", expected: "", isException: false },
@@ -497,6 +498,7 @@ function CreerTpPage() {
         public_test_cases: pubSpecs,
         hidden_test_cases: hidSpecs,
         dependencies: deps,
+        allow_self_audit: allowSelfAudit,
       });
 
       if (
@@ -522,6 +524,7 @@ function CreerTpPage() {
       setSelectedDeps([]);
       setDepSearch("");
       setDependenciesRaw("");
+      setAllowSelfAudit(false);
       setTargetMode("auto");
       setTargetFile("");
       setPublicCases([
@@ -550,6 +553,7 @@ function CreerTpPage() {
     setSelectedDeps([]);
     setDepSearch("");
     setDependenciesRaw("");
+    setAllowSelfAudit(false);
     setConsignes("");
     setPublicCases([
       { functionName: "", argsJson: "[]", expected: "", isException: false },
@@ -1183,6 +1187,43 @@ function CreerTpPage() {
                     required
                   />
                 </div>
+
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    gap: "10px",
+                    marginTop: "14px",
+                    padding: "12px 14px",
+                    borderRadius: "10px",
+                    border: "1px solid var(--bordure)",
+                    background: "var(--fond-secondaire)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={allowSelfAudit}
+                    onChange={(e) => setAllowSelfAudit(e.target.checked)}
+                    style={{ marginTop: "3px" }}
+                  />
+                  <span>
+                    <strong style={{ display: "block", fontSize: "13.5px" }}>
+                      {langue === "en"
+                        ? "Allow Autonomous Audit Mode before submission (PFE / long projects)"
+                        : langue === "wo"
+                          ? "Maye Mode Audit Autonome bala yónnee (PFE / liggéey yu gudd)"
+                          : "Autoriser le Mode Audit Autonome avant rendu (PFE / projets longs)"}
+                    </strong>
+                    <span style={{ fontSize: "12.5px", color: "var(--texte-secondaire)" }}>
+                      {langue === "en"
+                        ? "Disables pre-submission self-audit correlation alerts on this assignment (0% false positives)."
+                        : langue === "wo"
+                          ? "Dindi màndarga yu audit ci TP bii ngir 0 % faux positifs."
+                          : "Supprime les signaux de corrélation auto-audit avant rendu sur ce TP (0 % faux positifs)."}
+                    </span>
+                  </span>
+                </label>
               </section>
 
               {erreur && (

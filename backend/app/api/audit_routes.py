@@ -94,14 +94,21 @@ async def run_project_audit(
                 status_code=400,
                 detail="Veuillez importer un dossier ou une archive .zip (ou activer le projet de démonstration).",
             )
+        from app.sandbox.upload_handler import MAX_UPLOAD_TOTAL_BYTES, read_upload_bounded
+
         raw_items: list[tuple[str, bytes]] = []
+        remaining_budget = MAX_UPLOAD_TOTAL_BYTES
         for idx, up in enumerate(files):
             rel_override = (
                 relative_paths[idx].strip()
                 if idx < len(relative_paths) and relative_paths[idx].strip()
                 else (up.filename or f"file_{idx}.py")
             )
-            content_bytes = await up.read()
+            try:
+                content_bytes = await read_upload_bounded(up, max_bytes=remaining_budget)
+            except UploadSecurityError as exc:
+                raise HTTPException(status_code=413, detail=str(exc)) from exc
+            remaining_budget -= len(content_bytes)
             raw_items.append((rel_override, content_bytes))
 
         try:
@@ -112,7 +119,10 @@ async def run_project_audit(
         effective_specs = specs_text.strip()
         if specs_file is not None and specs_file.filename:
             try:
-                specs_bytes = await specs_file.read()
+                specs_bytes = await read_upload_bounded(specs_file, max_bytes=2 * 1024 * 1024)
+            except UploadSecurityError as exc:
+                raise HTTPException(status_code=413, detail=str(exc)) from exc
+            try:
                 extracted = extract_specs_text(specs_file.filename, specs_bytes)
                 if extracted:
                     effective_specs = f"{effective_specs}\n\n{extracted}".strip() if effective_specs else extracted

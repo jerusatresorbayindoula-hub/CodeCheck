@@ -23,6 +23,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import is_host_probe_allowed
 from app.db.models import Assignment, FixProof, Submission, User
 from app.orchestrator import get_language_adapter
 from app.reports.builder import is_evaluation_complete
@@ -104,7 +105,11 @@ def _run_public_cases_on_dir(
             res = evaluate_cases_server_side(adapter, workspace_dir, target_file, public_cases)
             return int(res.get("passed", 0)), int(res.get("total", 0))
 
-        # Mode test / hors-Docker : execute reellement chaque cas public via probe.py borne !
+        # Mode test / hors-Docker : execute reellement chaque cas public via probe.py borne (tests uniquement)
+        if not is_host_probe_allowed():
+            raise ValueError(
+                "Exécution de correctif hors Docker désactivée par sécurité (activez LANGUAGE_ADAPTER=docker)."
+            )
         passed = 0
         total = len(public_cases)
         target_path = (workspace_dir / target_file).resolve()
