@@ -696,6 +696,8 @@ def _extract_function_snippet(
 
 
 def _effective_target_file(sub: Submission, assignment: Assignment | None) -> str:
+    from app.languages.registry import allowed_extensions_for_language, get_language_spec, normalize_language
+
     configured = (assignment.challenge_target_file if assignment else "") or ""
     if configured.strip() and configured.strip().lower() != "auto":
         return configured.strip()
@@ -708,17 +710,20 @@ def _effective_target_file(sub: Submission, assignment: Assignment | None) -> st
                     return rt
         except json.JSONDecodeError:
             pass
+    tp_lang = normalize_language(assignment.language if assignment else "python")
+    lang_exts = allowed_extensions_for_language(tp_lang)
     if sub.files_snapshot_json:
         try:
             parsed = json.loads(sub.files_snapshot_json)
             if isinstance(parsed, list):
                 for entry in parsed:
                     p = str(entry.get("path", "")) if isinstance(entry, dict) else ""
-                    if p.endswith(".py") and not Path(p).name.startswith("test_"):
+                    lname = Path(p).name.lower()
+                    if p.lower().endswith(lang_exts) and not lname.startswith("test_") and not lname.endswith(("_test.py", ".test.js", "test.java", "_test.dart")):
                         return p
         except json.JSONDecodeError:
             pass
-    return "main.py"
+    return get_language_spec(tp_lang).default_target_file
 
 
 def _resolve_file_source(sub: Submission, target_file: str) -> str | None:

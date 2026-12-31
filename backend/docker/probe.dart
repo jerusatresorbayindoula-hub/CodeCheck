@@ -21,7 +21,8 @@ String _safeResolve(String workspaceRoot, String rawTarget) {
       cleaned.split('/').any((p) => p == '.' || p == '..')) {
     throw const FormatException('InvalidTargetPath');
   }
-  final candidatePath = '$workspaceRoot/$cleaned';
+  final sep = Platform.pathSeparator;
+  final candidatePath = '$workspaceRoot$sep${cleaned.replaceAll('/', sep)}';
   final type = FileSystemEntity.typeSync(candidatePath, followLinks: false);
   if (type == FileSystemEntityType.notFound) {
     throw const FileSystemException('FileNotFoundError');
@@ -29,9 +30,14 @@ String _safeResolve(String workspaceRoot, String rawTarget) {
   if (type == FileSystemEntityType.link) {
     throw const FormatException('InvalidTargetPath');
   }
-  final resolved = File(candidatePath).resolveSymbolicLinksSync();
   final rootReal = Directory(workspaceRoot).resolveSymbolicLinksSync();
-  if (resolved != rootReal && !resolved.startsWith('$rootReal/')) {
+  final resolved = File(candidatePath).resolveSymbolicLinksSync();
+  final normRoot = rootReal.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+  final normResolved = resolved.replaceAll('\\', '/');
+  final isWin = Platform.isWindows;
+  final rCheck = isWin ? normRoot.toLowerCase() : normRoot;
+  final fCheck = isWin ? normResolved.toLowerCase() : normResolved;
+  if (fCheck != rCheck && !fCheck.startsWith('$rCheck/')) {
     throw const FormatException('InvalidTargetPath');
   }
   return resolved;
@@ -135,8 +141,9 @@ Future<void> main(List<String> args) async {
     callArgs.add(_dartLiteral(parsedArgs[i], typeHint: hint));
   }
 
-  final tmpDir = Directory('/tmp').createTempSync('cc_dart_');
-  final harness = File('${tmpDir.path}/harness.dart');
+  final tmpBase = Directory('/tmp').existsSync() ? Directory('/tmp') : Directory.systemTemp;
+  final tmpDir = tmpBase.createTempSync('cc_dart_');
+  final harness = File('${tmpDir.path}${Platform.pathSeparator}harness.dart');
   final importUri = Uri.file(resolvedFile).toString();
   final markerEsc = jsonEncode(_marker);
 

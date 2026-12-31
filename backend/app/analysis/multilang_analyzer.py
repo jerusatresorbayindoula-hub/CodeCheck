@@ -221,6 +221,10 @@ def _analyze_javascript(source: str, filename: str) -> list[dict]:
         re.compile(
             r"(?:^|[;\n])\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*([^\{;\n]+)"
         ),
+        # const foo = x => { ... } ou const foo = x => expr;
+        re.compile(
+            r"(?:^|[;\n])\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*(\{|[^\{;\n]+)"
+        ),
         # const foo = function(a, b) {
         re.compile(
             r"(?:^|[;\n])\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\s*\(([^)]*)\)\s*\{"
@@ -293,13 +297,14 @@ def _analyze_php(source: str, filename: str) -> list[dict]:
 
 def _analyze_dart(source: str, filename: str) -> list[dict]:
     cleaned = _strip_comments_keep_lines(source)
+    class_names = set(re.findall(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)", cleaned))
     pat = re.compile(
         r"(?:^|\n)\s*(?:static\s+)?(?:(?:[A-Za-z_][A-Za-z0-9_<>, ?]*)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:async\s*)?(\{|=>)"
     )
     found: dict[str, dict] = {}
     for m in pat.finditer(cleaned):
         name = m.group(1)
-        if name in _CONTROL_KEYWORDS or name == "main" or name in found:
+        if name in _CONTROL_KEYWORDS or name == "main" or name in class_names or name in found:
             continue
         args = [a for a in (_clean_param_name(p, "dart") for p in _split_params(m.group(2))) if a]
         if m.group(3) == "{":

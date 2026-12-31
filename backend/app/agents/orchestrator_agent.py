@@ -159,7 +159,7 @@ class OrchestratorAgent:
 
                 if target_snapshot is None:
                     raise FileNotFoundError(
-                        "Aucun fichier Python analysable trouvé dans le dépôt."
+                        "Aucun fichier source analysable trouvé dans le dépôt."
                         if assignment.challenge_target_file.strip().lower() == "auto"
                         else f"Fichier `{assignment.challenge_target_file}` introuvable dans le dépôt."
                     )

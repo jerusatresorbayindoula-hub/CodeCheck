@@ -29,32 +29,54 @@ from app.llm.base import LLMClient
 MIN_CLEAR_WORDS = 8
 
 
-def _extract_code_keywords(source_code: str, func_name: str) -> set[str]:
+def _extract_code_keywords(source_code: str, func_name: str, programming_language: str = "python") -> set[str]:
     """Recupere les noms de variables/mot-cles importants d'une fonction pour detecter une reponse ancree dans le code."""
     keywords: set[str] = {func_name.lower()}
-    try:
-        tree = ast.parse(source_code)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == func_name:
-                for arg in node.args.args:
-                    keywords.add(arg.arg.lower())
-                for sub in ast.walk(node):
-                    if isinstance(sub, ast.Name):
-                        keywords.add(sub.id.lower())
-                    elif isinstance(sub, ast.If):
-                        keywords.update({"si", "condition", "vide", "erreur", "if", "empty", "error"})
-                    elif isinstance(sub, (ast.For, ast.While, ast.ListComp)):
-                        keywords.update({"boucle", "parcourt", "liste", "filtre", "loop", "iterate"})
-                    elif isinstance(sub, ast.Raise):
-                        keywords.update({"exception", "valueerror", "leve", "lève", "erreur", "raise"})
-                break
-    except SyntaxError:
-        pass
+    if programming_language == "python":
+        try:
+            tree = ast.parse(source_code)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef) and node.name == func_name:
+                    for arg in node.args.args:
+                        keywords.add(arg.arg.lower())
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Name):
+                            keywords.add(sub.id.lower())
+                        elif isinstance(sub, ast.If):
+                            keywords.update({"si", "condition", "vide", "erreur", "if", "empty", "error"})
+                        elif isinstance(sub, (ast.For, ast.While, ast.ListComp)):
+                            keywords.update({"boucle", "parcourt", "liste", "filtre", "loop", "iterate"})
+                        elif isinstance(sub, ast.Raise):
+                            keywords.update({"exception", "valueerror", "leve", "lève", "erreur", "raise"})
+                    break
+            return keywords
+        except SyntaxError:
+            pass
+
+    # Extraction lexicale deterministe pour JS, Java, PHP, Dart, Rust (et fallback Python)
+    for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b", source_code or ""):
+        keywords.add(tok.lower())
+    if re.search(r"\b(?:if|switch|match)\b", source_code or ""):
+        keywords.update({"si", "condition", "vide", "erreur", "if", "empty", "error"})
+    if re.search(r"\b(?:for|while|foreach|loop)\b", source_code or ""):
+        keywords.update({"boucle", "parcourt", "liste", "tableau", "loop", "iterate"})
+    if re.search(r"\b(?:throw|panic!|raise)\b", source_code or ""):
+        keywords.update({"exception", "erreur", "throw", "panic", "error"})
     return keywords
 
 
-def _build_oral_questions(submission: Submission, language: str = "fr") -> list[dict]:
-    """Construit 3 questions orales concretes ancres dans l'AST du depot soumis."""
+def _build_oral_questions(
+    submission: Submission,
+    language: str = "fr",
+    programming_language: str = "python",
+) -> list[dict]:
+    """Construit 3 questions orales concretes ancres dans l'AST / analyseur du depot soumis (6 langages)."""
+    from app.languages.registry import allowed_extensions_for_language, get_language_spec, normalize_language
+
+    prog_lang = normalize_language(programming_language)
+    lang_exts = allowed_extensions_for_language(prog_lang)
+    default_fname = get_language_spec(prog_lang).default_target_file
+
     files: list[dict] = []
     if submission.files_snapshot_json:
         try:
@@ -64,24 +86,27 @@ def _build_oral_questions(submission: Submission, language: str = "fr") -> list[
         except json.JSONDecodeError:
             files = []
     if not files and submission.source_code_snapshot:
-        files = [{"path": "stats.py", "content": submission.source_code_snapshot}]
+        files = [{"path": default_fname, "content": submission.source_code_snapshot}]
 
     sources_by_file = {
         str(f.get("path")): str(f.get("content") or "")
         for f in files
-        if str(f.get("path") or "").endswith(".py")
+        if str(f.get("path") or "").lower().endswith(lang_exts)
     }
     non_test_files = [
         p
         for p in sources_by_file.keys()
         if not p.rsplit("/", 1)[-1].lower().startswith("test_")
         and not p.rsplit("/", 1)[-1].lower().endswith("_test.py")
+        and not p.rsplit("/", 1)[-1].lower().endswith(".test.js")
+        and not p.rsplit("/", 1)[-1].lower().endswith("test.java")
+        and not p.rsplit("/", 1)[-1].lower().endswith("_test.dart")
     ]
-    default_file = non_test_files[0] if non_test_files else next(iter(sources_by_file.keys()), "stats.py")
+    default_file = non_test_files[0] if non_test_files else next(iter(sources_by_file.keys()), default_fname)
     default_src = sources_by_file.get(default_file, submission.source_code_snapshot or "")
     if files:
         try:
-            analyzed, _ = analyze_repo_python_files(default_file, default_src, files)
+            analyzed, _ = analyze_repo_python_files(default_file, default_src, files, language=prog_lang)
         except SyntaxError:
             analyzed = []
     else:
@@ -92,12 +117,12 @@ def _build_oral_questions(submission: Submission, language: str = "fr") -> list[
     is_wo = language == "wo"
 
     for idx, fn in enumerate(analyzed[:3]):
-        fpath = fn.get("file", "stats.py")
+        fpath = fn.get("file", default_fname)
         fname = fn.get("name", "fonction")
         lineno = fn.get("lineno", 1)
         args = ", ".join(fn.get("args", []))
         src = sources_by_file.get(fpath, submission.source_code_snapshot or "")
-        keywords = sorted(_extract_code_keywords(src, fname))
+        keywords = sorted(_extract_code_keywords(src, fname, programming_language=prog_lang))
 
         if idx == 0:
             if is_en:
@@ -197,13 +222,25 @@ class OralDefenseAgent:
         submission: Submission,
         *,
         language: str = "fr",
+        programming_language: str | None = None,
     ) -> dict:
         state = load_examiner_state(submission)
         oral = state.get("oral_defense")
         if isinstance(oral, dict) and oral.get("questions"):
             return self._public_view(submission.id, oral)
 
-        questions = _build_oral_questions(submission, language=language)
+        resolved_prog_lang = programming_language
+        if not resolved_prog_lang:
+            from app.db.models import Assignment
+
+            assign = db.get(Assignment, submission.assignment_id)
+            resolved_prog_lang = (assign.language if assign else "python") or "python"
+
+        questions = _build_oral_questions(
+            submission,
+            language=language,
+            programming_language=resolved_prog_lang,
+        )
         oral = {
             "status": "in_progress",
             "language": language,

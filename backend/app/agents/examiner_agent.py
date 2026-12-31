@@ -251,6 +251,15 @@ class ExaminerAgent:
         if state["status"] == "concluded" or state.get("pending_question") is not None:
             return state
 
+        from app.languages.registry import (
+            allowed_extensions_for_language,
+            get_language_spec,
+            normalize_language,
+        )
+
+        tp_lang = normalize_language(getattr(assignment, "language", "python"))
+        lang_exts = allowed_extensions_for_language(tp_lang)
+        lang_spec = get_language_spec(tp_lang)
         source_code = submission.source_code_snapshot or ""
         target_file = assignment.challenge_target_file
         if not target_file or target_file.strip().lower() == "auto":
@@ -263,12 +272,16 @@ class ExaminerAgent:
                     pass
         repo_files = _parse_repo_files(submission.files_snapshot_json)
         if not target_file or target_file.strip().lower() == "auto":
-            first_py = next((e["path"] for e in repo_files if str(e.get("path", "")).endswith(".py")), "main.py")
-            target_file = str(first_py)
+            first_src = next(
+                (e["path"] for e in repo_files if str(e.get("path", "")).lower().endswith(lang_exts)),
+                lang_spec.default_target_file,
+            )
+            target_file = str(first_src)
         functions, sources_by_file = analyze_repo_python_files(
             target_file=target_file,
             target_source=source_code,
             repo_files=repo_files,
+            language=tp_lang,
         )
         # Attache les arguments reels des public_test_cases du TP prof sur chaque fonction (TP custom !)
         try:
@@ -292,7 +305,7 @@ class ExaminerAgent:
 
         if not fn_map:
             state["status"] = "concluded"
-            state["bilan"] = "Aucune fonction Python analysable pour mener l'entretien."
+            state["bilan"] = f"Aucune fonction {lang_spec.label} analysable pour mener l'entretien."
             save_examiner_state(submission, state)
             db.commit()
             return state
