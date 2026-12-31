@@ -465,3 +465,204 @@ export function submitBugHunt(
     }
   );
 }
+
+// --- Upload securise dossier / .zip pour soumission TP ---
+
+async function requestMultipart<T>(path: string, formData: FormData): Promise<T> {
+  const token = getStoredToken();
+  const headers: Record<string, string> = {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  const response = await fetch(`${API_BASE}${path}`, {
+    method: "POST",
+    headers,
+    body: formData,
+  });
+
+  if (!response.ok) {
+    let message = `Erreur serveur (${response.status}).`;
+    try {
+      const data = await response.json();
+      if (typeof data?.detail === "string") {
+        message = data.detail;
+      } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
+        message = String(data.detail[0].msg);
+      }
+    } catch {
+      // ignore
+    }
+    throw new ApiError(message, response.status);
+  }
+  return (await response.json()) as T;
+}
+
+export function uploadSubmission(params: {
+  assignment_id: string;
+  student_name: string;
+  files: File[];
+}): Promise<SubmissionCreated> {
+  const formData = new FormData();
+  formData.append("assignment_id", params.assignment_id);
+  formData.append("student_name", params.student_name);
+  for (const file of params.files) {
+    const relPath =
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+      file.name;
+    formData.append("files", file, file.name);
+    formData.append("relative_paths", relPath);
+  }
+  return requestMultipart<SubmissionCreated>("/submissions/upload", formData);
+}
+
+// --- Mode Audit de Projet Autonome (cahier des charges + securite + correctif) ---
+
+export interface AuditRequirementExecution {
+  requirement_id: string;
+  file: string;
+  function: string;
+  args: unknown[];
+  description: string;
+  expected: string;
+  actual: string;
+  passed: boolean;
+  diagnosis_fr: string;
+}
+
+export interface AuditRequirementItem {
+  id: string;
+  text: string;
+  status: "verifiee" | "en_echec" | "non_verifiee";
+  reason_fr: string;
+  tests_passed: number;
+  tests_total: number;
+  executions: AuditRequirementExecution[];
+}
+
+export interface SecurityFindingItem {
+  id: string;
+  rule_id: string;
+  severity: "critique" | "haute" | "moyenne" | "faible";
+  category: string;
+  title: string;
+  description_fr: string;
+  file: string;
+  line: number;
+  snippet: string;
+  remediation_fr: string;
+}
+
+export interface ProjectAuditResponse {
+  audit_id: string;
+  project_name: string;
+  source_type: string;
+  specs_text: string;
+  overall_score: number;
+  summary_fr: string;
+  coverage_counts: {
+    verifiee: number;
+    en_echec: number;
+    non_verifiee: number;
+  };
+  requirements: AuditRequirementItem[];
+  tests_summary: {
+    passed: number;
+    total: number;
+    executions: AuditRequirementExecution[];
+  };
+  anomalies_grouped: {
+    group: string;
+    file: string;
+    function: string;
+    count: number;
+    root_cause_fr: string;
+    requirements: string[];
+  }[];
+  security: {
+    security_score: number;
+    counts: Record<string, number>;
+    total: number;
+    findings: SecurityFindingItem[];
+  };
+  files: { path: string; content: string; lines?: number }[];
+  created_at?: string | null;
+}
+
+export interface ProveFixResponse {
+  target_file: string;
+  proved: boolean;
+  verdict_fr: string;
+  diff: string;
+  before: {
+    overall_score: number;
+    tests_passed: number;
+    tests_total: number;
+    security_issues: number;
+    coverage_counts: { verifiee: number; en_echec: number; non_verifiee: number };
+  };
+  after: {
+    overall_score: number;
+    tests_passed: number;
+    tests_total: number;
+    security_issues: number;
+    coverage_counts: { verifiee: number; en_echec: number; non_verifiee: number };
+    requirements: AuditRequirementItem[];
+    security: ProjectAuditResponse["security"];
+  };
+}
+
+export function runProjectAudit(params: {
+  project_name: string;
+  specs_text: string;
+  use_demo?: boolean;
+  files?: File[];
+  specs_file?: File | null;
+}): Promise<ProjectAuditResponse> {
+  const formData = new FormData();
+  formData.append("project_name", params.project_name);
+  formData.append("specs_text", params.specs_text);
+  formData.append("use_demo", params.use_demo ? "true" : "false");
+  for (const file of params.files || []) {
+    const relPath =
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+      file.name;
+    formData.append("files", file, file.name);
+    formData.append("relative_paths", relPath);
+  }
+  if (params.specs_file) {
+    formData.append("specs_file", params.specs_file, params.specs_file.name);
+  }
+  return requestMultipart<ProjectAuditResponse>("/audit/run", formData);
+}
+
+export function listMyAudits(): Promise<
+  {
+    audit_id: string;
+    project_name: string;
+    source_type: string;
+    overall_score: number;
+    coverage_counts: Record<string, number>;
+    security_total: number;
+    created_at?: string | null;
+  }[]
+> {
+  return request("/audit/mine");
+}
+
+export function getProjectAudit(auditId: string): Promise<ProjectAuditResponse> {
+  return request<ProjectAuditResponse>(`/audit/${encodeURIComponent(auditId)}`);
+}
+
+export function proveAuditFix(
+  auditId: string,
+  target_file: string,
+  proposed_code: string
+): Promise<ProveFixResponse> {
+  return request<ProveFixResponse>(
+    `/audit/${encodeURIComponent(auditId)}/prove-fix`,
+    {
+      method: "POST",
+      body: JSON.stringify({ target_file, proposed_code }),
+    }
+  );
+}

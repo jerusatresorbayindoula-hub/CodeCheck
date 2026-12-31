@@ -7,6 +7,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect, select, text
 
+from app.api.audit_routes import router as audit_router
 from app.api.oral_bughunt_routes import router as oral_bughunt_router
 from app.api.routes import router as api_router
 from app.auth.routes import router as auth_router
@@ -211,6 +212,7 @@ app.add_middleware(
 
 app.include_router(auth_router)
 app.include_router(api_router)
+app.include_router(audit_router)
 app.include_router(oral_bughunt_router)
 
 

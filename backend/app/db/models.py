@@ -179,3 +179,37 @@ class Report(Base):
     validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     submission: Mapped["Submission"] = relationship(back_populates="report")
+
+
+# Mode Audit de Projet Autonome (upload dossier/ZIP + cahier des charges + securite + correctif)
+class ProjectAudit(Base):
+    __tablename__ = "project_audits"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    project_name: Mapped[str] = mapped_column(String(160))
+    source_type: Mapped[str] = mapped_column(String(30), default="upload")  # "upload" | "demo" | "github"
+    specs_text: Mapped[str] = mapped_column(LONG_TEXT, default="")
+    files_snapshot_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
+    result_json: Mapped[str] = mapped_column(LONG_TEXT, default="{}")
+    agent_trace_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
+    overall_score: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# Empreinte legere enregistree a chaque Audit Autonome pour correlation anti-triche TP (0 LLM)
+class AuditFingerprint(Base):
+    __tablename__ = "audit_fingerprints"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    audit_id: Mapped[str] = mapped_column(ForeignKey("project_audits.id", ondelete="CASCADE"))
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    ast_hash: Mapped[str] = mapped_column(String(64), default="")
+    canonical_ast: Mapped[str] = mapped_column(LONG_TEXT, default="")
+    signatures_json: Mapped[str] = mapped_column(Text, default="[]")
+    spec_ngrams_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
