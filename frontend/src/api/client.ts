@@ -345,3 +345,123 @@ export function sendTutorChat(
     }),
   });
 }
+
+// --- Soutenance Orale Vocale (AI Viva Voce) & Mode Injection de Bug (Bug Hunt) ---
+
+export interface OralQuestionItem {
+  index: number;
+  file: string;
+  function: string;
+  lineno: number;
+  category: string;
+  prompt: string;
+  is_followup: boolean;
+}
+
+export interface OralTranscriptTurn {
+  question_index: number;
+  file: string;
+  function: string;
+  lineno: number;
+  question: string;
+  student_transcript: string;
+  input_mode: "voice" | "text";
+  duration_seconds: number;
+  is_followup: boolean;
+  triggered_followup?: string | null;
+  answered_at: string;
+}
+
+export interface OralDefenseState {
+  submission_id: string;
+  status: "not_started" | "in_progress" | "completed";
+  language?: string;
+  current_index: number;
+  total_questions: number;
+  awaiting_followup: boolean;
+  current_question: OralQuestionItem | null;
+  transcript: OralTranscriptTurn[];
+  summary_fr: string;
+  needs_followup: boolean;
+  last_feedback: string;
+}
+
+export interface BugHuntStartResponse {
+  submission_id: string;
+  target_file: string;
+  prompt: string;
+  buggy_code: string;
+  broken_symptoms: string[];
+  time_limit_seconds: number;
+  remaining_seconds: number;
+  expired: boolean;
+  attempts_used: number;
+  max_attempts: number;
+}
+
+export interface BugHuntSubmitResponse {
+  fixed: boolean;
+  tests_passed: number;
+  tests_total: number;
+  failed_details: string[];
+  diff: string;
+  verdict_fr: string;
+  attempts_used: number;
+  max_attempts: number;
+}
+
+export function startOralDefense(
+  submissionId: string,
+  language: "fr" | "en" | "wo" = "fr"
+): Promise<OralDefenseState> {
+  return request<OralDefenseState>(
+    `/submissions/${encodeURIComponent(submissionId)}/oral/start`,
+    {
+      method: "POST",
+      body: JSON.stringify({ language }),
+    }
+  );
+}
+
+export function getOralDefense(submissionId: string): Promise<OralDefenseState> {
+  return request<OralDefenseState>(
+    `/submissions/${encodeURIComponent(submissionId)}/oral`
+  );
+}
+
+export function submitOralAnswer(
+  submissionId: string,
+  transcript: string,
+  input_mode: "voice" | "text" = "voice",
+  duration_seconds = 0
+): Promise<OralDefenseState> {
+  return request<OralDefenseState>(
+    `/submissions/${encodeURIComponent(submissionId)}/oral/answer`,
+    {
+      method: "POST",
+      body: JSON.stringify({ transcript, input_mode, duration_seconds }),
+    }
+  );
+}
+
+export function startBugHunt(
+  submissionId: string
+): Promise<BugHuntStartResponse> {
+  return request<BugHuntStartResponse>(
+    `/submissions/${encodeURIComponent(submissionId)}/bug-hunt/start`,
+    { method: "POST" }
+  );
+}
+
+export function submitBugHunt(
+  submissionId: string,
+  code: string
+): Promise<BugHuntSubmitResponse> {
+  return request<BugHuntSubmitResponse>(
+    `/submissions/${encodeURIComponent(submissionId)}/bug-hunt/submit`,
+    {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }
+  );
+}
