@@ -153,10 +153,15 @@ class AuditCorrelationAgent:
         submission: Submission,
         assignment_instructions: str = "",
         lookback_days: int = 30,
+        allow_self_audit: bool = False,
     ) -> list[dict]:
         """Compare une soumission de TP aux empreintes d'audits autonomes recents.
         Retourne des signaux contextuels neutres (jamais d'accusation automatique).
+        Si allow_self_audit=True -> 0 signal (0 % faux positifs pour PFE/projets longs).
         """
+        if allow_self_audit:
+            return []
+
         files: list[dict] = []
         if submission.files_snapshot_json:
             try:
