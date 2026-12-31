@@ -119,19 +119,26 @@ def create_oauth_state() -> str:
 
 
 def verify_oauth_state(state: str, max_age_seconds: int = 600) -> bool:
+    if not isinstance(state, str):
+        return False
     parts = state.split(".")
     if len(parts) != 3:
         return False
     nonce, ts_str, sig = parts
     raw = f"{nonce}.{ts_str}"
-    expected = hmac.new(config.JWT_SECRET.encode("utf-8"), raw.encode("ascii"), hashlib.sha256).hexdigest()[:24]
+    try:
+        raw_bytes = raw.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    expected = hmac.new(config.JWT_SECRET.encode("utf-8"), raw_bytes, hashlib.sha256).hexdigest()[:24]
     if not hmac.compare_digest(sig, expected):
         return False
     try:
         ts = int(ts_str)
     except ValueError:
         return False
-    return (int(time.time()) - ts) <= max_age_seconds
+    now = int(time.time())
+    return 0 <= (now - ts) <= max_age_seconds
 
 
 def get_optional_user(

@@ -7,6 +7,7 @@ sur une copie isolee avec diff avant/apres.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from dataclasses import asdict
@@ -141,7 +142,8 @@ async def run_project_audit(
     llm = get_llm_client()
     spec_agent = SpecAuditAgent(adapter, llm)
 
-    result, traces = spec_agent.audit_project(
+    result, traces = await asyncio.to_thread(
+        spec_agent.audit_project,
         files=captured_files,
         specs_text=effective_specs,
     )
@@ -242,7 +244,7 @@ def prove_audit_fix(
 
     spec_agent = SpecAuditAgent(get_language_adapter(), get_llm_client())
     try:
-        return spec_agent.prove_fix(
+        proof = spec_agent.prove_fix(
             original_files=original_files,
             specs_text=audit.specs_text or "",
             target_file=payload.target_file,
@@ -250,3 +252,30 @@ def prove_audit_fix(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # B39 : enregistre egalement l'empreinte AST du code corrige dans audit_fingerprints
+    # pour maintenir la correlation anti-triche sur les correctifs prouves en Mode Audit.
+    patched_files: list[dict] = []
+    replaced = False
+    norm_target = str(proof.get("target_file") or payload.target_file).replace("\\", "/").lstrip("./")
+    for entry in original_files:
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        epath = str(entry["path"]).replace("\\", "/").lstrip("./")
+        if epath == norm_target:
+            patched_files.append({"path": epath, "content": payload.proposed_code})
+            replaced = True
+        else:
+            patched_files.append({"path": epath, "content": str(entry.get("content", ""))})
+    if not replaced:
+        patched_files.append({"path": norm_target, "content": payload.proposed_code})
+
+    AuditCorrelationAgent().record_audit_fingerprint(
+        db,
+        audit_id=audit.id,
+        user_id=current_user.id,
+        files=patched_files,
+        specs_text=audit.specs_text or "",
+    )
+    db.commit()
+    return proof

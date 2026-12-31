@@ -202,14 +202,20 @@ function SuiviPage() {
 
   useEffect(() => {
     if (!submissionId) {
+      setSubmission(null);
+      setErreur("");
       setChargement(false);
       return;
     }
 
     setLastSubmissionId(submissionId);
+    setSubmission(null);
+    setErreur("");
+    setChargement(true);
 
     let cancelled = false;
     let timer: number | undefined;
+    let retryCount = 0;
 
     async function poll() {
       try {
@@ -217,6 +223,7 @@ function SuiviPage() {
 
         if (cancelled) return;
 
+        retryCount = 0;
         setSubmission(data);
         setErreur("");
         setChargement(false);
@@ -227,12 +234,23 @@ function SuiviPage() {
       } catch (err) {
         if (cancelled) return;
 
+        const statusCode =
+          typeof (err as { status?: unknown })?.status === "number"
+            ? (err as { status: number }).status
+            : 0;
+        const isTransient = statusCode === 0 || statusCode >= 500;
+
         setErreur(
           err instanceof Error && err.message
             ? err.message
             : t.retourErreur
         );
         setChargement(false);
+
+        if (isTransient && retryCount < 5) {
+          retryCount += 1;
+          timer = window.setTimeout(poll, 2500);
+        }
       }
     }
 
@@ -328,15 +346,17 @@ function SuiviPage() {
 
   const titreStatut = chargement
     ? t.chargement
-    : status === "ready"
-      ? t.analyseTerminee
-      : status === "failed"
-        ? t.analyseInterrompue
-        : status === "analyzing"
-          ? t.analyseEnCours
-          : status === "testing"
-            ? t.testsEnCours
-            : t.fileAttente;
+    : erreur && !submission
+      ? t.analyseInterrompue
+      : status === "ready"
+        ? t.analyseTerminee
+        : status === "failed"
+          ? t.analyseInterrompue
+          : status === "analyzing"
+            ? t.analyseEnCours
+            : status === "testing"
+              ? t.testsEnCours
+              : t.fileAttente;
 
   const descriptionStatut = erreur
     ? erreur
@@ -347,11 +367,13 @@ function SuiviPage() {
         : t.traitementEnCours;
 
   const badgeStatut =
-    status === "ready"
-      ? t.pret
-      : status === "failed"
-        ? t.echec
-        : t.enCours;
+    erreur && !submission
+      ? t.echec
+      : status === "ready"
+        ? t.pret
+        : status === "failed"
+          ? t.echec
+          : t.enCours;
 
   return (
     <main className="suivi-page">
@@ -383,7 +405,7 @@ function SuiviPage() {
               <div className="suivi-statut-icone">
                 {status === "ready" ? (
                   <CheckCircle2 size={24} strokeWidth={1.8} />
-                ) : status === "failed" ? (
+                ) : status === "failed" || (erreur && !submission) ? (
                   <AlertTriangle size={24} strokeWidth={1.8} />
                 ) : (
                   <RefreshCw size={24} strokeWidth={1.8} />

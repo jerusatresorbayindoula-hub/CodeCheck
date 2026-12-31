@@ -829,6 +829,7 @@ export async function downloadClassAnalyticsCsv(
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
+  // B61 : differe la revocation de l'ObjectURL pour ne pas couper les telechargements Safari/Firefox
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   return filename;
 }

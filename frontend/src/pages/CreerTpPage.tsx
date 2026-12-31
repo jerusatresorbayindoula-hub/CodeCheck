@@ -1,5 +1,5 @@
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -364,6 +364,7 @@ function CreerTpPage() {
   const defaultClass = teacherClasses[0]?.code || "L3GL-ISI";
 
   const [titre, setTitre] = useState("");
+  const userPickedNewClassRef = useRef(false);
   const [selectedClass, setSelectedClass] = useState(
     teacherClasses.length > 0 ? defaultClass : NEW_CLASS_SENTINEL
   );
@@ -390,12 +391,16 @@ function CreerTpPage() {
   const [envoi, setEnvoi] = useState(false);
   const [createdTp, setCreatedTp] = useState<AssignmentOut | null>(null);
 
+  // B50 : selectionne automatiquement la 1re classe du prof apres chargement AuthContext (F5 / acces direct)
   useEffect(() => {
-    if (
-      teacherClasses.length > 0 &&
-      selectedClass !== NEW_CLASS_SENTINEL &&
-      !teacherClasses.some((c) => c.code === selectedClass)
-    ) {
+    if (teacherClasses.length === 0) return;
+    if (selectedClass === NEW_CLASS_SENTINEL) {
+      if (!userPickedNewClassRef.current) {
+        setSelectedClass(teacherClasses[0].code);
+      }
+      return;
+    }
+    if (!teacherClasses.some((c) => c.code === selectedClass)) {
       setSelectedClass(teacherClasses[0].code);
     }
   }, [teacherClasses, selectedClass]);
@@ -779,7 +784,11 @@ function CreerTpPage() {
                   <select
                     id="classe-tp"
                     value={selectedClass}
-                    onChange={(e) => setSelectedClass(e.target.value)}
+                    onChange={(e) => {
+                      userPickedNewClassRef.current =
+                        e.target.value === NEW_CLASS_SENTINEL;
+                      setSelectedClass(e.target.value);
+                    }}
                     required
                   >
                     {teacherClasses.map((cls) => (

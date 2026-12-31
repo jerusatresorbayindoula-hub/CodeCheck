@@ -42,6 +42,8 @@ export function useAgentTraceStream(
   const [connected, setConnected] = useState(false);
 
   useEffect(() => {
+    setSnapshot(null);
+    setConnected(false);
     if (!submissionId) return;
     let cancelled = false;
     let pollTimer: number | undefined;
@@ -62,8 +64,29 @@ export function useAgentTraceStream(
       return (await resp.json()) as AgentTraceSnapshot;
     }
 
+    function startFallbackPolling() {
+      let attempts = 0;
+      const poll = async () => {
+        if (cancelled || attempts >= 40) return;
+        attempts += 1;
+        try {
+          const snap = await fetchSnapshotOnce();
+          if (snap && !cancelled) {
+            setSnapshot(snap);
+            if (snap.status !== "ready" && snap.status !== "failed") {
+              pollTimer = window.setTimeout(poll, 1500);
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+      void poll();
+    }
+
     async function startStreaming() {
       const token = getStoredToken();
+      let lastStatus = "";
       try {
         const resp = await fetch(`${API_BASE}${basePath}/stream`, {
           headers: {
@@ -75,7 +98,7 @@ export function useAgentTraceStream(
         if (!resp.ok || !resp.body) {
           throw new Error("SSE unavailable");
         }
-        setConnected(true);
+        if (!cancelled) setConnected(true);
         const reader = resp.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -95,32 +118,24 @@ export function useAgentTraceStream(
             try {
               const payload = JSON.parse(dataLine.slice(5).trim());
               if (payload && Array.isArray(payload.events)) {
-                setSnapshot(payload as AgentTraceSnapshot);
+                lastStatus = String(payload.status || "");
+                if (!cancelled) setSnapshot(payload as AgentTraceSnapshot);
               }
             } catch {
               // Ignore heartbeat / non-snapshot frame
             }
           }
         }
-        setConnected(false);
+        if (!cancelled) setConnected(false);
+        // B49 : si le flux SSE se termine avant l'etat final (ex. limite 60s), reprend en polling
+        if (!cancelled && lastStatus !== "ready" && lastStatus !== "failed") {
+          startFallbackPolling();
+        }
       } catch {
-        setConnected(false);
-        // Fallback polling propre si SSE bloque ou coupe
-        const poll = async () => {
-          if (cancelled) return;
-          try {
-            const snap = await fetchSnapshotOnce();
-            if (snap && !cancelled) {
-              setSnapshot(snap);
-              if (snap.status !== "ready" && snap.status !== "failed") {
-                pollTimer = window.setTimeout(poll, 1200);
-              }
-            }
-          } catch {
-            // ignore
-          }
-        };
-        void poll();
+        if (!cancelled) {
+          setConnected(false);
+          startFallbackPolling();
+        }
       }
     }
 

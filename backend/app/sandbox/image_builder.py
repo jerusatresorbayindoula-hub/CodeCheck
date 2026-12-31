@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import re
@@ -55,8 +56,10 @@ def validate_dependencies(raw_deps: list[str]) -> list[str]:
 
 
 def make_tp_image_tag(assignment_id: str) -> str:
-    slug = re.sub(r"[^a-z0-9-]+", "-", assignment_id.lower()).strip("-") or "custom"
-    return f"codecheck-tp-{slug[:40]}:latest"
+    # B29 : suffixe sha256 anti-collision et suppression de tout tiret final apres troncature
+    slug = re.sub(r"[^a-z0-9-]+", "-", assignment_id.lower()).strip("-")[:31].rstrip("-") or "custom"
+    digest = hashlib.sha256(assignment_id.encode("utf-8")).hexdigest()[:8]
+    return f"codecheck-tp-{slug}-{digest}:latest"
 
 
 def build_assignment_image(
@@ -70,20 +73,21 @@ def build_assignment_image(
     Toutes les executions d'etudiants sur ce TP tourneront ensuite dans cette image
     strictement en --network none et --user 1000:1000.
     """
-    validated = validate_dependencies(dependencies)
-    if not validated:
-        with session_factory() as db:
-            tp = db.get(Assignment, assignment_id)
-            if tp:
-                tp.docker_image = SANDBOX_DOCKER_IMAGE
-                tp.image_status = "ready"
-                tp.image_build_log = "Image de base standard utilisée (aucune dépendance supplémentaire)."
-                db.commit()
-        return {"status": "ready", "image": SANDBOX_DOCKER_IMAGE, "log": "Base image"}
-
     image_tag = make_tp_image_tag(assignment_id)
-    tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_imgbuild_"))
+    tmp_dir: Path | None = None
     try:
+        validated = validate_dependencies(dependencies)
+        if not validated:
+            with session_factory() as db:
+                tp = db.get(Assignment, assignment_id)
+                if tp:
+                    tp.docker_image = SANDBOX_DOCKER_IMAGE
+                    tp.image_status = "ready"
+                    tp.image_build_log = "Image de base standard utilisée (aucune dépendance supplémentaire)."
+                    db.commit()
+            return {"status": "ready", "image": SANDBOX_DOCKER_IMAGE, "log": "Base image"}
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_imgbuild_"))
         req_lines = "\n".join(validated) + "\n"
         (tmp_dir / "requirements.txt").write_text(req_lines, encoding="utf-8")
 
@@ -150,4 +154,5 @@ def build_assignment_image(
                 db.commit()
         return {"status": "failed", "image": SANDBOX_DOCKER_IMAGE, "log": log_msg}
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if tmp_dir is not None:
+            shutil.rmtree(tmp_dir, ignore_errors=True)

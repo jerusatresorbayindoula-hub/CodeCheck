@@ -129,7 +129,9 @@ def _extract_test_errors(report: dict) -> list[dict]:
             call = test.get("call") or test.get("setup") or {}
             crash = call.get("crash") or {}
             longrepr = str(call.get("longrepr") or "")
-            short_msg = crash.get("message") or longrepr.splitlines()[-1] if longrepr else "Test échoué"
+            short_msg = crash.get("message") or (
+                longrepr.splitlines()[-1] if longrepr.strip() else "Test échoué"
+            )
             errors.append(
                 {
                     "test": test.get("nodeid", "test").split("::")[-1],
@@ -247,9 +249,11 @@ def _extract_case_results(
     return results
 
 
-def _detect_blocking_error(report: dict, stderr: str, stdout: str) -> str | None:
-    """Detecte les erreurs bloquantes (dependance interdite ou erreur de syntaxe) dans la sortie."""
-    combined = f"{stderr}\n{stdout}\n"
+def _detect_blocking_error(report: dict, stderr: str, stdout: str = "") -> str | None:
+    """Detecte les erreurs bloquantes (dependance interdite ou erreur de syntaxe).
+    B06 : inspecte uniquement stderr et les collecteurs pytest en echec (jamais le stdout brut etudiant).
+    """
+    combined = f"{stderr}\n"
     for col in report.get("collectors", []):
         if col.get("outcome") == "failed":
             combined += f"\n{col.get('longrepr', '')}"
@@ -358,9 +362,11 @@ class DockerSandboxRunner:
         """Execute les tests publics dans la sandbox et extrait le resume + erreurs + resultats individuels."""
         container_name = f"codecheck-pub-{uuid.uuid4().hex[:10]}"
         report_file = f"/tmp/cc_pub_{uuid.uuid4().hex[:12]}.json"
+        # B06 : marqueur aleatoire par conteneur + rsplit(..., 1) pour empecher toute forge par print()
+        nonce_marker = f"___CC_PYTEST_{uuid.uuid4().hex}___"
         inner_cmd = (
             f"pytest /tests -q --tb=short --json-report --json-report-file={report_file}; "
-            f"echo '{PYTEST_MARKER}'; "
+            f"echo '{nonce_marker}'; "
             f"cat {report_file} 2>/dev/null || echo '{{}}'"
         )
         cmd = self._base_docker_cmd(container_name, repo_dir, tests_dir) + ["sh", "-c", inner_cmd]
@@ -378,7 +384,7 @@ class DockerSandboxRunner:
                 "case_results": [],
             }
 
-        if PYTEST_MARKER not in stdout:
+        if nonce_marker not in stdout:
             # Cas typique : daemon Docker eteint ou image codecheck-runner non construite
             msg = stderr.strip()[:300] or "Erreur lors du lancement de la sandbox Docker."
             return {
@@ -391,7 +397,7 @@ class DockerSandboxRunner:
                 "case_results": [],
             }
 
-        raw_json = stdout.split(PYTEST_MARKER, 1)[1].strip()
+        raw_json = stdout.rsplit(nonce_marker, 1)[1].strip()
         report_invalid = not raw_json
         report: dict = {}
         if raw_json:
@@ -405,7 +411,7 @@ class DockerSandboxRunner:
                 else:
                     report_invalid = True
 
-        blocking = _detect_blocking_error(report, stderr, stdout.split(PYTEST_MARKER, 1)[0])
+        blocking = _detect_blocking_error(report, stderr)
         if blocking:
             return {
                 "status": "error",
@@ -475,9 +481,10 @@ class DockerSandboxRunner:
             )
             container_name = f"codecheck-chal-{uuid.uuid4().hex[:10]}"
             report_file = f"/tmp/cc_chal_{uuid.uuid4().hex[:12]}.json"
+            nonce_marker = f"___CC_CHAL_{uuid.uuid4().hex}___"
             inner_cmd = (
                 f"pytest /tests -q --tb=no --json-report --json-report-file={report_file} >/dev/null 2>&1; "
-                f"echo '{PYTEST_MARKER}'; "
+                f"echo '{nonce_marker}'; "
                 f"cat {report_file} 2>/dev/null || echo '{{}}'"
             )
             cmd = self._base_docker_cmd(container_name, tmp_dir, hidden_tests_dir) + ["sh", "-c", inner_cmd]
@@ -486,10 +493,10 @@ class DockerSandboxRunner:
             if run_err:
                 return {"status": "timeout" if "Délai" in run_err else "error", "passed": 0, "total": 0}
 
-            if PYTEST_MARKER not in stdout:
+            if nonce_marker not in stdout:
                 return {"status": "error", "passed": 0, "total": 0}
 
-            raw_json = stdout.split(PYTEST_MARKER, 1)[1].strip()
+            raw_json = stdout.rsplit(nonce_marker, 1)[1].strip()
             if not raw_json:
                 return {"status": "error", "passed": 0, "total": 0}
             try:
@@ -533,11 +540,12 @@ class DockerSandboxRunner:
         args_display = ", ".join(repr(a) for a in args)
 
         if run_err:
+            err_kind = "TimeoutError" if "Délai d'exécution dépassé" in run_err else "SandboxError"
             return {
                 "ok": False,
                 "value": None,
-                "exception": "TimeoutError",
-                "evidence": f"{func_name}({args_display}) -> TimeoutError",
+                "exception": err_kind,
+                "evidence": f"{func_name}({args_display}) -> {err_kind}",
             }
 
         # Exige strictement le marqueur aleatoire nonce_marker (empeche toute forge via PROBE_MARKER statique)

@@ -69,12 +69,13 @@ def test_bughunt_agent_injects_verified_ast_bug_and_evaluates_repair():
 
 
 def test_bughunt_api_end_to_end():
+    from app.config import DEMO_REPOS_DIR
+
     with TestClient(app) as client:
         headers = make_student_headers("Ousmane BugHunt")
         sub_id = _create_ready_submission(client, headers)
 
-        ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=headers).json()
-        original_code = ch["starter_code"]
+        original_code = (DEMO_REPOS_DIR / "bon" / "stats.py").read_text(encoding="utf-8")
 
         r_start = client.post(f"/api/submissions/{sub_id}/bug-hunt/start", headers=headers)
         assert r_start.status_code == 200, r_start.text

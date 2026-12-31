@@ -43,6 +43,10 @@ class GroqProvider:
         if resp.status_code >= 400:
             raise RuntimeError(f"HTTP {resp.status_code}")
         data = resp.json()
-        text = str(data["choices"][0]["message"]["content"]).strip()
+        choices = data.get("choices") or []
+        msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+        content = msg.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError("Réponse Groq vide")
         usage = data.get("usage") or {}
-        return text, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+        return content.strip(), int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)

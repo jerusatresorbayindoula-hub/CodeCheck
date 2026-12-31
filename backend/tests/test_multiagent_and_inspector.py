@@ -218,7 +218,12 @@ def test_dynamic_docker_image_creation_and_validation():
             assert mock_run.called
 
         # Apres execution de la tache de fond, l'image doit etre marquee "ready"
-        fetched = client.get("/api/assignments/tp-numpy-test").json()
+        # B40 : le log de build est masque pour les visiteurs anonymes et visible pour l'enseignant proprietaire
+        fetched_anon = client.get("/api/assignments/tp-numpy-test").json()
+        assert fetched_anon["image_status"] == "ready"
+        assert fetched_anon["docker_image"] == make_tp_image_tag("tp-numpy-test")
+        assert fetched_anon["image_build_log"] is None
+
+        fetched = client.get("/api/assignments/tp-numpy-test", headers=teacher_headers).json()
         assert fetched["image_status"] == "ready"
-        assert fetched["docker_image"] == make_tp_image_tag("tp-numpy-test")
         assert "numpy==2.1.3" in (fetched["image_build_log"] or "")

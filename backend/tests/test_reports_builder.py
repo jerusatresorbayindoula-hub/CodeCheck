@@ -25,6 +25,7 @@ def _seed_submission(
     challenge_passed: int,
     challenge_total: int,
     tests_raw_json: str | None,
+    challenge_attempts: int = 0,
 ) -> Submission:
     assignment = Assignment(
         id="tp_test",
@@ -48,6 +49,7 @@ def _seed_submission(
         tests_raw_json=tests_raw_json,
         challenge_passed=challenge_passed,
         challenge_total=challenge_total,
+        challenge_attempts=challenge_attempts,
     )
     db.add(assignment)
     db.add(sub)
@@ -354,6 +356,7 @@ def test_build_or_refresh_report_computes_scores_and_passes_test_errors():
             challenge_passed=0,
             challenge_total=4,
             tests_raw_json=raw,
+            challenge_attempts=3,
         )
         llm = MagicMock()
         llm.generate_explanation.return_value = "Explication neutre factuelle."

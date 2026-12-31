@@ -362,9 +362,20 @@ function EnseignantPage() {
     }
   }
 
+  // B33 : nettoie les donnees et filtres en cas de deconnexion ou changement de compte prof
+  useEffect(() => {
+    setSelectedTp("");
+    setAssignments([]);
+    setSubmissions([]);
+    setClassAnalytics(null);
+    setInspectSubmissionId(null);
+    setDataError("");
+  }, [user?.id, isTeacher]);
+
   useEffect(() => {
     if (!isTeacher) return;
 
+    let cancelled = false;
     setLoadingData(true);
     setDataError("");
 
@@ -374,17 +385,25 @@ function EnseignantPage() {
       getClassAnalytics(selectedTp || undefined).catch(() => null),
     ])
       .then(([tps, subs, analytics]) => {
+        if (cancelled) return;
         setAssignments(tps);
         setSubmissions(subs);
         setClassAnalytics(analytics);
       })
       .catch((err) => {
+        if (cancelled) return;
         setDataError(
           err instanceof Error ? err.message : t.erreurSoumissions
         );
       })
-      .finally(() => setLoadingData(false));
-  }, [isTeacher, selectedTp, t.erreurSoumissions]);
+      .finally(() => {
+        if (!cancelled) setLoadingData(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isTeacher, user?.id, selectedTp, t.erreurSoumissions]);
 
   async function handleAuthSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -425,6 +444,19 @@ function EnseignantPage() {
 
   const activeAssignment =
     assignments.find((a) => a.id === selectedTp) || null;
+
+  function traduireValidation(val: string | null | undefined): string {
+    if (val === "approved") {
+      return langue === "en" ? "Approved" : langue === "wo" ? "Nangu na" : "Validé";
+    }
+    if (val === "oral_review_needed") {
+      return langue === "en" ? "Oral review" : langue === "wo" ? "Waxtaan" : "Oral demandé";
+    }
+    if (val === "adjusted") {
+      return langue === "en" ? "Adjusted" : langue === "wo" ? "Soppi na" : "Note ajustée";
+    }
+    return val || "";
+  }
 
   function traduireStatut(statut: string): string {
     const statuts: Record<string, string> = {
@@ -1018,8 +1050,9 @@ function EnseignantPage() {
                                       "tests_ok_but_low_understanding"
                                     )
                                   ? t.ecartComprehension
-                                  : sub.teacher_validation ||
-                                    traduireStatut(sub.status)}
+                                  : sub.teacher_validation
+                                    ? traduireValidation(sub.teacher_validation)
+                                    : traduireStatut(sub.status)}
                             </span>
                           </td>
 

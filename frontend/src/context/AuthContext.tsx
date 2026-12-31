@@ -6,6 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  getGithubLoginUrl,
   getGithubStatus,
   getMe,
   getStoredToken,
@@ -20,6 +21,11 @@ interface AuthContextValue {
   user: UserPublic | null;
   loading: boolean;
   githubStatus: GithubStatusResponse | null;
+  demoLoginOpen: boolean;
+  setDemoLoginOpen: (open: boolean) => void;
+  authNotice: string;
+  setAuthNotice: (msg: string) => void;
+  openGithubAuth: () => Promise<void>;
   signInTeacher: (email: string, password: string) => Promise<UserPublic>;
   signUpTeacher: (payload: {
     full_name: string;
@@ -38,24 +44,54 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function clearSessionScopedStorage() {
+  try {
+    localStorage.removeItem("codecheck_last_submission_id");
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserPublic | null>(null);
   const [loading, setLoading] = useState(true);
   const [githubStatus, setGithubStatus] =
     useState<GithubStatusResponse | null>(null);
+  const [demoLoginOpen, setDemoLoginOpen] = useState(false);
+  const [authNotice, setAuthNotice] = useState("");
 
   useEffect(() => {
     let active = true;
 
     async function init() {
-      // Recupere le JWT renvoye dans l'URL apres redirection GitHub OAuth (?token=...)
+      // B37 : recupere le JWT depuis le fragment (#token=...) OU la query (?token=...) puis nettoie l'URL
+      let urlToken: string | null = null;
+      const rawHash = window.location.hash.replace(/^#/, "");
+      let nextHash = window.location.hash;
+      if (rawHash.includes("token=")) {
+        const hashParams = new URLSearchParams(rawHash);
+        const hashToken = hashParams.get("token");
+        if (hashToken) {
+          urlToken = hashToken;
+          hashParams.delete("token");
+          const remainingHash = hashParams.toString();
+          nextHash = remainingHash ? `#${remainingHash}` : "";
+        }
+      }
+
       const params = new URLSearchParams(window.location.search);
-      const urlToken = params.get("token");
+      const queryToken = params.get("token");
+      if (!urlToken && queryToken) {
+        urlToken = queryToken;
+      }
+      if (queryToken) {
+        params.delete("token");
+      }
+
       if (urlToken) {
         setStoredToken(urlToken);
-        params.delete("token");
         const cleanQuery = params.toString();
-        const cleanUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}${window.location.hash}`;
+        const cleanUrl = `${window.location.pathname}${cleanQuery ? `?${cleanQuery}` : ""}${nextHash}`;
         window.history.replaceState({}, "", cleanUrl);
       }
 
@@ -86,10 +122,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  async function openGithubAuth() {
+    setAuthNotice("");
+    try {
+      const freshStatus = await getGithubStatus();
+      setGithubStatus(freshStatus);
+      if (freshStatus.configured) {
+        window.location.href = getGithubLoginUrl();
+        return;
+      }
+      if (freshStatus.demo_auth_enabled) {
+        setDemoLoginOpen(true);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+      setAuthNotice(
+        "La connexion GitHub OAuth n'est pas configurée sur ce serveur (et la connexion démo est désactivée)."
+      );
+    } catch {
+      if (githubStatus?.configured) {
+        window.location.href = getGithubLoginUrl();
+        return;
+      }
+      setAuthNotice(
+        "Impossible de vérifier la configuration GitHub. Vérifiez que le backend est démarré."
+      );
+    }
+  }
+
   async function signInTeacher(email: string, password: string) {
     const res = await loginTeacher(email, password);
+    clearSessionScopedStorage();
     setStoredToken(res.access_token);
     setUser(res.user);
+    setDemoLoginOpen(false);
+    setAuthNotice("");
     return res.user;
   }
 
@@ -102,21 +169,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     class_name?: string;
   }) {
     const res = await registerTeacher(payload);
+    clearSessionScopedStorage();
     setStoredToken(res.access_token);
     setUser(res.user);
+    setDemoLoginOpen(false);
+    setAuthNotice("");
     return res.user;
   }
 
   async function signInGithubDemo(github_login: string, full_name?: string) {
     const res = await loginGithubDemo(github_login, full_name);
+    clearSessionScopedStorage();
     setStoredToken(res.access_token);
     setUser(res.user);
+    setDemoLoginOpen(false);
+    setAuthNotice("");
     return res.user;
   }
 
   function logout() {
+    clearSessionScopedStorage();
     setStoredToken(null);
     setUser(null);
+    setDemoLoginOpen(false);
+    setAuthNotice("");
   }
 
   return (
@@ -125,6 +201,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         user,
         loading,
         githubStatus,
+        demoLoginOpen,
+        setDemoLoginOpen,
+        authNotice,
+        setAuthNotice,
+        openGithubAuth,
         signInTeacher,
         signUpTeacher,
         signInGithubDemo,

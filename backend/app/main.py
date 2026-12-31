@@ -17,6 +17,7 @@ from app.api.trace_routes import router as trace_router
 from app.auth.routes import router as auth_router
 from app.auth.security import hash_password
 from app.config import (
+    ALLOW_DEMO_AUTH,
     ASSIGNMENTS_DIR,
     DEMO_TEACHER_PASSWORD as CONFIG_DEMO_PASSWORD,
     FRONTEND_ORIGIN,
@@ -114,8 +115,11 @@ def _ensure_schema_columns() -> None:
     insp = inspect(engine)
     tables = set(insp.get_table_names())
 
+    is_mysql_like = engine.dialect.name in {"mysql", "mariadb"}
+
     if "assignments" in tables:
-        a_cols = {c["name"] for c in insp.get_columns("assignments")}
+        a_col_info = {c["name"]: str(c.get("type", "")).upper() for c in insp.get_columns("assignments")}
+        a_cols = set(a_col_info.keys())
         with engine.begin() as conn:
             if "class_id" not in a_cols:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN class_id VARCHAR(36) NULL"))
@@ -151,7 +155,7 @@ def _ensure_schema_columns() -> None:
                 )
             if "tests_validated_at" not in a_cols:
                 conn.execute(text("ALTER TABLE assignments ADD COLUMN tests_validated_at DATETIME NULL"))
-            if engine.dialect.name == "mysql":
+            if is_mysql_like:
                 for col_name in (
                     "public_test_cases_json",
                     "hidden_test_cases_json",
@@ -159,10 +163,12 @@ def _ensure_schema_columns() -> None:
                     "generated_tests_code",
                     "generated_tests_mapping_json",
                 ):
-                    conn.execute(text(f"ALTER TABLE assignments MODIFY COLUMN {col_name} LONGTEXT NULL"))
+                    if "LONGTEXT" not in a_col_info.get(col_name, ""):
+                        conn.execute(text(f"ALTER TABLE assignments MODIFY COLUMN {col_name} LONGTEXT NULL"))
 
     if "submissions" in tables:
-        s_cols = {c["name"] for c in insp.get_columns("submissions")}
+        s_col_info = {c["name"]: str(c.get("type", "")).upper() for c in insp.get_columns("submissions")}
+        s_cols = set(s_col_info.keys())
         with engine.begin() as conn:
             if "student_id" not in s_cols:
                 conn.execute(text("ALTER TABLE submissions ADD COLUMN student_id VARCHAR(36) NULL"))
@@ -178,7 +184,7 @@ def _ensure_schema_columns() -> None:
                 conn.execute(text("ALTER TABLE submissions ADD COLUMN examiner_state_json TEXT NULL"))
 
             # Sous MySQL/MariaDB, agrandit les colonnes potentiellement volumineuses en LONGTEXT (> 64 Ko)
-            if engine.dialect.name == "mysql":
+            if is_mysql_like:
                 for col_name in (
                     "source_code_snapshot",
                     "files_snapshot_json",
@@ -187,7 +193,20 @@ def _ensure_schema_columns() -> None:
                     "examiner_state_json",
                     "challenge_submitted_code",
                 ):
-                    conn.execute(text(f"ALTER TABLE submissions MODIFY COLUMN {col_name} LONGTEXT NULL"))
+                    if "LONGTEXT" not in s_col_info.get(col_name, ""):
+                        conn.execute(text(f"ALTER TABLE submissions MODIFY COLUMN {col_name} LONGTEXT NULL"))
+
+    if is_mysql_like:
+        if "questions" in tables:
+            q_info = {c["name"]: str(c.get("type", "")).upper() for c in insp.get_columns("questions")}
+            if "TEXT" not in q_info.get("correct_answer", ""):
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE questions MODIFY COLUMN correct_answer TEXT NOT NULL"))
+        if "answers" in tables:
+            ans_info = {c["name"]: str(c.get("type", "")).upper() for c in insp.get_columns("answers")}
+            if "TEXT" not in ans_info.get("given_answer", ""):
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE answers MODIFY COLUMN given_answer TEXT NOT NULL"))
 
 
 # Initialise les tables MySQL et les donnees de depart au lancement du serveur
@@ -203,6 +222,14 @@ async def lifespan(_app: FastAPI):
     if TEACHER_INVITE_CODE == "ISI-TEACHER-2026":
         logger.warning(
             "SECURITE : TEACHER_INVITE_CODE utilise encore la valeur par defaut ! Changez-le dans backend/.env."
+        )
+    if ALLOW_DEMO_AUTH:
+        logger.warning(
+            "SECURITE : ALLOW_DEMO_AUTH=true est actif (connexion etudiant demo sans OAuth). Desactivez-le hors demo."
+        )
+    if DEMO_TEACHER_PASSWORD == "CodeCheck2026!":
+        logger.warning(
+            "SECURITE : DEMO_TEACHER_PASSWORD utilise encore la valeur par defaut ! Changez-le dans backend/.env."
         )
     logger.info("CodeCheck API demarree (tables creees, prof demo et TP1 prets).")
     yield
@@ -232,6 +259,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 app.include_router(auth_router)

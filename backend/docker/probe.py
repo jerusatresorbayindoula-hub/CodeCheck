@@ -18,6 +18,8 @@ from pathlib import Path
 DEFAULT_MARKER = "___CODECHECK_PROBE_JSON___"
 # Marqueur aleatoire par conteneur retire de l'environnement AVANT import du code etudiant
 MARKER = os.environ.pop("CODECHECK_PROBE_MARKER", DEFAULT_MARKER)
+# B24 : capture le vrai stdout avant tout redirect_stdout pour ne jamais avaler la reponse JSON
+REAL_STDOUT = sys.stdout
 
 
 def _timeout_handler(_signum, _frame):
@@ -25,9 +27,9 @@ def _timeout_handler(_signum, _frame):
 
 
 def _emit(payload: dict) -> None:
-    # On ecrit toujours sur le vrai stdout avec un marqueur clair
-    sys.stdout.write(f"\n{MARKER}\n{json.dumps(payload, ensure_ascii=False)}\n")
-    sys.stdout.flush()
+    # On ecrit toujours sur le vrai stdout (meme si appele dans redirect_stdout)
+    REAL_STDOUT.write(f"\n{MARKER}\n{json.dumps(payload, ensure_ascii=False)}\n")
+    REAL_STDOUT.flush()
 
 
 def main() -> None:
@@ -67,14 +69,22 @@ def main() -> None:
         # On capture les print() eventuels de l'etudiant pour ne pas casser notre sortie JSON
         with contextlib.redirect_stdout(captured_stdout):
             mod = None
+            stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
             try:
                 rel = module_path.relative_to(workspace_root)
                 rel_parts = list(rel.with_suffix("").parts)
-                # Import par nom de package complet si tous les segments sont des identifiants Python valides
-                # (permet les imports relatifs `from .helper import ...` et absolus `from src.utils import ...`)
-                if rel_parts and all(part.isidentifier() for part in rel_parts):
+                # Import par nom de package complet uniquement si aucun segment n'entre en collision
+                # avec la bibliotheque standard ou un module deja charge (B24)
+                if (
+                    rel_parts
+                    and all(part.isidentifier() for part in rel_parts)
+                    and rel_parts[0] not in stdlib_names
+                    and rel_parts[0] not in sys.modules
+                ):
                     mod = importlib.import_module(".".join(rel_parts))
-            except Exception:
+            except (ValueError, ImportError):
+                # Ne re-essaie par spec_from_file_location qu'en cas d'ImportError/ValueError
+                # (jamais sur TimeoutError, SyntaxError ou exception runtime -> evite double execution)
                 mod = None
 
             if mod is None:

@@ -10,16 +10,24 @@ def compute_scores(
     challenge_passed: int,
     challenge_total: int,
 ) -> dict:
+    safe_tests_passed = max(0, min(tests_passed, tests_total)) if tests_total > 0 else 0
+    safe_questions_correct = (
+        max(0, min(questions_correct, questions_total)) if questions_total > 0 else 0
+    )
+    safe_challenge_passed = (
+        max(0, min(challenge_passed, challenge_total)) if challenge_total > 0 else 0
+    )
+
     score_tests = (
-        round(40.0 * (tests_passed / tests_total), 1) if tests_total > 0 else 0.0
+        round(40.0 * (safe_tests_passed / tests_total), 1) if tests_total > 0 else 0.0
     )
     score_questions = (
-        round(30.0 * (questions_correct / questions_total), 1)
+        round(30.0 * (safe_questions_correct / questions_total), 1)
         if questions_total > 0
         else 0.0
     )
     score_challenge = (
-        round(30.0 * (challenge_passed / challenge_total), 1)
+        round(30.0 * (safe_challenge_passed / challenge_total), 1)
         if challenge_total > 0
         else 0.0
     )

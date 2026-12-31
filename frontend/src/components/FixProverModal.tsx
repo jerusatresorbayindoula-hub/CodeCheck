@@ -33,9 +33,18 @@ export default function FixProverModal({
     setError("");
     setRunning(true);
     try {
-      const res = await proveSubmissionFix(submissionId, {
-        [selectedFile]: currentCode,
-      });
+      // B51 : envoie TOUS les fichiers modifies (ou le fichier courant si aucune difference)
+      const modifiedFiles: Record<string, string> = {};
+      for (const [path, content] of Object.entries(drafts)) {
+        if (content !== (editableFiles[path] ?? "")) {
+          modifiedFiles[path] = content;
+        }
+      }
+      const payload =
+        Object.keys(modifiedFiles).length > 0
+          ? modifiedFiles
+          : { [selectedFile]: currentCode };
+      const res = await proveSubmissionFix(submissionId, payload);
       setResult(res);
       onProved(res);
     } catch (err) {

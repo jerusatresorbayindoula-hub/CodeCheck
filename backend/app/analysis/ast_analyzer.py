@@ -22,7 +22,8 @@ def analyze_python_source(source: str, filename: str = "stats.py") -> list[dict]
     tree = ast.parse(source, filename=filename)
 
     functions: list[dict] = []
-    for node in ast.walk(tree):
+    # B26 : analyse uniquement les fonctions top-level appelables par probe.py (jamais les methodes/imbriquees)
+    for node in tree.body:
         if not isinstance(node, ast.FunctionDef):
             continue
 

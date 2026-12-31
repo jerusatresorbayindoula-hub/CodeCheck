@@ -42,10 +42,19 @@ _HINTS_BY_EXCEPTION: dict[str, tuple[str, str]] = {
 
 
 def _extract_exception_type(error_text: str) -> str:
-    m = _EXCEPTION_RE.search(error_text or "")
+    raw = error_text or ""
+    # B45 : si le message contient `obtenu ...`, extraire en priorite l'exception reellement obtenue
+    got_match = re.search(r"obtenu\s+(.+)$", raw, flags=re.IGNORECASE)
+    if got_match:
+        got_part = got_match.group(1)
+        m_got = _EXCEPTION_RE.search(got_part)
+        if m_got:
+            return m_got.group(1)
+        return "AssertionError"
+    m = _EXCEPTION_RE.search(raw)
     if m:
         return m.group(1)
-    if "attendu" in (error_text or "").lower() or "assert" in (error_text or "").lower():
+    if "attendu" in raw.lower() or "assert" in raw.lower():
         return "AssertionError"
     return "ExecutionError"
 

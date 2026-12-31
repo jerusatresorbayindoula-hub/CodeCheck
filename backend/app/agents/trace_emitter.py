@@ -54,14 +54,43 @@ class TraceEventBus:
     def publish(self, run_id: str, event: dict[str, Any]) -> None:
         with self._lock:
             targets = list(self._subscribers.get(run_id, []))
+
+        def _put_drop_if_full(queue: asyncio.Queue, payload: dict[str, Any]) -> None:
+            try:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
+                pass
+
         for loop, q in targets:
             try:
-                loop.call_soon_threadsafe(q.put_nowait, event)
+                loop.call_soon_threadsafe(_put_drop_if_full, q, event)
             except Exception:
                 pass
 
 
 TRACE_BUS = TraceEventBus()
+
+
+def redact_trace_event(event: dict[str, Any], *, include_sensitive: bool) -> dict[str, Any]:
+    """Masque les metadonnees internes sensibles (mutation AST, correlation Audit->TP) cote etudiant."""
+    if include_sensitive:
+        return event
+    redacted = dict(event)
+    agent_name = str(redacted.get("agent_name") or "")
+    summary = str(redacted.get("proof_summary") or "")
+    if agent_name == "BugHuntAgent":
+        summary = re.sub(r"\s*\((?:mutation_[a-z_]+|suppression_garde)\)", "", summary)
+        summary = re.sub(r"\s{2,}", " ", summary).strip()
+        redacted["proof_summary"] = summary
+    elif agent_name in {"DiagnosticScoringAgent", "AuditCorrelationAgent"}:
+        if "audit_correlation_signal" in summary or "corrélation" in summary.lower() or "correlation" in summary.lower():
+            summary = re.sub(r",?\s*audit_correlation_signal", "", summary)
+            summary = re.sub(r"audit_correlation_signal,?\s*", "", summary)
+            summary = re.sub(r"\[,\s*", "[", summary).replace("  ", " ").strip()
+            if "corrélation" in summary.lower() or "correlation" in summary.lower():
+                summary = "Synthèse diagnostique calculée."
+            redacted["proof_summary"] = summary
+    return redacted
 
 
 def normalize_trace_event(raw: dict[str, Any], index: int = 0) -> dict[str, Any]:
@@ -148,19 +177,7 @@ def build_submission_trace_snapshot(
 
     for idx, item in enumerate(raw_items):
         norm = normalize_trace_event(item, idx)
-        if not include_sensitive and norm.get("agent_name") == "BugHuntAgent":
-            # Masque tout type de mutation AST cote etudiant (y compris sur traces historiques)
-            norm["proof_summary"] = re.sub(
-                r"\s*\(mutation_[a-z_]+|suppression_garde\)",
-                "",
-                norm.get("proof_summary") or "",
-            )
-            norm["proof_summary"] = re.sub(
-                r"\((?:mutation_[a-z_]+|suppression_garde)\)",
-                "",
-                norm["proof_summary"],
-            ).replace("  ", " ")
-        events.append(norm)
+        events.append(redact_trace_event(norm, include_sensitive=include_sensitive))
 
     # Ajoute les noeuds futurs en pending/running si le pipeline est encore en cours
     seen_actions = {e["action"] for e in events}

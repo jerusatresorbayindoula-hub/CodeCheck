@@ -354,7 +354,11 @@ def test_pass3_student_report_hides_audit_correlation_signal_while_teacher_sees_
             json={"answers": [{"question_id": q["question_id"], "answer": "WRONG"} for q in qs]},
         )
         client.get(f"/api/submissions/{sub_id}/challenge", headers=student_headers)
-        client.post(f"/api/submissions/{sub_id}/challenge", headers=student_headers, json={"code": code})
+        passing_challenge = (
+            code
+            + "\ndef _filter_none(x):\n    if not x:\n        raise ValueError('empty')\n    return [v for v in x if v is not None]\n"
+        )
+        client.post(f"/api/submissions/{sub_id}/challenge", headers=student_headers, json={"code": passing_challenge})
 
         # 3. Etudiant : aucun flag ni texte audit_correlation_signal
         rep_stu = client.get(f"/api/submissions/{sub_id}/report", headers=student_headers).json()

@@ -284,7 +284,7 @@ function RapportPage() {
 
   const { submissionId: paramId } = useParams();
   const submissionId = paramId || getLastSubmissionId() || "";
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const isTeacher = user?.role === "teacher";
 
   const [report, setReport] = useState<ReportResponse | null>(null);
@@ -307,10 +307,16 @@ function RapportPage() {
       setChargement(false);
       return;
     }
+    if (authLoading) return;
 
+    let cancelled = false;
     setLastSubmissionId(submissionId);
     setChargement(true);
     setErreur("");
+    setReport(null);
+    setFixData(null);
+    setAuditSignals(null);
+    setValidationMsg("");
 
     Promise.all([
       getReport(submissionId),
@@ -318,6 +324,7 @@ function RapportPage() {
       isTeacher ? getSubmissionAuditSignals(submissionId).catch(() => null) : Promise.resolve(null),
     ])
       .then(([data, fp, sigs]) => {
+        if (cancelled) return;
         setReport(data);
         setFixData(fp);
         setAuditSignals(sigs);
@@ -331,12 +338,19 @@ function RapportPage() {
         setTeacherNote(data.teacher_note || "");
       })
       .catch((err) => {
+        if (cancelled) return;
         setErreur(
           err instanceof Error ? err.message : t("erreurChargement")
         );
       })
-      .finally(() => setChargement(false));
-  }, [submissionId]);
+      .finally(() => {
+        if (!cancelled) setChargement(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [submissionId, isTeacher, user?.id, authLoading]);
 
   async function handleValidate(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -696,7 +710,16 @@ function RapportPage() {
                           {report.oral_sheet.free_text_answers.map((ft, idx) => (
                             <div key={idx} style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond)", fontSize: "13px" }}>
                               <div><strong>{ft.function}()</strong> — {ft.question}</div>
-                              <div style={{ marginTop: "4px", color: "var(--texte-secondaire)" }}>{t("reponseNote")} <strong>{ft.note || ft.answer}</strong></div>
+                              {ft.answer && (
+                                <div style={{ marginTop: "4px", color: "var(--texte)" }}>
+                                  {t("reponseNote")} <strong>{ft.answer}</strong>
+                                </div>
+                              )}
+                              {ft.note && ft.note !== ft.answer && (
+                                <div style={{ marginTop: "4px", fontSize: "12px", color: "var(--texte-secondaire)" }}>
+                                  {ft.note}
+                                </div>
+                              )}
                             </div>
                           ))}
                         </div>

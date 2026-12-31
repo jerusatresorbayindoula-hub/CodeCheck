@@ -180,11 +180,37 @@ class GeminiLLMClient:
     def is_remote_llm(self) -> bool:
         return self._client is not None and self._types is not None
 
-    def format_question(
+    def generate_raw_text(
+        self,
+        prompt: str,
+        *,
+        system: str = "",
+        timeout: float | None = None,
+    ) -> str:
+        """Appel brut Gemini propageant les exceptions (utilise par MultiLLMRouter pour failover/circuit breaker)."""
+        if self._client is None or self._types is None:
+            raise RuntimeError("GEMINI_API_KEY non configurée")
+        cfg_kwargs: dict[str, Any] = {}
+        if system:
+            cfg_kwargs["system_instruction"] = system
+        if timeout is not None and hasattr(self._types, "HttpOptions"):
+            cfg_kwargs["http_options"] = self._types.HttpOptions(timeout=max(500, int(timeout * 1000)))
+        config = self._types.GenerateContentConfig(**cfg_kwargs)
+        response = self._client.models.generate_content(
+            model=self._model,
+            contents=prompt,
+            config=config,
+        )
+        text = getattr(response, "text", None)
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError("Réponse Gemini vide")
+        return html.unescape(text.strip())
+
+    def format_question_raw(
         self, code_snippet: str, raw_prompt: str, computed_answer: str
     ) -> dict:
         if self._client is None or self._types is None:
-            return self._fallback.format_question(code_snippet, raw_prompt, computed_answer)
+            raise RuntimeError("GEMINI_API_KEY non configurée")
 
         prompt = (
             "Reformule la question suivante en français et fournis exactement 3 distracteurs "
@@ -195,29 +221,36 @@ class GeminiLLMClient:
             f"{code_snippet}\n"
             "</code_etudiant>"
         )
+        config = self._types.GenerateContentConfig(
+            system_instruction=_QUESTION_SYSTEM_INSTRUCTION,
+            response_mime_type="application/json",
+            response_schema=FormattedQuestion,
+        )
+        response = self._client.models.generate_content(
+            model=self._model,
+            contents=prompt,
+            config=config,
+        )
+        formatted = _parse_formatted_question(response)
+        question_text = html.unescape(formatted.text.strip())
+        if not question_text:
+            raise ValueError("Texte de question Gemini vide.")
+
+        choices = _build_safe_choices(computed_answer, formatted.distractors)
+        return {
+            "text": question_text,
+            "choices": choices,
+            "correct_answer": computed_answer,
+        }
+
+    def format_question(
+        self, code_snippet: str, raw_prompt: str, computed_answer: str
+    ) -> dict:
+        if self._client is None or self._types is None:
+            return self._fallback.format_question(code_snippet, raw_prompt, computed_answer)
 
         try:
-            config = self._types.GenerateContentConfig(
-                system_instruction=_QUESTION_SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                response_schema=FormattedQuestion,
-            )
-            response = self._client.models.generate_content(
-                model=self._model,
-                contents=prompt,
-                config=config,
-            )
-            formatted = _parse_formatted_question(response)
-            question_text = html.unescape(formatted.text.strip())
-            if not question_text:
-                raise ValueError("Texte de question Gemini vide.")
-
-            choices = _build_safe_choices(computed_answer, formatted.distractors)
-            return {
-                "text": question_text,
-                "choices": choices,
-                "correct_answer": computed_answer,
-            }
+            return self.format_question_raw(code_snippet, raw_prompt, computed_answer)
         except Exception as exc:
             logger.warning(
                 "Échec Gemini format_question (%s) : bascule sur FallbackLLMClient.",
@@ -258,6 +291,65 @@ class GeminiLLMClient:
             )
             return self._fallback.generate_explanation(report_facts)
 
+    def decide_examiner_step_raw(
+        self,
+        code: str,
+        functions: list[dict],
+        journal: list[dict],
+        proofs: dict[str, dict],
+        min_questions: int = 3,
+        seed_key: str = "",
+    ) -> dict:
+        if not self.is_remote_llm:
+            raise RuntimeError("GEMINI_API_KEY non configurée")
+
+        fn_summary = [
+            {
+                "name": f.get("name"),
+                "params": f.get("args") or f.get("params") or [],
+                "lineno": f.get("lineno", 1),
+                **({"sample_args": f["sample_args"]} if f.get("sample_args") else {}),
+            }
+            for f in functions
+        ]
+        prompt = (
+            f"Fonctions disponibles dans le code : {json.dumps(fn_summary, ensure_ascii=False)}\n"
+            f"Minimum de questions avant de conclure : {min_questions}\n"
+            f"Identifiant de session (pour varier les cas) : {seed_key[:12]}\n\n"
+            f"Preuves déjà exécutées : {json.dumps(proofs, ensure_ascii=False)}\n"
+            f"Journal de l'entretien jusqu'ici : {json.dumps(journal, ensure_ascii=False)}\n\n"
+            "<code_etudiant>\n"
+            f"{code[:4000]}\n"
+            "</code_etudiant>\n\n"
+            "Choisis la prochaine action (executer, interroger ou conclure) en JSON."
+        )
+        config = self._types.GenerateContentConfig(
+            system_instruction=_EXAMINER_SYSTEM_INSTRUCTION,
+            response_mime_type="application/json",
+            response_schema=ExaminerDecision,
+        )
+        response = self._client.models.generate_content(
+            model=self._model,
+            contents=prompt,
+            config=config,
+        )
+        parsed = getattr(response, "parsed", None)
+        if isinstance(parsed, ExaminerDecision):
+            result = parsed.model_dump()
+        elif isinstance(parsed, dict):
+            result = ExaminerDecision.model_validate(parsed).model_dump()
+        else:
+            raw_text = getattr(response, "text", None)
+            if isinstance(raw_text, str) and raw_text.strip():
+                result = ExaminerDecision.model_validate_json(raw_text).model_dump()
+            else:
+                raise ValueError("Décision Examiner Gemini vide.")
+        if isinstance(result.get("question"), str):
+            result["question"] = html.unescape(result["question"])
+        if isinstance(result.get("bilan"), str):
+            result["bilan"] = html.unescape(result["bilan"])
+        return result
+
     def decide_examiner_step(
         self,
         code: str,
@@ -277,48 +369,15 @@ class GeminiLLMClient:
                 seed_key=seed_key,
             )
 
-        fn_summary = [
-            {"name": f.get("name"), "params": f.get("params", []), "lineno": f.get("lineno", 1)}
-            for f in functions
-        ]
-        prompt = (
-            f"Fonctions disponibles dans le code : {json.dumps(fn_summary, ensure_ascii=False)}\n"
-            f"Minimum de questions avant de conclure : {min_questions}\n"
-            f"Identifiant de session (pour varier les cas) : {seed_key[:12]}\n\n"
-            f"Preuves déjà exécutées : {json.dumps(proofs, ensure_ascii=False)}\n"
-            f"Journal de l'entretien jusqu'ici : {json.dumps(journal, ensure_ascii=False)}\n\n"
-            "<code_etudiant>\n"
-            f"{code[:4000]}\n"
-            "</code_etudiant>\n\n"
-            "Choisis la prochaine action (executer, interroger ou conclure) en JSON."
-        )
         try:
-            config = self._types.GenerateContentConfig(
-                system_instruction=_EXAMINER_SYSTEM_INSTRUCTION,
-                response_mime_type="application/json",
-                response_schema=ExaminerDecision,
+            return self.decide_examiner_step_raw(
+                code=code,
+                functions=functions,
+                journal=journal,
+                proofs=proofs,
+                min_questions=min_questions,
+                seed_key=seed_key,
             )
-            response = self._client.models.generate_content(
-                model=self._model,
-                contents=prompt,
-                config=config,
-            )
-            parsed = getattr(response, "parsed", None)
-            if isinstance(parsed, ExaminerDecision):
-                result = parsed.model_dump()
-            elif isinstance(parsed, dict):
-                result = ExaminerDecision.model_validate(parsed).model_dump()
-            else:
-                raw_text = getattr(response, "text", None)
-                if isinstance(raw_text, str) and raw_text.strip():
-                    result = ExaminerDecision.model_validate_json(raw_text).model_dump()
-                else:
-                    raise ValueError("Décision Examiner Gemini vide.")
-            if isinstance(result.get("question"), str):
-                result["question"] = html.unescape(result["question"])
-            if isinstance(result.get("bilan"), str):
-                result["bilan"] = html.unescape(result["bilan"])
-            return result
         except Exception as exc:
             logger.warning(
                 "Échec Gemini decide_examiner_step (%s) : bascule sur FallbackLLMClient.",

@@ -31,6 +31,7 @@ def handle_jsonrpc_message(
     message: dict[str, Any],
     *,
     default_auth_token: str | None = None,
+    allow_env_token: bool = True,
 ) -> dict[str, Any] | None:
     """Traite une requete MCP JSON-RPC 2.0 et retourne la reponse (ou None pour une notification)."""
     if not isinstance(message, dict):
@@ -80,7 +81,17 @@ def handle_jsonrpc_message(
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
-        arguments = dict(params.get("arguments") or {})
+        raw_arguments = params.get("arguments")
+        if raw_arguments is not None and not isinstance(raw_arguments, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32602,
+                    "message": "Le champ `arguments` doit être un objet JSON.",
+                },
+            }
+        arguments = dict(raw_arguments or {})
         tool_def = MCP_TOOLS_BY_NAME.get(tool_name)
         if not tool_def:
             return {
@@ -95,6 +106,9 @@ def handle_jsonrpc_message(
         if default_auth_token and not arguments.get("auth_token"):
             arguments["auth_token"] = default_auth_token
 
+        from mcp_server.tools import set_allow_env_token
+
+        token_ctx = set_allow_env_token(allow_env_token)
         try:
             data = tool_def["handler"](**arguments)
             return {
@@ -127,7 +141,7 @@ def handle_jsonrpc_message(
                     "isError": True,
                 },
             }
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, SyntaxError) as exc:
             err_payload = {"error": str(exc), "status_code": 400}
             return {
                 "jsonrpc": "2.0",
@@ -143,15 +157,17 @@ def handle_jsonrpc_message(
                     "isError": True,
                 },
             }
-        except Exception as exc:
+        except Exception:
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "error": {
                     "code": -32603,
-                    "message": f"Erreur interne MCP : {exc}",
+                    "message": "Erreur interne lors de l'exécution de l'outil MCP.",
                 },
             }
+        finally:
+            token_ctx.reset()
 
     return {
         "jsonrpc": "2.0",
@@ -181,7 +197,14 @@ def run_stdio_server() -> None:
             sys.stdout.flush()
             continue
 
-        response = handle_jsonrpc_message(msg)
+        try:
+            response = handle_jsonrpc_message(msg, allow_env_token=True)
+        except Exception:
+            response = {
+                "jsonrpc": "2.0",
+                "id": msg.get("id") if isinstance(msg, dict) else None,
+                "error": {"code": -32603, "message": "Erreur interne MCP."},
+            }
         if response is not None:
             sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             sys.stdout.flush()

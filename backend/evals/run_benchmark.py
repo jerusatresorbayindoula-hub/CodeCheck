@@ -112,7 +112,10 @@ def _run_scenario(client: TestClient, teacher_headers: dict[str, str], sc: dict)
                 json={"answers": [{"question_id": q["question_id"], "answer": expected_by_id[q["question_id"]]} for q in qs]},
             )
             ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=h).json()
-            good_defi = ch["starter_code"] + "\ndef _filter_none(x):\n    return [v for v in x if v is not None]\n"
+            good_defi = (
+                ch["starter_code"]
+                + "\ndef _filter_none(x):\n    if not x:\n        raise ValueError('empty')\n    return [v for v in x if v is not None]\n"
+            )
             client.post(f"/api/submissions/{sub_id}/challenge", headers=h, json={"code": good_defi})
             final_rep = client.get(f"/api/submissions/{sub_id}/report", headers=h).json()
             has_gap_flag = "tests_ok_but_low_understanding" in final_rep["flags"]
@@ -149,7 +152,11 @@ def _run_scenario(client: TestClient, teacher_headers: dict[str, str], sc: dict)
                 json={"answers": [{"question_id": q["question_id"], "answer": q["choices"][0]} for q in qs]},
             )
             ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=h).json()
-            client.post(f"/api/submissions/{sub_id}/challenge", headers=h, json={"code": ch["starter_code"]})
+            passing_defi = (
+                ch["starter_code"]
+                + "\ndef _filter_none(x):\n    if not x:\n        raise ValueError('empty')\n    return [v for v in x if v is not None]\n"
+            )
+            client.post(f"/api/submissions/{sub_id}/challenge", headers=h, json={"code": passing_defi})
             st = client.get(f"/api/tutor/status/{sub_id}", headers=h)
             passed = st.status_code == 200 and st.json().get("allowed") is True
             detail = f"status={st.status_code}, allowed={st.json().get('allowed')}"

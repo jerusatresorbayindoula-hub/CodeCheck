@@ -9,15 +9,106 @@ from pathlib import Path
 from app.agents.base import AgentStepTrace
 from app.languages.base import LanguageAdapter
 
-_FORBIDDEN_PYTEST_IMPORTS = frozenset({"subprocess", "socket", "urllib", "requests", "httpx"})
-_FORBIDDEN_PYTEST_CALLS = frozenset({"eval", "exec", "__import__", "compile"})
+_FORBIDDEN_PYTEST_IMPORTS = frozenset(
+    {
+        "os",
+        "sys",
+        "subprocess",
+        "shutil",
+        "socket",
+        "http",
+        "urllib",
+        "requests",
+        "httpx",
+        "aiohttp",
+        "paramiko",
+        "ftplib",
+        "smtplib",
+        "telnetlib",
+        "xmlrpc",
+        "ssl",
+        "selectors",
+        "select",
+        "ctypes",
+        "cffi",
+        "importlib",
+        "builtins",
+        "pathlib",
+        "glob",
+        "tempfile",
+        "signal",
+        "multiprocessing",
+        "threading",
+        "concurrent",
+        "asyncio",
+        "pty",
+        "fcntl",
+        "resource",
+        "posix",
+        "nt",
+        "winreg",
+        "msvcrt",
+        "mmap",
+        "pickle",
+        "marshal",
+        "shelve",
+        "sqlite3",
+        "webbrowser",
+        "code",
+        "codeop",
+        "runpy",
+        "pkgutil",
+        "inspect",
+        "gc",
+        "traceback",
+        "linecache",
+        "site",
+        "sysconfig",
+        "platform",
+        "getpass",
+        "pwd",
+        "grp",
+    }
+)
+_FORBIDDEN_PYTEST_CALLS = frozenset(
+    {
+        "eval",
+        "exec",
+        "__import__",
+        "compile",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+        "input",
+    }
+)
+_FORBIDDEN_PYTEST_DUNDER_ATTRS = frozenset(
+    {
+        "__subclasses__",
+        "__builtins__",
+        "__globals__",
+        "__loader__",
+        "__spec__",
+        "__import__",
+        "__class__",
+        "__bases__",
+        "__mro__",
+        "__code__",
+        "__dict__",
+    }
+)
 _FORBIDDEN_PYTEST_ATTR_CALLS = frozenset(
     {("os", "system"), ("os", "popen"), ("os", "remove"), ("os", "unlink"), ("shutil", "rmtree")}
 )
 
 
 def _validate_pytest_code_ast(code: str) -> tuple[bool, str | None]:
-    """Validation statique AST avant toute materialisation de tests pytest valides."""
+    """Validation statique AST stricte avant toute materialisation de tests pytest valides (B07)."""
     if not isinstance(code, str) or not code.strip():
         return False, "Le code pytest validé est vide."
     try:
@@ -34,10 +125,17 @@ def _validate_pytest_code_ast(code: str) -> tuple[bool, str | None]:
                 root = alias.name.split(".", 1)[0]
                 if root in _FORBIDDEN_PYTEST_IMPORTS:
                     return False, f"Import interdit détecté : `{root}`."
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            root = node.module.split(".", 1)[0]
-            if root in _FORBIDDEN_PYTEST_IMPORTS:
-                return False, f"Import interdit détecté : `{root}`."
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                root = node.module.split(".", 1)[0]
+                if root in _FORBIDDEN_PYTEST_IMPORTS:
+                    return False, f"Import interdit détecté : `{root}`."
+            for alias in node.names:
+                if alias.name in _FORBIDDEN_PYTEST_CALLS or alias.name in _FORBIDDEN_PYTEST_IMPORTS:
+                    return False, f"Symbole importé interdit : `{alias.name}`."
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_PYTEST_DUNDER_ATTRS:
+                return False, f"Accès attribut interdit détecté : `.{node.attr}`."
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_PYTEST_CALLS:
                 return False, f"Appel interdit détecté : `{node.func.id}()`."
@@ -81,7 +179,8 @@ def capture_repo_files(repo_dir: Path) -> list[dict]:
     for path in sorted(repo_dir.rglob("*")):
         if len(captured) >= _MAX_FILES:
             break
-        if any(part in _SKIP_DIRS for part in path.parts):
+        rel_parts = path.relative_to(repo_dir).parts
+        if any(part in _SKIP_DIRS for part in rel_parts):
             continue
         if path.name.lower() in _SKIP_FILES:
             continue
@@ -141,39 +240,46 @@ class SandboxTestAgent:
         from app.sandbox.docker_runner import materialize_workspace_files
 
         t0 = time.perf_counter()
-        if repo_url.startswith("upload://") and preloaded_files_json:
-            tmp_root = Path(tempfile.mkdtemp(prefix="codecheck_repo_"))
-            repo_dir = tmp_root / "repo"
-            repo_dir.mkdir(parents=True, exist_ok=True)
-            materialize_workspace_files(repo_dir, files_snapshot_json=preloaded_files_json)
-            files = capture_repo_files(repo_dir)
-            source_label = "Dossier / ZIP importé"
-        else:
-            repo_dir = self.adapter.checkout_repo(repo_url)
-            files = capture_repo_files(repo_dir)
-            source_label = "Dépôt cloné"
+        repo_dir: Path | None = None
+        try:
+            if repo_url.startswith("upload://") and preloaded_files_json:
+                tmp_root = Path(tempfile.mkdtemp(prefix="codecheck_repo_"))
+                repo_dir = tmp_root / "repo"
+                repo_dir.mkdir(parents=True, exist_ok=True)
+                materialize_workspace_files(repo_dir, files_snapshot_json=preloaded_files_json)
+                files = capture_repo_files(repo_dir)
+                source_label = "Dossier / ZIP importé"
+            else:
+                repo_dir = self.adapter.checkout_repo(repo_url)
+                files = capture_repo_files(repo_dir)
+                source_label = "Dépôt cloné"
 
-        resolved_target = target_file
-        if not target_file or target_file.strip().lower() == "auto":
-            detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
-            resolved_target = detected or "auto"
+            resolved_target = target_file
+            if not target_file or target_file.strip().lower() == "auto":
+                detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
+                resolved_target = detected or "auto"
 
-        target_snapshot: str | None = None
-        if resolved_target and resolved_target.lower() != "auto":
-            try:
-                target_snapshot = self.adapter.fetch_source_snapshot(repo_dir, resolved_target)
-            except FileNotFoundError:
-                # Si le fichier explicite n'etait pas a la racine, tente l'auto-detection multi-dossiers si des cas existent
-                if public_test_cases:
-                    detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
-                    if detected:
-                        resolved_target = detected
-                        try:
-                            target_snapshot = self.adapter.fetch_source_snapshot(repo_dir, resolved_target)
-                        except FileNotFoundError:
-                            target_snapshot = None
-                else:
-                    target_snapshot = None
+            target_snapshot: str | None = None
+            if resolved_target and resolved_target.lower() != "auto":
+                try:
+                    target_snapshot = self.adapter.fetch_source_snapshot(repo_dir, resolved_target)
+                except FileNotFoundError:
+                    # Si le fichier explicite n'etait pas a la racine, tente l'auto-detection multi-dossiers si des cas existent
+                    if public_test_cases:
+                        detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
+                        if detected:
+                            resolved_target = detected
+                            try:
+                                target_snapshot = self.adapter.fetch_source_snapshot(repo_dir, resolved_target)
+                            except FileNotFoundError:
+                                target_snapshot = None
+                    else:
+                        target_snapshot = None
+        except Exception:
+            # B43 : nettoie toujours le repertoire temporaire si une etape post-checkout echoue
+            if repo_dir is not None:
+                self.cleanup(repo_dir)
+            raise
 
         duration_ms = int((time.perf_counter() - t0) * 1000)
         trace = AgentStepTrace(

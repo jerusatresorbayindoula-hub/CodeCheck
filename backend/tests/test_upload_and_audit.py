@@ -216,10 +216,14 @@ def test_audit_correlation_emits_neutral_signal_on_matching_tp_submission():
             json={"answers": [{"question_id": q["question_id"], "answer": q["choices"][0]} for q in qs]},
         )
         client.get(f"/api/submissions/{sub_id}/challenge", headers=headers)
+        passing_defi = (
+            renamed_tp_code
+            + "\ndef _filter_none(x):\n    if not x:\n        raise ValueError('empty')\n    return [v for v in x if v is not None]\n"
+        )
         client.post(
             f"/api/submissions/{sub_id}/challenge",
             headers=headers,
-            json={"code": renamed_tp_code},
+            json={"code": passing_defi},
         )
 
         # Cote etudiant : le signal de correlation anti-triche reste strictement masque

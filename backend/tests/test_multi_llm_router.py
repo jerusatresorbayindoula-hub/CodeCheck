@@ -102,15 +102,19 @@ def test_router_offline_mode_makes_zero_cloud_calls():
 def test_system_llm_health_and_mode_switch_api():
     reset_shared_router()
     with TestClient(app) as client:
-        # 1. Health accessible
-        r_health = client.get("/api/system/llm-health")
+        # 1. Health exige une authentification (B02)
+        r_unauth = client.get("/api/system/llm-health")
+        assert r_unauth.status_code == 401
+
+        st_headers = make_student_headers("Eleve LLM")
+        r_health = client.get("/api/system/llm-health", headers=st_headers)
         assert r_health.status_code == 200, r_health.text
         body = r_health.json()
         assert body["mode"] in {"auto", "offline", "single"}
         assert any(p["provider"] == "fallback" for p in body["providers"])
+        assert "text" not in (body.get("last_call") or {})
 
         # 2. Etudiant bloque sur /api/system/llm-mode (403)
-        st_headers = make_student_headers("Eleve LLM")
         r_denied = client.post("/api/system/llm-mode", headers=st_headers, json={"mode": "offline"})
         assert r_denied.status_code == 403
 

@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -13,7 +13,6 @@ import {
   Wrench,
 } from "lucide-react";
 import {
-  getGithubLoginUrl,
   proveAuditFix,
   runProjectAudit,
   type ProjectAuditResponse,
@@ -24,8 +23,24 @@ import "./AuditProjetPage.css";
 
 type AuditTab = "exigences" | "securite" | "tests" | "correctif";
 
+const AUDIT_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "__pycache__",
+  ".pytest_cache",
+  ".venv",
+  "venv",
+  "env",
+  "dist",
+  "build",
+  ".next",
+  ".idea",
+  ".vscode",
+  "__MACOSX",
+]);
+
 export default function AuditProjetPage() {
-  const { user } = useAuth();
+  const { user, openGithubAuth } = useAuth();
 
   const [projectName, setProjectName] = useState("Mon projet Python");
   const [specsText, setSpecsText] = useState("");
@@ -47,8 +62,26 @@ export default function AuditProjetPage() {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
 
+  // B33 : nettoie les resultats d'audit precedent en cas de deconnexion ou changement de compte
+  useEffect(() => {
+    setAudit(null);
+    setSelectedFiles([]);
+    setSpecsFile(null);
+    setFixTargetFile("");
+    setFixCode("");
+    setFixResult(null);
+    setFixError("");
+    setError("");
+  }, [user?.id]);
+
   function handleFilesSelected(e: ChangeEvent<HTMLInputElement>) {
-    const list = Array.from(e.target.files || []);
+    const rawList = Array.from(e.target.files || []);
+    const list = rawList.filter((file) => {
+      const rel =
+        (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+        file.name;
+      return !rel.replace(/\\/g, "/").split("/").some((p) => AUDIT_SKIP_DIRS.has(p));
+    });
     if (list.length > 0) {
       setSelectedFiles(list);
       const firstRel =
@@ -57,6 +90,7 @@ export default function AuditProjetPage() {
       const inferred = firstRel.split("/")[0].replace(/\.zip$/i, "");
       if (inferred) setProjectName(inferred);
     }
+    e.target.value = "";
   }
 
   function applyAuditResult(res: ProjectAuditResponse) {
@@ -173,7 +207,7 @@ export default function AuditProjetPage() {
             type="button"
             className="audit-btn audit-btn-primary"
             onClick={() => {
-              window.location.href = getGithubLoginUrl();
+              void openGithubAuth();
             }}
           >
             Se connecter avec GitHub
@@ -308,7 +342,7 @@ export default function AuditProjetPage() {
         </section>
       )}
 
-      {audit && (
+      {user && audit && (
         <section className="audit-card">
           <div style={{ marginBottom: "14px" }}>
             <h2 style={{ margin: "0 0 6px" }}>

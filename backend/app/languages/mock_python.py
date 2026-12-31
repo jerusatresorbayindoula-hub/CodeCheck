@@ -34,13 +34,20 @@ class MockPythonAdapter:
         return None
 
     def fetch_source_snapshot(self, repo_dir: Path, target_file: str) -> str:
-        rel_candidate = repo_dir / target_file
-        demo_file = rel_candidate if rel_candidate.exists() else (repo_dir / Path(target_file).name)
-        if not demo_file.exists():
+        from app.sandbox.docker_runner import normalize_safe_relpath
+
+        safe_rel = normalize_safe_relpath(target_file, require_py=True)
+        repo_root = repo_dir.resolve()
+        rel_candidate = repo_dir / safe_rel
+        demo_file = rel_candidate if rel_candidate.exists() else (repo_dir / Path(safe_rel).name)
+        if not demo_file.exists() or demo_file.is_symlink():
             raise FileNotFoundError(
                 f"Fichier `{target_file}` introuvable dans le dépôt de démo `{repo_dir.name}`."
             )
-        return demo_file.read_text(encoding="utf-8")
+        resolved = demo_file.resolve(strict=True)
+        if not resolved.is_relative_to(repo_root):
+            raise FileNotFoundError(f"Chemin interdit hors dépôt : `{target_file}`.")
+        return resolved.read_text(encoding="utf-8")
 
     def run_tests(self, repo_dir: Path, tests_dir: Path) -> dict:
         if repo_dir.name == "casse":
@@ -72,37 +79,53 @@ class MockPythonAdapter:
 
     def call_function(self, repo_dir: Path, target_file: str, func_name: str, args: list) -> dict:
         import json
+        import os
+        import secrets
         import subprocess
         import sys
+        from app.sandbox.docker_runner import normalize_safe_relpath
 
         # En environnement de test (pytest) ou opt-in explicite ALLOW_HOST_PROBE=true,
         # execute probe.py en sous-processus borne ; bloque hors Docker en production.
         probe_script = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
-        candidate_path = (repo_dir / target_file).resolve() if repo_dir and target_file else None
+        candidate_path: Path | None = None
+        if repo_dir and target_file:
+            try:
+                safe_rel = normalize_safe_relpath(target_file, require_py=True)
+                raw_path = repo_dir / safe_rel
+                if raw_path.exists() and not raw_path.is_symlink():
+                    resolved = raw_path.resolve(strict=True)
+                    if resolved.is_relative_to(repo_dir.resolve()):
+                        candidate_path = resolved
+            except (ValueError, OSError):
+                candidate_path = None
         if (
             is_host_probe_allowed()
             and candidate_path is not None
-            and candidate_path.exists()
             and candidate_path.is_file()
             and probe_script.exists()
         ):
             try:
+                marker = f"___CC_MOCK_PROBE_{secrets.token_hex(12)}___"
+                env = os.environ.copy()
+                env["CODECHECK_PROBE_MARKER"] = marker
                 proc = subprocess.run(
                     [sys.executable, str(probe_script), str(candidate_path), func_name, json.dumps(args), "3"],
                     cwd=str(repo_dir),
+                    env=env,
                     capture_output=True,
                     text=True,
                     timeout=5,
                 )
-                marker = "___CODECHECK_PROBE_JSON___"
                 out = proc.stdout or ""
                 if marker in out:
-                    payload_line = out.split(marker, 1)[1].strip().splitlines()[0]
-                    parsed = json.loads(payload_line)
-                    args_display = ", ".join(repr(a) for a in args)
-                    val_disp = parsed.get("value") if parsed.get("ok") else parsed.get("exception")
-                    parsed["evidence"] = f"{func_name}({args_display}) -> {val_disp}"
-                    return parsed
+                    lines = out.rsplit(marker, 1)[1].strip().splitlines()
+                    if lines:
+                        parsed = json.loads(lines[0])
+                        args_display = ", ".join(repr(a) for a in args)
+                        val_disp = parsed.get("value") if parsed.get("ok") else parsed.get("exception")
+                        parsed["evidence"] = f"{func_name}({args_display}) -> {val_disp}"
+                        return parsed
             except Exception:
                 pass
 

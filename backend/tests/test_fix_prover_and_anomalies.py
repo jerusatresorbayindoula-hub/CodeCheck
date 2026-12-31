@@ -51,7 +51,11 @@ def test_prove_fix_enforces_403_during_active_tp_blocks_traversal_and_keeps_scor
             json={"answers": [{"question_id": q["question_id"], "answer": q["choices"][0]} for q in qs]},
         )
         ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=st_headers).json()
-        client.post(f"/api/submissions/{sub_id}/challenge", headers=st_headers, json={"code": ch["starter_code"]})
+        passing_defi = (
+            ch["starter_code"]
+            + "\ndef _filter_none(x):\n    if not x:\n        raise ValueError('empty')\n    return [v for v in x if v is not None]\n"
+        )
+        client.post(f"/api/submissions/{sub_id}/challenge", headers=st_headers, json={"code": passing_defi})
 
         # Genere le rapport officiel et note les valeurs officielles figees
         rep_before = client.get(f"/api/submissions/{sub_id}/report", headers=st_headers).json()

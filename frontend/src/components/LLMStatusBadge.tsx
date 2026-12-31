@@ -5,6 +5,7 @@ import { getLlmHealth, setLlmMode, type LLMHealthResponse } from "../api/client"
 export default function LLMStatusBadge() {
   const [health, setHealth] = useState<LLMHealthResponse | null>(null);
   const [switching, setSwitching] = useState(false);
+  const [switchError, setSwitchError] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -27,12 +28,15 @@ export default function LLMStatusBadge() {
   async function toggleOfflineMode() {
     if (switching) return;
     setSwitching(true);
+    setSwitchError("");
     try {
       const next = isOffline ? "auto" : "offline";
       const res = await setLlmMode(next);
       setHealth(res.health);
-    } catch {
-      // Ignore erreurs transitoires
+    } catch (err) {
+      setSwitchError(
+        err instanceof Error ? err.message : "Changement de mode LLM refusé."
+      );
     } finally {
       setSwitching(false);
     }
@@ -84,6 +88,11 @@ export default function LLMStatusBadge() {
           </>
         )}
       </button>
+      {switchError && (
+        <span style={{ color: "#f87171", fontSize: "11.5px", fontWeight: 600 }}>
+          {switchError}
+        </span>
+      )}
     </div>
   );
 }

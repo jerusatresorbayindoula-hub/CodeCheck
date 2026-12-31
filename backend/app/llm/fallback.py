@@ -211,7 +211,7 @@ class FallbackLLMClient:
 def _param_count(fn_name: str, functions: list[dict]) -> int:
     for f in functions:
         if f.get("name") == fn_name:
-            return len(f.get("params") or [])
+            return len(f.get("args") or f.get("params") or [])
     return 1
 
 

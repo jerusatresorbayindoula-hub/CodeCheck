@@ -96,10 +96,14 @@ def test_tutor_anti_cheat_locked_during_tp_unlocked_after_and_relocked_on_new_tp
             json={"answers": [{"question_id": q["question_id"], "answer": q["choices"][0]} for q in qs]},
         )
         ch = client.get(f"/api/submissions/{sub1}/challenge", headers=headers_s).json()
+        passing_defi = (
+            ch["starter_code"]
+            + "\ndef _filter_none(x):\n    if not x:\n        raise ValueError('empty')\n    return [v for v in x if v is not None]\n"
+        )
         client.post(
             f"/api/submissions/{sub1}/challenge",
             headers=headers_s,
-            json={"code": ch["starter_code"]},
+            json={"code": passing_defi},
         )
 
         # 3. Apres la fin complete du TP : Tuteur DEBLOQUE et recoit le contexte reel du TP !

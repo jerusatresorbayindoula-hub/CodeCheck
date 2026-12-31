@@ -146,7 +146,9 @@ def test_github_oauth_callback_and_student_role(monkeypatch):
         assert cb_resp.status_code == 302
         location = cb_resp.headers["location"]
         parsed = urllib.parse.urlparse(location)
-        token = urllib.parse.parse_qs(parsed.query)["token"][0]
+        # B37 : le JWT OAuth est passe via le fragment #token= (jamais dans la query string)
+        assert "token" not in urllib.parse.parse_qs(parsed.query)
+        token = urllib.parse.parse_qs(parsed.fragment)["token"][0]
 
         # 3. Verification du profil etudiant avec le JWT genere
         me_resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {token}"})

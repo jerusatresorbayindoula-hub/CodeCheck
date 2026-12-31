@@ -52,10 +52,21 @@ def generate_qlc_questions(
     if not functions:
         return []
 
-    by_name = {f["name"]: f for f in functions}
+    # B60 : preserve la fonction la plus importante en cas de doublon multi-fichiers
+    by_name: dict[str, dict] = {}
+    for f in functions:
+        by_name.setdefault(f["name"], f)
     primary = by_name.get("moyenne", functions[0])
     fname = primary["name"]
     secondary = by_name.get("filtrer_valides", primary)
+    infra_errors = {
+        "SandboxError",
+        "ModuleLoadError",
+        "InvalidTargetPath",
+        "InvalidProbeArgs",
+        "TimeoutError",
+        "FileNotFoundError",
+    }
 
     configured_probes = _load_assignment_probes(assignment_id)
     raw_items: list[dict] = []
@@ -63,11 +74,16 @@ def generate_qlc_questions(
     if configured_probes:
         for spec in configured_probes[:3]:
             fn_name = spec["function"]
-            target_fn = by_name.get(fn_name, primary)
+            # B26 : ignore toute sonde configuree sur une fonction absente du depot soumis
+            if fn_name not in by_name:
+                continue
+            target_fn = by_name[fn_name]
             fn_file = target_fn.get("file") or target_file
             probe_args = spec["args"]
             probe_res = adapter.call_function(repo_dir, fn_file, fn_name, probe_args)
             ans = probe_res["value"] if probe_res["ok"] else probe_res["exception"]
+            if not probe_res.get("ok") and str(ans) in infra_errors:
+                continue
             args_txt = ", ".join(repr(a) for a in probe_args)
             raw_items.append(
                 {
@@ -81,7 +97,6 @@ def generate_qlc_questions(
             )
     elif public_test_cases and assignment_id not in {"tp1", "tp2-panier"}:
         # Pour tout nouveau TP cree dynamiquement par un prof, on sonde directement SES propres cas !
-        infra_errors = {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs"}
         for spec in public_test_cases:
             if len(raw_items) >= 3:
                 break
@@ -110,44 +125,48 @@ def generate_qlc_questions(
         # Sondes par defaut pour TP1 (stats.py : moyenne + filtrer_valides)
         primary_file = primary.get("file") or target_file
         secondary_file = secondary.get("file") or target_file
-        probe_normal = adapter.call_function(repo_dir, primary_file, fname, [[10, 14, 16]])
-        probe_edge = adapter.call_function(repo_dir, primary_file, fname, [[]])
-        probe_filter = adapter.call_function(
-            repo_dir, secondary_file, secondary["name"], [[-2, 10, 25, 15]]
-        )
-
-        ans_normal = probe_normal["value"] if probe_normal["ok"] else probe_normal["exception"]
-        ans_edge = probe_edge["value"] if probe_edge["ok"] else probe_edge["exception"]
-        ans_filter = probe_filter["value"] if probe_filter["ok"] else probe_filter["exception"]
-
-        raw_items = [
-            {
-                "type": "predict_output",
-                "target": primary,
-                "raw_prompt": f"Dans votre fichier {primary_file}, que renvoie `{fname}([10, 14, 16])` ?",
-                "correct_answer": str(ans_normal),
-                "evidence": probe_normal.get("evidence", f"{fname}([10, 14, 16]) -> {ans_normal}"),
-                "computed_by": "execution",
-            },
-            {
-                "type": "edge_case",
-                "target": primary,
-                "raw_prompt": f"Dans votre fonction `{fname}`, que se passe-t-il si on appelle `{fname}([])` ?",
-                "correct_answer": str(ans_edge),
-                "evidence": probe_edge.get("evidence", f"{fname}([]) -> {ans_edge}"),
-                "computed_by": "execution",
-            },
-            {
-                "type": "predict_output",
-                "target": secondary,
-                "raw_prompt": f"Dans votre fichier {secondary_file}, que renvoie `{secondary['name']}([-2, 10, 25, 15])` ?",
-                "correct_answer": str(ans_filter),
-                "evidence": probe_filter.get(
-                    "evidence", f"{secondary['name']}([-2, 10, 25, 15]) -> {ans_filter}"
-                ),
-                "computed_by": "execution",
-            },
+        default_specs = [
+            (
+                "predict_output",
+                primary,
+                primary_file,
+                fname,
+                [[10, 14, 16]],
+                f"Dans votre fichier {primary_file}, que renvoie `{fname}([10, 14, 16])` ?",
+            ),
+            (
+                "edge_case",
+                primary,
+                primary_file,
+                fname,
+                [[]],
+                f"Dans votre fonction `{fname}`, que se passe-t-il si on appelle `{fname}([])` ?",
+            ),
+            (
+                "predict_output",
+                secondary,
+                secondary_file,
+                secondary["name"],
+                [[-2, 10, 25, 15]],
+                f"Dans votre fichier {secondary_file}, que renvoie `{secondary['name']}([-2, 10, 25, 15])` ?",
+            ),
         ]
+        for q_type, target_fn, fn_file, fn_name, probe_args, prompt_txt in default_specs:
+            probe_res = adapter.call_function(repo_dir, fn_file, fn_name, probe_args)
+            ans = probe_res["value"] if probe_res["ok"] else probe_res["exception"]
+            if not probe_res.get("ok") and str(ans) in infra_errors:
+                continue
+            args_txt = ", ".join(repr(a) for a in probe_args)
+            raw_items.append(
+                {
+                    "type": q_type,
+                    "target": target_fn,
+                    "raw_prompt": prompt_txt,
+                    "correct_answer": str(ans),
+                    "evidence": probe_res.get("evidence", f"{fn_name}({args_txt}) -> {ans}"),
+                    "computed_by": "execution",
+                }
+            )
 
     questions: list[dict] = []
     for item in raw_items:
