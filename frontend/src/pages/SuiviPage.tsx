@@ -15,6 +15,7 @@ import {
   setLastSubmissionId,
 } from "../api/client";
 import type { SubmissionStateResponse } from "../types/api";
+import AgentGraphLive from "../components/AgentGraphLive";
 import "./SuiviPage.css";
 
 type Langue = "fr" | "en" | "wo";
@@ -396,6 +397,8 @@ function SuiviPage() {
 
               <span className="suivi-badge">{badgeStatut}</span>
             </section>
+
+            <AgentGraphLive submissionId={submissionId} />
 
             <section className="suivi-progression">
               <div className="suivi-progression-titre">

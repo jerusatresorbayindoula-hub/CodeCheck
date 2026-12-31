@@ -1,0 +1,128 @@
+"""Endpoints SSE & Snapshot JSON pour le Graphe Multi-Agent en Temps Reel (Spec 04 #21)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import AsyncGenerator
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
+
+from app.agents.trace_emitter import (
+    TRACE_BUS,
+    build_audit_trace_snapshot,
+    build_submission_trace_snapshot,
+)
+from app.api.routes import _require_submission_access
+from app.auth.security import require_user
+from app.db.database import SessionLocal, get_db
+from app.db.models import ProjectAudit, Submission, User
+
+router = APIRouter(prefix="/api", tags=["Observabilité Multi-Agent"])
+
+
+@router.get("/submissions/{submission_id}/trace")
+def get_submission_trace(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Snapshot JSON complet des noeuds multi-agent (polling fallback + mode Replay)."""
+    sub = db.get(Submission, submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    _require_submission_access(sub, current_user, db)
+    return build_submission_trace_snapshot(sub)
+
+
+@router.get("/submissions/{submission_id}/stream")
+async def stream_submission_trace(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Flux SSE temps reel rejouant d'abord les evenements persistes puis streamant la suite."""
+    sub = db.get(Submission, submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    _require_submission_access(sub, current_user, db)
+
+    initial_snapshot = build_submission_trace_snapshot(sub)
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        # 1. Replay immediat de l'etat deja persiste en DB (0 evenement perdu apres refresh)
+        yield f"event: snapshot\ndata: {json.dumps(initial_snapshot, ensure_ascii=False)}\n\n"
+        if initial_snapshot["status"] in {"ready", "failed"}:
+            yield f"event: complete\ndata: {json.dumps({'status': initial_snapshot['status']})}\n\n"
+            return
+
+        queue = TRACE_BUS.subscribe(submission_id)
+        try:
+            for _ in range(60):  # max ~60s par connexion SSE
+                try:
+                    evt = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    yield f"event: step\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    pass
+
+                with SessionLocal() as poll_db:
+                    fresh = poll_db.get(Submission, submission_id)
+                    if not fresh:
+                        break
+                    snap = build_submission_trace_snapshot(fresh)
+                    yield f"event: snapshot\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
+                    if snap["status"] in {"ready", "failed"}:
+                        yield f"event: complete\ndata: {json.dumps({'status': snap['status']})}\n\n"
+                        return
+        finally:
+            TRACE_BUS.unsubscribe(submission_id, queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/audit/{audit_id}/trace")
+def get_audit_trace(
+    audit_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    audit = db.get(ProjectAudit, audit_id)
+    if not audit:
+        raise HTTPException(status_code=404, detail="Audit introuvable.")
+    if current_user.role != "teacher" and audit.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
+    return build_audit_trace_snapshot(audit)
+
+
+@router.get("/audit/{audit_id}/stream")
+async def stream_audit_trace(
+    audit_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    audit = db.get(ProjectAudit, audit_id)
+    if not audit:
+        raise HTTPException(status_code=404, detail="Audit introuvable.")
+    if current_user.role != "teacher" and audit.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
+
+    snap = build_audit_trace_snapshot(audit)
+
+    async def gen() -> AsyncGenerator[str, None]:
+        yield f"event: snapshot\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
+        yield f"event: complete\ndata: {json.dumps({'status': 'ready'})}\n\n"
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
