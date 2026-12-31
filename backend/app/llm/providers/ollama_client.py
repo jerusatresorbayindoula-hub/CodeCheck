@@ -19,8 +19,12 @@ class OllamaProvider:
 
     def probe_models(self, timeout: float = 0.3) -> tuple[bool, list[str]]:
         """Sonde rapide (< 300 ms) de la disponibilite locale d'Ollama et des modeles installes."""
+        probe_base = self.base_url.replace("://localhost", "://127.0.0.1")
         try:
-            resp = httpx.get(f"{self.base_url}/api/tags", timeout=timeout)
+            resp = httpx.get(
+                f"{probe_base}/api/tags",
+                timeout=httpx.Timeout(connect=timeout, read=timeout, write=timeout, pool=timeout),
+            )
             if resp.status_code != 200:
                 return False, []
             data = resp.json()

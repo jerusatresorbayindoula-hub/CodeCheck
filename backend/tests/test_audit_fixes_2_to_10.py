@@ -196,3 +196,131 @@ def test_bug9_sanitize_csv_cell_handles_leading_whitespace():
     assert _sanitize_csv_cell("\t@HYPERLINK").startswith("'")
     assert _sanitize_csv_cell("   -2+3").startswith("'")
     assert _sanitize_csv_cell("Awa Diop") == "Awa Diop"
+
+
+def test_pass2_audit_correlation_ignores_audits_created_after_submission():
+    """Un audit lance APRES le rendu d'un TP ne doit jamais remonter comme signal pre-rendu."""
+    import uuid
+    from datetime import timedelta
+
+    from app.db.database import SessionLocal
+    from app.db.models import AuditFingerprint, Submission
+
+    with TestClient(app) as client:
+        teacher_headers = {"Authorization": f"Bearer {_get_teacher_token(client)}"}
+        student_headers = make_student_headers("Ibrahima Chrono")
+
+        # 1. Soumission d'abord
+        r_sub = client.post(
+            "/api/submissions",
+            headers=student_headers,
+            json={"assignment_id": "tp1", "student_name": "Ibrahima Chrono", "repo_url": "local://bon"},
+        )
+        assert r_sub.status_code == 200, r_sub.text
+        sub_id = r_sub.json()["submission_id"]
+
+        # 2. Audit du meme code lance APRES le rendu (horodate +5 min)
+        code = (config.DEMO_REPOS_DIR / "bon" / "stats.py").read_text(encoding="utf-8")
+        r_aud = client.post(
+            "/api/audit/run",
+            headers=student_headers,
+            data={"project_name": "PostSubmit", "specs_text": "EX-01: moyenne([10, 14, 16]) == 13.33"},
+            files=[("files", ("stats.py", code.encode("utf-8"), "text/x-python"))],
+        )
+        assert r_aud.status_code == 200, r_aud.text
+        aud_id = r_aud.json()["audit_id"]
+
+        with SessionLocal() as db:
+            sub = db.get(Submission, sub_id)
+            assert sub is not None
+            fp = db.query(AuditFingerprint).filter(AuditFingerprint.audit_id == aud_id).first()
+            assert fp is not None
+            fp.created_at = sub.created_at + timedelta(minutes=5)
+            db.commit()
+
+        r_sig = client.get(f"/api/submissions/{sub_id}/audit-signals", headers=teacher_headers)
+        assert r_sig.status_code == 200, r_sig.text
+        sig_ids = [s["audit_id"] for s in r_sig.json()["signals"]]
+        assert aud_id not in sig_ids
+
+
+def test_pass2_bughunt_blocked_after_classic_attempts_exhausted():
+    """Un etudiant ayant epuise 3/3 essais classiques ne peut pas contourner via Bug Hunt."""
+    with TestClient(app) as client:
+        student_headers = make_student_headers("Oumar Attempts")
+        r_sub = client.post(
+            "/api/submissions",
+            headers=student_headers,
+            json={"assignment_id": "tp1", "student_name": "Oumar Attempts", "repo_url": "local://bon"},
+        )
+        assert r_sub.status_code == 200
+        sub_id = r_sub.json()["submission_id"]
+
+        r_get = client.get(f"/api/submissions/{sub_id}/challenge", headers=student_headers)
+        assert r_get.status_code == 200
+        for _ in range(config.MAX_CHALLENGE_ATTEMPTS):
+            r_try = client.post(
+                f"/api/submissions/{sub_id}/challenge",
+                headers=student_headers,
+                json={"code": "# tentative ratee"},
+            )
+            assert r_try.status_code == 200
+
+        r_bh = client.post(f"/api/submissions/{sub_id}/bug-hunt/start", headers=student_headers)
+        assert r_bh.status_code == 409
+
+
+def test_pass2_audit_strict_owner_isolation_across_teachers():
+    """Un autre enseignant (Prof B) ne doit ni lister ni lire les audits prives d'un autre utilisateur."""
+    import uuid
+
+    with TestClient(app) as client:
+        student_headers = make_student_headers("Ndeye PrivateAudit")
+        r_aud = client.post(
+            "/api/audit/run",
+            headers=student_headers,
+            data={"project_name": "ProjetPrive", "specs_text": "", "use_demo": "true"},
+        )
+        assert r_aud.status_code == 200
+        aud_id = r_aud.json()["audit_id"]
+
+        suffix = uuid.uuid4().hex[:6]
+        r_reg = client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "Prof Isolation",
+                "email": f"prof-iso-{suffix}@isi.sn",
+                "password": "Password123!",
+                "invite_code": config.TEACHER_INVITE_CODE,
+                "class_code": f"ISO-{suffix.upper()}",
+            },
+        )
+        assert r_reg.status_code == 200, r_reg.text
+        prof_b_headers = {"Authorization": f"Bearer {r_reg.json()['access_token']}"}
+
+        r_mine = client.get("/api/audit/mine", headers=prof_b_headers)
+        assert r_mine.status_code == 200
+        assert all(a["audit_id"] != aud_id for a in r_mine.json())
+        assert client.get(f"/api/audit/{aud_id}", headers=prof_b_headers).status_code == 403
+        assert client.get(f"/api/audit/{aud_id}/trace", headers=prof_b_headers).status_code == 403
+        assert (
+            client.post(
+                f"/api/audit/{aud_id}/prove-fix",
+                headers=prof_b_headers,
+                json={"target_file": "facturation.py", "proposed_code": "x = 1"},
+            ).status_code
+            == 403
+        )
+
+
+def test_pass2_mcp_endpoint_handles_malformed_and_non_dict_json_without_500():
+    """POST /api/mcp doit retourner une erreur JSON-RPC propre (-32700 / -32600), jamais 500."""
+    with TestClient(app) as client:
+        r_bad = client.post("/api/mcp", content="not-json", headers={"Content-Type": "application/json"})
+        assert r_bad.status_code == 200
+        assert r_bad.json()["error"]["code"] == -32700
+
+        r_arr = client.post("/api/mcp", json=[1, 2, 3])
+        assert r_arr.status_code == 200
+        assert r_arr.json()["error"]["code"] == -32600
+

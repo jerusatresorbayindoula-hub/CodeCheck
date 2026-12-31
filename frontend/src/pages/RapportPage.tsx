@@ -754,16 +754,16 @@ function RapportPage() {
                             }}
                           >
                             <div style={{ fontWeight: 600, marginBottom: "4px" }}>
-                              {sig.project_name || "Audit préalable"}{" "}
-                              {typeof sig.similarity === "number"
-                                ? `· Similarité AST ${Math.round(sig.similarity * 100)} %`
+                              {sig.same_account ? "Audit préalable (même compte)" : "Audit préalable (autre compte)"}
+                              {typeof sig.ast_similarity_pct === "number"
+                                ? ` · Similarité AST ${sig.ast_similarity_pct} %`
                                 : ""}
-                              {typeof sig.delta_minutes === "number"
-                                ? ` · ${sig.delta_minutes} min avant rendu`
+                              {typeof sig.signature_similarity_pct === "number"
+                                ? ` · Signatures ${sig.signature_similarity_pct} %`
                                 : ""}
                             </div>
                             <p style={{ margin: 0, color: "var(--texte-secondaire)" }}>
-                              {sig.message_fr ||
+                              {sig.signal_fr ||
                                 "Similarité factuelle détectée entre un audit autonome et cette soumission (à vérifier à l'oral)."}
                             </p>
                           </div>

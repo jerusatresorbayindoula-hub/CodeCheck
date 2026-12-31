@@ -108,6 +108,14 @@ def _jaccard(a: set[str], b: set[str]) -> float:
     return len(a & b) / len(a | b)
 
 
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def compute_ast_similarity(ast_a: str, ast_b: str) -> float:
     if not ast_a or not ast_b:
         return 0.0
@@ -191,8 +199,12 @@ class AuditCorrelationAgent:
         )
 
         matches: list[dict] = []
+        sub_dt = _as_utc(submission.created_at)
         for fp in fingerprints:
-            # Ne compare qu'aux audits anterieurs a la soumission (si horodatages comparables)
+            # Ne compare qu'aux audits anterieurs (ou simultanes) a la soumission
+            fp_dt = _as_utc(fp.created_at)
+            if sub_dt is not None and fp_dt is not None and fp_dt > sub_dt:
+                continue
             if sub_hash and fp.ast_hash and sub_hash == fp.ast_hash:
                 ast_sim = 1.0
             else:

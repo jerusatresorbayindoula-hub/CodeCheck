@@ -99,7 +99,7 @@ def get_audit_trace(
     audit = db.get(ProjectAudit, audit_id)
     if not audit:
         raise HTTPException(status_code=404, detail="Audit introuvable.")
-    if current_user.role != "teacher" and audit.user_id != current_user.id:
+    if audit.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
     return build_audit_trace_snapshot(audit)
 
@@ -113,7 +113,7 @@ async def stream_audit_trace(
     audit = db.get(ProjectAudit, audit_id)
     if not audit:
         raise HTTPException(status_code=404, detail="Audit introuvable.")
-    if current_user.role != "teacher" and audit.user_id != current_user.id:
+    if audit.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
 
     snap = build_audit_trace_snapshot(audit)
