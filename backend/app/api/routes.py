@@ -779,6 +779,127 @@ def get_questions(
     return result
 
 
+# Genere a la demande les 3 familles QLC Nouvelle Generation (Mutation, Chasse au bug, Iterations prouves en sandbox)
+@router.post("/submissions/{submission_id}/questions/nextgen", response_model=list[QuestionPublic])
+def generate_nextgen_questions_for_submission(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    import shutil
+    import tempfile
+    import time
+
+    from app.agents.base import AgentStepTrace
+    from app.agents.question_agent import analyze_repo_python_files
+    from app.languages.registry import allowed_extensions_for_language, normalize_language
+    from app.questions.generator import generate_qlc_questions
+    from app.sandbox.docker_runner import materialize_workspace_files
+
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        assignment, _ = _require_submission_access(sub, current_user, db)
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
+        if any(q.answer is not None for q in sub.questions):
+            raise HTTPException(
+                status_code=409,
+                detail="Vos réponses sont déjà enregistrées et verrouillées : impossible de régénérer les questions.",
+            )
+        ex_state = load_examiner_state(sub)
+        if ex_state.get("status") == "concluded" or len(ex_state.get("history") or []) > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="L'entretien adaptatif Examinateur est déjà engagé pour cette soumission.",
+            )
+
+        # Idempotent si deja generees en mode QLC nouvelle generation
+        nextgen_types = {"mutation_impact", "bug_hunt_input", "loop_iteration_count"}
+        if any(q.type in nextgen_types for q in sub.questions):
+            return get_questions(submission_id, current_user=current_user, db=db)
+
+        tp_lang = normalize_language(assignment.language if assignment else "python")
+        effective_target = _effective_target_file(sub, assignment)
+        source_code = sub.source_code_snapshot or _resolve_file_source(sub, effective_target) or ""
+        if not source_code.strip():
+            raise HTTPException(status_code=409, detail="Aucun code source disponible pour générer les QLC.")
+
+        repo_files = _parse_json_list(sub.files_snapshot_json)
+        functions, sources_by_file = analyze_repo_python_files(
+            target_file=effective_target,
+            target_source=source_code,
+            repo_files=repo_files,
+            language=tp_lang,
+        )
+        if not functions:
+            raise HTTPException(status_code=409, detail="Aucune fonction analysable trouvée dans le dépôt.")
+
+        target_image = (
+            assignment.docker_image
+            if (assignment and assignment.image_status == "ready" and assignment.docker_image)
+            else None
+        )
+        adapter = get_language_adapter(docker_image=target_image, language=tp_lang)
+        public_cases = _parse_json_list(getattr(assignment, "public_test_cases_json", None)) if assignment else []
+
+        t0 = time.perf_counter()
+        tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_qlc_ng_"))
+        try:
+            exts = allowed_extensions_for_language(tp_lang)
+            materialize_workspace_files(
+                tmp_dir,
+                files_snapshot_json=sub.files_snapshot_json,
+                override_relpath=effective_target if not sub.files_snapshot_json else None,
+                override_content=source_code if not sub.files_snapshot_json else None,
+                allowed_override_extensions=exts,
+            )
+            generated = generate_qlc_questions(
+                repo_dir=tmp_dir,
+                target_file=effective_target,
+                source_code=source_code,
+                functions=functions,
+                adapter=adapter,
+                llm=get_llm_client(),
+                assignment_id=assignment.id if assignment else None,
+                public_test_cases=public_cases,
+                sources_by_file=sources_by_file,
+                qlc_mode="nextgen",
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if not generated:
+            raise HTTPException(status_code=409, detail="Impossible de prouver des questions QLC sur ce dépôt.")
+
+        # Remplace les anciennes questions non repondues par la suite QLC nouvelle generation
+        for old_q in list(sub.questions):
+            db.delete(old_q)
+        db.flush()
+        for q_data in generated:
+            db.add(Question(submission_id=sub.id, **q_data))
+
+        families = sorted({q["type"] for q in generated})
+        record_agent_trace(
+            sub,
+            AgentStepTrace(
+                agent="QLCNextGenAgent",
+                role="Génération QLC Nouvelle Génération prouvées par exécution (Mutation, Chasse au bug, Itérations)",
+                action="generate_nextgen_qlc",
+                status="ok",
+                duration_ms=max(1, int((time.perf_counter() - t0) * 1000)),
+                summary=f"{len(generated)} question(s) QLC nouvelle génération prouvées en sandbox ({', '.join(families)}).",
+                uses_llm=False,
+            ),
+        )
+        db.commit()
+        db.refresh(sub)
+
+        return get_questions(submission_id, current_user=current_user, db=db)
+
+
 # Enregistre les reponses de l'etudiant (verrouille definitivement apres soumission : modification interdite)
 @router.post("/submissions/{submission_id}/answers", response_model=AnswersSubmittedResponse)
 def submit_answers(

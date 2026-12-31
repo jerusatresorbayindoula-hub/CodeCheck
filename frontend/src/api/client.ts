@@ -865,3 +865,16 @@ export function sendExamTelemetryEvents(
     }
   );
 }
+
+// --- Questions QLC Nouvelle Generation (Mutation, Chasse au bug, Iterations — PDF #8) ---
+
+export function generateNextGenQuestions(
+  submissionId: string
+): Promise<QuestionPublic[]> {
+  return request<QuestionPublic[]>(
+    `/submissions/${encodeURIComponent(submissionId)}/questions/nextgen`,
+    {
+      method: "POST",
+    }
+  );
+}

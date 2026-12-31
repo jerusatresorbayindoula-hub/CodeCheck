@@ -2,9 +2,10 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { Check, Cpu, ListChecks, Loader2, Mic, X } from "lucide-react";
+import { Check, Cpu, ListChecks, Loader2, Mic, Sparkles, X } from "lucide-react";
 import OralDefensePanel from "../components/OralDefensePanel";
 import {
+  generateNextGenQuestions,
   getLastSubmissionId,
   getQuestions,
   getSubmission,
@@ -322,10 +323,40 @@ function QuestionsPage() {
   const [reponses, setReponses] = useState<Record<string, string>>({});
   const [chargement, setChargement] = useState(Boolean(submissionId));
   const [envoi, setEnvoi] = useState(false);
+  const [nextGenLoading, setNextGenLoading] = useState(false);
   const [erreur, setErreur] = useState("");
   const [verrouille, setVerrouille] = useState(false);
   const [resultat, setResultat] =
     useState<AnswersSubmittedResponse | null>(null);
+
+  function labelTypeQlc(type: string): string {
+    if (type === "mutation_impact") return "Mutation prouvée";
+    if (type === "bug_hunt_input") return "Chasse au bug";
+    if (type === "loop_iteration_count") return "Comptage d'itérations";
+    if (type === "edge_case") return "Cas limite";
+    return "Prédiction de sortie";
+  }
+
+  async function activerQlcNouvelleGeneration() {
+    if (!submissionId || verrouille || nextGenLoading) return;
+    setNextGenLoading(true);
+    setErreur("");
+    try {
+      const nextQs = await generateNextGenQuestions(submissionId);
+      setQuestions(nextQs);
+      setReponses({});
+      setIndexQuestion(0);
+      setMode("classic");
+    } catch (err) {
+      setErreur(
+        err instanceof Error && err.message
+          ? err.message
+          : "Impossible de générer les QLC nouvelle génération."
+      );
+    } finally {
+      setNextGenLoading(false);
+    }
+  }
 
   useEffect(() => {
     if (!submissionId) {
@@ -621,6 +652,30 @@ function QuestionsPage() {
               >
                 <ListChecks size={15} />
                 {t("qcm")}
+              </button>
+
+              <button
+                type="button"
+                disabled={nextGenLoading || (examinerState?.questions_answered ?? 0) > 0}
+                onClick={activerQlcNouvelleGeneration}
+                style={{
+                  padding: "8px 14px",
+                  borderRadius: "8px",
+                  border: "1px solid rgba(168, 85, 247, 0.55)",
+                  background: "rgba(168, 85, 247, 0.14)",
+                  color: "#d8b4fe",
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  cursor: nextGenLoading ? "wait" : "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                }}
+              >
+                <Sparkles size={15} />
+                {nextGenLoading
+                  ? "Preuve sandbox en cours..."
+                  : "QLC Nouvelle Génération (Mutation · Bug · Itérations)"}
               </button>
             </div>
           )}
@@ -987,7 +1042,7 @@ function QuestionsPage() {
               <div className="questions-progression-texte">
                 <span>
                   {t("question")} {indexQuestion + 1} {t("sur")}{" "}
-                  {questions.length}
+                  {questions.length} · <strong>{labelTypeQlc(questionActuelle.type)}</strong>
                 </span>
 
                 <span>
