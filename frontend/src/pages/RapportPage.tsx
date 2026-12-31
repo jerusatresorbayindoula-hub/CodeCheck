@@ -17,15 +17,21 @@ import {
   Loader2,
   MessageSquareText,
   Sparkles,
+  Wrench,
   X,
 } from "lucide-react";
 import {
   getLastSubmissionId,
   getReport,
+  getSubmissionFixProofs,
   setLastSubmissionId,
   validateReport,
+  type SubmissionFixProofItem,
+  type SubmissionFixProofsResponse,
 } from "../api/client";
+import AgentGraphLive from "../components/AgentGraphLive";
 import CodeInspectorModal from "../components/CodeInspectorModal";
+import FixProverModal from "../components/FixProverModal";
 import { useAuth } from "../context/AuthContext";
 import type { ReportResponse, TeacherDecision } from "../types/api";
 import "./RapportPage.css";
@@ -285,6 +291,9 @@ function RapportPage() {
   const [validating, setValidating] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [showAgentTrace, setShowAgentTrace] = useState(false);
+  const [reviewTab, setReviewTab] = useState<"exigences" | "anomalies" | "soutenance" | "correctif">("exigences");
+  const [fixData, setFixData] = useState<SubmissionFixProofsResponse | null>(null);
+  const [fixModalOpen, setFixModalOpen] = useState(false);
 
   useEffect(() => {
     if (!submissionId) {
@@ -296,9 +305,13 @@ function RapportPage() {
     setChargement(true);
     setErreur("");
 
-    getReport(submissionId)
-      .then((data) => {
+    Promise.all([
+      getReport(submissionId),
+      getSubmissionFixProofs(submissionId).catch(() => null),
+    ])
+      .then(([data, fp]) => {
         setReport(data);
+        setFixData(fp);
         if (
           data.teacher_validation === "approved" ||
           data.teacher_validation === "oral_review_needed" ||
@@ -451,206 +464,366 @@ function RapportPage() {
               )}
             </section>
 
-            <section className="rapport-statistiques">
-              <article className="rapport-statistique">
-                <span className="rapport-statistique-icone"><FlaskConical size={22} strokeWidth={1.8} /></span>
-                <h3>{t("testsPublics")}</h3>
-                <p>{report.scores.tests} <small>/ 40</small></p>
-                <span>{t("sandbox")}</span>
-              </article>
+            <div
+              role="tablist"
+              aria-label="Revue complète en 4 onglets"
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: "8px",
+                margin: "18px 0 20px",
+              }}
+            >
+              {(
+                [
+                  { id: "exigences", label: "1. Exigences & Scores" },
+                  {
+                    id: "anomalies",
+                    label: `2. Anomalies & Exécutions (${fixData?.anomalies_grouped.length || 0})`,
+                  },
+                  {
+                    id: "soutenance",
+                    label: `3. Soutenance QLC & Fiche d'oral (${report.details.length})`,
+                  },
+                  {
+                    id: "correctif",
+                    label: `4. Correctif Prouvé & Validation (${fixData?.fix_proofs.length || 0})`,
+                  },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={reviewTab === tab.id}
+                  onClick={() => setReviewTab(tab.id)}
+                  style={{
+                    padding: "9px 14px",
+                    borderRadius: "9px",
+                    border:
+                      reviewTab === tab.id
+                        ? "1.5px solid var(--bleu)"
+                        : "1px solid var(--bordure)",
+                    background:
+                      reviewTab === tab.id
+                        ? "rgba(38, 132, 255, 0.16)"
+                        : "var(--fond-secondaire)",
+                    color:
+                      reviewTab === tab.id
+                        ? "var(--bleu-clair)"
+                        : "var(--texte-secondaire)",
+                    fontWeight: 600,
+                    fontSize: "13.5px",
+                    cursor: "pointer",
+                  }}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
 
-              <article className="rapport-statistique">
-                <span className="rapport-statistique-icone"><HelpCircle size={22} strokeWidth={1.8} /></span>
-                <h3>{t("questionsCiblees")}</h3>
-                <p>{report.scores.questions} <small>/ 30</small></p>
-                <span>
-                  {report.details.filter((d) => d.correct).length} / {report.details.length} {t("correctes")}
-                </span>
-              </article>
+            {reviewTab === "exigences" && (
+              <>
+                <section className="rapport-statistiques">
+                  <article className="rapport-statistique">
+                    <span className="rapport-statistique-icone"><FlaskConical size={22} strokeWidth={1.8} /></span>
+                    <h3>{t("testsPublics")}</h3>
+                    <p>{report.scores.tests} <small>/ 40</small></p>
+                    <span>{t("sandbox")}</span>
+                  </article>
 
-              <article className="rapport-statistique">
-                <span className="rapport-statistique-icone"><Code2 size={22} strokeWidth={1.8} /></span>
-                <h3>{t("defiPratique")}</h3>
-                <p>{report.scores.challenge} <small>/ 30</small></p>
-                <span>{t("testsCaches")}</span>
-              </article>
-            </section>
-
-            {report.details.length > 0 && (
-              <section className="rapport-conseils">
-                <h2>{t("preuves")}</h2>
-                {report.details.map((item, idx) => (
-                  <div className="rapport-conseil" key={item.question_id}>
-                    <span style={item.correct ? { background: "rgba(34, 197, 94, 0.16)", color: "#4ade80", display: "inline-flex", alignItems: "center", justifyContent: "center" } : { background: "rgba(239, 68, 68, 0.16)", color: "#f87171", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
-                      {item.correct ? <Check size={16} strokeWidth={2.4} /> : <X size={16} strokeWidth={2.4} />}
+                  <article className="rapport-statistique">
+                    <span className="rapport-statistique-icone"><HelpCircle size={22} strokeWidth={1.8} /></span>
+                    <h3>{t("questionsCiblees")}</h3>
+                    <p>{report.scores.questions} <small>/ 30</small></p>
+                    <span>
+                      {report.details.filter((d) => d.correct).length} / {report.details.length} {t("correctes")}
                     </span>
-                    <div>
-                      <h3>
-                        {t("question")} {idx + 1} — {item.target.file} · <code>{item.target.function}()</code> ({t("ligne")} {item.target.lineno})
-                      </h3>
-                      <p>
-                        {t("reponseDonnee")} <strong>{item.given || t("nonRepondue")}</strong>
-                        {item.expected ? <> | {t("reponseAttendue")} <strong>{item.expected}</strong></> : ` | ${t("corrigeMasque")}`}
-                      </p>
-                      {item.evidence && <p>{t("preuveExecution")} <code>{item.evidence}</code></p>}
+                  </article>
+
+                  <article className="rapport-statistique">
+                    <span className="rapport-statistique-icone"><Code2 size={22} strokeWidth={1.8} /></span>
+                    <h3>{t("defiPratique")}</h3>
+                    <p>{report.scores.challenge} <small>/ 30</small></p>
+                    <span>{t("testsCaches")}</span>
+                  </article>
+                </section>
+
+                <section className="rapport-conseils">
+                  <h2>{t("conseils")}</h2>
+                  {report.refactor_suggestions.map((suggestion, idx) => (
+                    <div className="rapport-conseil" key={idx}>
+                      <span>{String(idx + 1).padStart(2, "0")}</span>
+                      <div>
+                        <h3>{t("piste")} {idx + 1}</h3>
+                        <p>{suggestion}</p>
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </section>
+                  ))}
+                </section>
+              </>
             )}
 
-            <section className="rapport-conseils">
-              <h2>{t("conseils")}</h2>
-              {report.refactor_suggestions.map((suggestion, idx) => (
-                <div className="rapport-conseil" key={idx}>
-                  <span>{String(idx + 1).padStart(2, "0")}</span>
-                  <div>
-                    <h3>{t("piste")} {idx + 1}</h3>
-                    <p>{suggestion}</p>
-                  </div>
-                </div>
-              ))}
-            </section>
+            {reviewTab === "anomalies" && (
+              <>
+                <AgentGraphLive submissionId={submissionId} replayMode />
 
-            {isTeacher && report.oral_sheet && (
-              <section className="rapport-conseils">
-                <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
-                  <ClipboardCheck size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
-                  <h2 style={{ margin: 0 }}>{t("ficheOral")} ({report.oral_sheet.duration_minutes} {t("minutes")})</h2>
-                </div>
-                <p style={{ margin: "0 0 14px", fontSize: "14px", color: "var(--texte-secondaire)" }}>{report.oral_sheet.summary}</p>
-
-                {report.oral_sheet.points.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                    {report.oral_sheet.points.map((pt, idx) => (
-                      <div key={`${pt.function}-${idx}`} style={{ padding: "12px 14px", borderRadius: "10px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
-                        <div style={{ fontWeight: 600, fontSize: "14px", marginBottom: "4px" }}>
-                          {t("point")} {idx + 1} — {pt.file} · <code>{pt.function}()</code> ({t("ligne")} {pt.lineno})
+                <section className="rapport-conseils">
+                  <h2>Anomalies regroupées par cause racine (0 LLM)</h2>
+                  {!fixData || fixData.anomalies_grouped.length === 0 ? (
+                    <p style={{ color: "#4ade80", margin: 0 }}>
+                      Aucune anomalie de test public détectée sur cette soumission.
+                    </p>
+                  ) : (
+                    fixData.anomalies_grouped.map((grp) => (
+                      <div className="rapport-conseil" key={grp.cluster_id}>
+                        <span style={{ background: "rgba(239, 68, 68, 0.16)", color: "#f87171" }}>
+                          {grp.count}x
+                        </span>
+                        <div>
+                          <h3>{grp.cluster_title_fr}</h3>
+                          <p style={{ margin: "4px 0" }}>{grp.root_cause_fr}</p>
+                          <p style={{ margin: "4px 0", fontSize: "13px", color: "#4ade80" }}>
+                            Piste : {grp.hint_fr}
+                          </p>
+                          <p style={{ margin: "4px 0 0", fontSize: "12.5px", color: "var(--texte-secondaire)" }}>
+                            Tests impactés : <code>{grp.affected_tests.join(", ")}</code>
+                          </p>
                         </div>
-                        <p style={{ margin: "2px 0", fontSize: "13px", color: "var(--texte-secondaire)" }}>{t("preuveExecution")} <code>{pt.evidence}</code></p>
-                        <p style={{ margin: "4px 0", fontSize: "13px", color: "var(--texte)" }}><strong>{t("questionPoser")}</strong> {pt.suggested_question}</p>
+                      </div>
+                    ))
+                  )}
+                </section>
+
+                {isTeacher && agentTrace.length > 0 && (
+                  <section className="rapport-conseils">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                        <Cpu size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
+                        <h2 style={{ margin: 0 }}>{t("journal")} ({agentTrace.length} {t("etapes")})</h2>
+                      </div>
+                      <button type="button" onClick={() => setShowAgentTrace((v) => !v)} style={{ padding: "7px 12px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)", color: "var(--texte)", cursor: "pointer", fontSize: "13px", display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                        {showAgentTrace ? <>{t("masquer")} <ChevronUp size={15} /></> : <>{t("afficherTrace")} <ChevronDown size={15} /></>}
+                      </button>
+                    </div>
+
+                    {showAgentTrace && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "14px" }}>
+                        {agentTrace.map((step, i) => (
+                          <div key={`${step.agent}-${step.action}-${i}`} style={{ padding: "12px 14px", borderRadius: "10px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap", marginBottom: "4px" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                                <strong>{step.agent}</strong>
+                                <span style={{ fontSize: "11px", fontWeight: 600, padding: "2px 8px", borderRadius: "999px", border: "1px solid var(--bordure)", background: step.uses_llm ? "rgba(38, 132, 255, 0.16)" : "rgba(34, 197, 94, 0.14)", color: step.uses_llm ? "var(--bleu-clair)" : "#4ade80" }}>
+                                  {step.uses_llm ? t("hybride") : t("deterministe")}
+                                </span>
+                              </div>
+                              <span style={{ fontSize: "12px", color: "var(--texte-secondaire)" }}>{step.duration_ms} ms</span>
+                            </div>
+                            <p style={{ margin: "2px 0", fontSize: "13px", color: "var(--texte)" }}>{step.summary}</p>
+                            <p style={{ margin: 0, fontSize: "12px", color: "var(--texte-secondaire)" }}>{t("role")} {step.role}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
+            )}
+
+            {reviewTab === "soutenance" && (
+              <>
+                {report.details.length > 0 && (
+                  <section className="rapport-conseils">
+                    <h2>{t("preuves")}</h2>
+                    {report.details.map((item, idx) => (
+                      <div className="rapport-conseil" key={item.question_id}>
+                        <span style={item.correct ? { background: "rgba(34, 197, 94, 0.16)", color: "#4ade80", display: "inline-flex", alignItems: "center", justifyContent: "center" } : { background: "rgba(239, 68, 68, 0.16)", color: "#f87171", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
+                          {item.correct ? <Check size={16} strokeWidth={2.4} /> : <X size={16} strokeWidth={2.4} />}
+                        </span>
+                        <div>
+                          <h3>
+                            {t("question")} {idx + 1} — {item.target.file} · <code>{item.target.function}()</code> ({t("ligne")} {item.target.lineno})
+                          </h3>
+                          <p>
+                            {t("reponseDonnee")} <strong>{item.given || t("nonRepondue")}</strong>
+                            {item.expected ? <> | {t("reponseAttendue")} <strong>{item.expected}</strong></> : ` | ${t("corrigeMasque")}`}
+                          </p>
+                          {item.evidence && <p>{t("preuveExecution")} <code>{item.evidence}</code></p>}
+                        </div>
                       </div>
                     ))}
-                  </div>
+                  </section>
                 )}
 
-                {report.oral_sheet.free_text_answers.length > 0 && (
-                  <div style={{ marginTop: "14px" }}>
-                    <h3 style={{ fontSize: "14px", display: "inline-flex", alignItems: "center", gap: "6px", marginBottom: "8px" }}>
-                      <MessageSquareText size={16} /> {t("explicationsLibres")}
-                    </h3>
-                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                      {report.oral_sheet.free_text_answers.map((ft, idx) => (
-                        <div key={idx} style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond)", fontSize: "13px" }}>
-                          <div><strong>{ft.function}()</strong> — {ft.question}</div>
-                          <div style={{ marginTop: "4px", color: "var(--texte-secondaire)" }}>{t("reponseNote")} <strong>{ft.note || ft.answer}</strong></div>
+                {isTeacher && report.oral_sheet && (
+                  <section className="rapport-conseils">
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
+                      <ClipboardCheck size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
+                      <h2 style={{ margin: 0 }}>{t("ficheOral")} ({report.oral_sheet.duration_minutes} {t("minutes")})</h2>
+                    </div>
+                    <p style={{ margin: "0 0 14px", fontSize: "14px", color: "var(--texte-secondaire)" }}>{report.oral_sheet.summary}</p>
+
+                    {report.oral_sheet.points.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                        {report.oral_sheet.points.map((pt, idx) => (
+                          <div key={`${pt.function}-${idx}`} style={{ padding: "12px 14px", borderRadius: "10px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                            <div style={{ fontWeight: 600, fontSize: "14px", marginBottom: "4px" }}>
+                              {t("point")} {idx + 1} — {pt.file} · <code>{pt.function}()</code> ({t("ligne")} {pt.lineno})
+                            </div>
+                            <p style={{ margin: "2px 0", fontSize: "13px", color: "var(--texte-secondaire)" }}>{t("preuveExecution")} <code>{pt.evidence}</code></p>
+                            <p style={{ margin: "4px 0", fontSize: "13px", color: "var(--texte)" }}><strong>{t("questionPoser")}</strong> {pt.suggested_question}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {report.oral_sheet.free_text_answers.length > 0 && (
+                      <div style={{ marginTop: "14px" }}>
+                        <h3 style={{ fontSize: "14px", display: "inline-flex", alignItems: "center", gap: "6px", marginBottom: "8px" }}>
+                          <MessageSquareText size={16} /> {t("explicationsLibres")}
+                        </h3>
+                        <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+                          {report.oral_sheet.free_text_answers.map((ft, idx) => (
+                            <div key={idx} style={{ padding: "10px 12px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond)", fontSize: "13px" }}>
+                              <div><strong>{ft.function}()</strong> — {ft.question}</div>
+                              <div style={{ marginTop: "4px", color: "var(--texte-secondaire)" }}>{t("reponseNote")} <strong>{ft.note || ft.answer}</strong></div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                )}
+              </>
+            )}
+
+            {reviewTab === "correctif" && (
+              <>
+                <section className="rapport-conseils">
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap", marginBottom: "10px" }}>
+                    <div>
+                      <h2 style={{ margin: "0 0 4px", display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <Wrench size={18} style={{ color: "var(--bleu-clair)" }} />
+                        Prouver un correctif (Copie isolée + Diff)
+                      </h2>
+                      <p style={{ margin: 0, fontSize: "13.5px", color: "var(--texte-secondaire)" }}>
+                        {fixData?.reason || "Testez une correction sur copie isolée sans altérer la note officielle."}
+                      </p>
+                    </div>
+                    {fixData?.can_prove_fix && (
+                      <button
+                        type="button"
+                        className="rapport-bouton-principal"
+                        style={{ border: "none", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "7px" }}
+                        onClick={() => setFixModalOpen(true)}
+                      >
+                        <Wrench size={15} /> Prouver un correctif
+                      </button>
+                    )}
+                  </div>
+
+                  {fixData && fixData.fix_proofs.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "12px" }}>
+                      {fixData.fix_proofs.map((fp) => (
+                        <div
+                          key={fp.proof_id}
+                          style={{
+                            padding: "12px 14px",
+                            borderRadius: "10px",
+                            border: `1px solid ${fp.is_proven_green ? "#4ade80" : "var(--bordure)"}`,
+                            background: "var(--fond-secondaire)",
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: "8px", marginBottom: "6px" }}>
+                            <strong style={{ color: fp.is_proven_green ? "#4ade80" : "#fb923c" }}>
+                              {fp.is_proven_green
+                                ? "Correctif prouvé au vert en sandbox"
+                                : "Correctif testé en sandbox"}{" "}
+                              ({fp.before.passed}/{fp.before.total} → {fp.after.passed}/{fp.after.total})
+                            </strong>
+                            <span style={{ fontSize: "12px", color: "var(--texte-secondaire)" }}>
+                              {fp.execution_ms} ms · Note officielle figée
+                            </span>
+                          </div>
+                          {fp.unified_diff && (
+                            <pre style={{ margin: 0, padding: "8px 10px", borderRadius: "8px", background: "#0b1120", color: "#e2e8f0", fontSize: "12px", overflowX: "auto" }}>
+                              {fp.unified_diff}
+                            </pre>
+                          )}
                         </div>
                       ))}
                     </div>
-                  </div>
-                )}
-              </section>
-            )}
+                  )}
+                </section>
 
-            {isTeacher && agentTrace.length > 0 && (
-              <section className="rapport-conseils">
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                    <Cpu size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
-                    <h2 style={{ margin: 0 }}>{t("journal")} ({agentTrace.length} {t("etapes")})</h2>
-                  </div>
-                  <button type="button" onClick={() => setShowAgentTrace((v) => !v)} style={{ padding: "7px 12px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)", color: "var(--texte)", cursor: "pointer", fontSize: "13px", display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                    {showAgentTrace ? <>{t("masquer")} <ChevronUp size={15} /></> : <>{t("afficherTrace")} <ChevronDown size={15} /></>}
-                  </button>
-                </div>
-
-                {showAgentTrace && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "14px" }}>
-                    {agentTrace.map((step, i) => (
-                      <div key={`${step.agent}-${step.action}-${i}`} style={{ padding: "12px 14px", borderRadius: "10px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap", marginBottom: "4px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
-                            <strong>{step.agent}</strong>
-                            <span style={{ fontSize: "11px", fontWeight: 600, padding: "2px 8px", borderRadius: "999px", border: "1px solid var(--bordure)", background: step.uses_llm ? "rgba(38, 132, 255, 0.16)" : "rgba(34, 197, 94, 0.14)", color: step.uses_llm ? "var(--bleu-clair)" : "#4ade80" }}>
-                              {step.uses_llm ? t("hybride") : t("deterministe")}
-                            </span>
-                          </div>
-                          <span style={{ fontSize: "12px", color: "var(--texte-secondaire)" }}>{step.duration_ms} ms</span>
-                        </div>
-                        <p style={{ margin: "2px 0", fontSize: "13px", color: "var(--texte)" }}>{step.summary}</p>
-                        <p style={{ margin: 0, fontSize: "12px", color: "var(--texte-secondaire)" }}>{t("role")} {step.role}</p>
+                {isTeacher && (
+                  <section className="rapport-conseils">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap", marginBottom: "14px" }}>
+                      <div>
+                        <h2 style={{ margin: "0 0 4px" }}>{t("decisionControle")}</h2>
+                        <p style={{ margin: 0, fontSize: "14px", color: "var(--texte-secondaire)" }}>{t("decisionExplication")}</p>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {isTeacher && (
-              <section className="rapport-conseils">
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap", marginBottom: "14px" }}>
-                  <div>
-                    <h2 style={{ margin: "0 0 4px" }}>{t("decisionControle")}</h2>
-                    <p style={{ margin: 0, fontSize: "14px", color: "var(--texte-secondaire)" }}>{t("decisionExplication")}</p>
-                  </div>
-                  <button type="button" onClick={() => setInspectorOpen(true)} style={{ padding: "10px 16px", borderRadius: "10px", border: "1px solid var(--bleu)", background: "rgba(38, 132, 255, 0.16)", color: "var(--bleu-clair)", fontWeight: 600, fontSize: "14px", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "8px" }}>
-                    <FileCode2 size={17} /> {t("inspecter")}
-                  </button>
-                </div>
-
-                {report.teacher_note && (
-                  <p style={{ marginBottom: "14px", color: "var(--texte-secondaire)" }}><strong>{t("noteActuelle")}</strong> {report.teacher_note}</p>
-                )}
-
-                <form onSubmit={handleValidate} style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px" }}>
-                  <label style={{ fontWeight: 600, fontSize: "14px" }}>{t("decisionPedagogique")}</label>
-                  <select value={decision} onChange={(e) => setDecision(e.target.value as TeacherDecision)} style={{ padding: "10px 12px", border: "1px solid var(--bordure)", borderRadius: "8px", fontSize: "14px", background: "var(--fond-secondaire)", color: "var(--texte)" }}>
-                    <option value="approved">{t("approuver")}</option>
-                    <option value="oral_review_needed">{t("oralNecessaire")}</option>
-                    <option value="adjusted">{t("ajuster")}</option>
-                  </select>
-
-                  <label style={{ fontWeight: 600, fontSize: "14px" }}>{t("commentaire")}</label>
-                  <textarea rows={3} placeholder={t("commentairePlaceholder")} value={teacherNote} onChange={(e) => setTeacherNote(e.target.value)} style={{ padding: "10px 12px", border: "1px solid var(--bordure)", borderRadius: "8px", fontSize: "14px", fontFamily: "inherit", background: "var(--fond-secondaire)", color: "var(--texte)" }} />
-
-                  <div>
-                    <button type="submit" className="rapport-bouton-principal" style={{ border: "none", cursor: "pointer" }} disabled={validating}>
-                      {validating ? t("enregistrement") : t("enregistrerDecision")}
-                    </button>
-                  </div>
-
-                  {validationMsg && <p style={{ fontSize: "14px", color: "var(--bleu-clair)", margin: 0 }}>{validationMsg}</p>}
-                </form>
-              </section>
-            )}
-
-            {!isTeacher && report.evaluation_complete && (
-              <section
-                className="rapport-conseils"
-                style={{
-                  border: "1px solid var(--bleu)",
-                  background: "rgba(38, 132, 255, 0.08)",
-                }}
-              >
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "16px", flexWrap: "wrap" }}>
-                  <div style={{ flex: "1 1 320px" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
-                      <Sparkles size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
-                      <h2 style={{ margin: 0 }}>{t("tuteurTitre")}</h2>
+                      <button type="button" onClick={() => setInspectorOpen(true)} style={{ padding: "10px 16px", borderRadius: "10px", border: "1px solid var(--bleu)", background: "rgba(38, 132, 255, 0.16)", color: "var(--bleu-clair)", fontWeight: 600, fontSize: "14px", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <FileCode2 size={17} /> {t("inspecter")}
+                      </button>
                     </div>
-                    <p style={{ margin: 0, fontSize: "14px", color: "var(--texte-secondaire)" }}>
-                      {t("tuteurDesc")}
-                    </p>
-                  </div>
-                  <Link
-                    to={`/tuteur/${submissionId}`}
-                    className="rapport-bouton-principal"
-                    style={{ textDecoration: "none", whiteSpace: "nowrap" }}
+
+                    {report.teacher_note && (
+                      <p style={{ marginBottom: "14px", color: "var(--texte-secondaire)" }}><strong>{t("noteActuelle")}</strong> {report.teacher_note}</p>
+                    )}
+
+                    <form onSubmit={handleValidate} style={{ display: "flex", flexDirection: "column", gap: "12px", marginTop: "12px" }}>
+                      <label style={{ fontWeight: 600, fontSize: "14px" }}>{t("decisionPedagogique")}</label>
+                      <select value={decision} onChange={(e) => setDecision(e.target.value as TeacherDecision)} style={{ padding: "10px 12px", border: "1px solid var(--bordure)", borderRadius: "8px", fontSize: "14px", background: "var(--fond-secondaire)", color: "var(--texte)" }}>
+                        <option value="approved">{t("approuver")}</option>
+                        <option value="oral_review_needed">{t("oralNecessaire")}</option>
+                        <option value="adjusted">{t("ajuster")}</option>
+                      </select>
+
+                      <label style={{ fontWeight: 600, fontSize: "14px" }}>{t("commentaire")}</label>
+                      <textarea rows={3} placeholder={t("commentairePlaceholder")} value={teacherNote} onChange={(e) => setTeacherNote(e.target.value)} style={{ padding: "10px 12px", border: "1px solid var(--bordure)", borderRadius: "8px", fontSize: "14px", fontFamily: "inherit", background: "var(--fond-secondaire)", color: "var(--texte)" }} />
+
+                      <div>
+                        <button type="submit" className="rapport-bouton-principal" style={{ border: "none", cursor: "pointer" }} disabled={validating}>
+                          {validating ? t("enregistrement") : t("enregistrerDecision")}
+                        </button>
+                      </div>
+
+                      {validationMsg && <p style={{ fontSize: "14px", color: "var(--bleu-clair)", margin: 0 }}>{validationMsg}</p>}
+                    </form>
+                  </section>
+                )}
+
+                {!isTeacher && report.evaluation_complete && (
+                  <section
+                    className="rapport-conseils"
+                    style={{
+                      border: "1px solid var(--bleu)",
+                      background: "rgba(38, 132, 255, 0.08)",
+                    }}
                   >
-                    {t("tuteurBouton")}
-                  </Link>
-                </div>
-              </section>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "16px", flexWrap: "wrap" }}>
+                      <div style={{ flex: "1 1 320px" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" }}>
+                          <Sparkles size={20} strokeWidth={1.8} style={{ color: "var(--bleu-clair)" }} />
+                          <h2 style={{ margin: 0 }}>{t("tuteurTitre")}</h2>
+                        </div>
+                        <p style={{ margin: 0, fontSize: "14px", color: "var(--texte-secondaire)" }}>
+                          {t("tuteurDesc")}
+                        </p>
+                      </div>
+                      <Link
+                        to={`/tuteur/${submissionId}`}
+                        className="rapport-bouton-principal"
+                        style={{ textDecoration: "none", whiteSpace: "nowrap" }}
+                      >
+                        {t("tuteurBouton")}
+                      </Link>
+                    </div>
+                  </section>
+                )}
+              </>
             )}
 
             <div className="rapport-actions">
@@ -666,6 +839,20 @@ function RapportPage() {
         <CodeInspectorModal
           submissionId={inspectorOpen ? submissionId : null}
           onClose={() => setInspectorOpen(false)}
+        />
+      )}
+
+      {fixModalOpen && fixData && (
+        <FixProverModal
+          submissionId={submissionId}
+          editableFiles={fixData.editable_files}
+          officialScore={report?.scores.total ?? null}
+          onClose={() => setFixModalOpen(false)}
+          onProved={(proof: SubmissionFixProofItem) => {
+            setFixData((prev) =>
+              prev ? { ...prev, fix_proofs: [proof, ...prev.fix_proofs] } : prev
+            );
+          }}
         />
       )}
     </main>

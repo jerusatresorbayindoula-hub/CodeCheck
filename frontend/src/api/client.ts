@@ -701,3 +701,61 @@ export function setLlmMode(
     }
   );
 }
+
+// --- Correctifs prouves & Anomalies regroupees sur soumission TP (#12 & #24) ---
+
+export interface AnomalyClusterItem {
+  cluster_id: string;
+  exception_type: string;
+  cluster_title_fr: string;
+  file_path: string;
+  line_number: number | null;
+  affected_tests: string[];
+  count: number;
+  sample_error: string;
+  root_cause_fr: string;
+  hint_fr: string;
+}
+
+export interface SubmissionFixProofItem {
+  proof_id: string;
+  author_role?: string;
+  immutable_official_score?: number | null;
+  before: { passed: number; total: number };
+  after: { passed: number; total: number };
+  is_proven_green: boolean;
+  unified_diff: string;
+  execution_ms: number;
+  created_at?: string | null;
+}
+
+export interface SubmissionFixProofsResponse {
+  submission_id: string;
+  can_prove_fix: boolean;
+  reason: string;
+  immutable_official_score: number | null;
+  anomalies_grouped: AnomalyClusterItem[];
+  editable_files: Record<string, string>;
+  fix_proofs: SubmissionFixProofItem[];
+}
+
+export function getSubmissionFixProofs(
+  submissionId: string
+): Promise<SubmissionFixProofsResponse> {
+  return request<SubmissionFixProofsResponse>(
+    `/submissions/${encodeURIComponent(submissionId)}/fix-proofs`
+  );
+}
+
+export function proveSubmissionFix(
+  submissionId: string,
+  patched_files: Record<string, string>
+): Promise<SubmissionFixProofItem> {
+  return request<SubmissionFixProofItem>(
+    `/submissions/${encodeURIComponent(submissionId)}/prove-fix`,
+    {
+      method: "POST",
+      body: JSON.stringify({ patched_files }),
+    }
+  );
+}
