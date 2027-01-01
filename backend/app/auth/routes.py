@@ -5,7 +5,7 @@ import urllib.parse
 import uuid
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -14,11 +14,11 @@ from sqlalchemy.orm import Session
 
 from app import config
 from app.auth.security import (
+    consume_oauth_state,
     create_access_token,
     create_oauth_state,
     hash_password,
     require_user,
-    verify_oauth_state,
     verify_password,
 )
 from app.db.database import get_db
@@ -42,8 +42,8 @@ class TeacherRegisterRequest(BaseModel):
 class TeacherLoginRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    email: str
-    password: str
+    email: str = Field(min_length=1, max_length=180)
+    password: str = Field(min_length=1, max_length=128)
 
 
 class GithubDemoLoginRequest(BaseModel):
@@ -176,9 +176,12 @@ def github_oauth_status():
     }
 
 
+OAUTH_STATE_COOKIE_NAME = "cc_oauth_state"
+
+
 # Redirige l'etudiant vers GitHub OAuth
 @router.get("/github/login")
-def github_login():
+def github_login(request: Request):
     if (
         not config.GITHUB_CLIENT_ID
         or not config.GITHUB_CLIENT_SECRET
@@ -201,7 +204,18 @@ def github_login():
             "state": state,
         }
     )
-    return RedirectResponse(url=f"https://github.com/login/oauth/authorize?{params}", status_code=302)
+    resp = RedirectResponse(url=f"https://github.com/login/oauth/authorize?{params}", status_code=302)
+    is_secure = (request.url.scheme == "https") or config.GITHUB_REDIRECT_URI.lower().startswith("https://")
+    resp.set_cookie(
+        key=OAUTH_STATE_COOKIE_NAME,
+        value=state,
+        max_age=600,
+        httponly=True,
+        samesite="lax",
+        secure=is_secure,
+        path="/api/auth/github",
+    )
+    return resp
 
 
 # Callback GitHub OAuth : echange le code, cree/maj l'etudiant et renvoie un JWT au front
@@ -209,10 +223,15 @@ def github_login():
 def github_callback(
     code: str = Query(...),
     state: str = Query(...),
+    oauth_state_cookie: str | None = Cookie(default=None, alias=OAUTH_STATE_COOKIE_NAME),
     db: Session = Depends(get_db),
 ):
-    if not verify_oauth_state(state):
-        raise HTTPException(status_code=400, detail="Paramètre state OAuth invalide ou expiré.")
+    if (
+        not oauth_state_cookie
+        or not hmac.compare_digest(oauth_state_cookie, state)
+        or not consume_oauth_state(state)
+    ):
+        raise HTTPException(status_code=400, detail="Paramètre state OAuth invalide, déjà utilisé ou expiré.")
 
     try:
         token_resp = httpx.post(
@@ -288,7 +307,9 @@ def github_callback(
     jwt_token = create_access_token(user.id, "student", {"github_login": user.github_login})
     # Securite B37 : transmettre le JWT dans le fragment (#token=) pour eviter les fuites Referer/logs serveur
     redirect_url = f"{config.FRONTEND_ORIGIN.rstrip('/')}/#token={urllib.parse.quote(jwt_token)}"
-    return RedirectResponse(url=redirect_url, status_code=302)
+    resp = RedirectResponse(url=redirect_url, status_code=302)
+    resp.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path="/api/auth/github")
+    return resp
 
 
 # Connexion etudiant de demonstration (uniquement si OAuth non configure ET ALLOW_DEMO_AUTH=true)
@@ -335,11 +356,25 @@ def github_demo_login(payload: GithubDemoLoginRequest, db: Session = Depends(get
             detail="Impossible de vérifier ce compte auprès de GitHub pour le moment.",
         )
 
-    gh_data = gh_resp.json()
-    github_id = str(gh_data["id"])
-    canonical_login = gh_data.get("login") or login_clean
-    resolved_name = (payload.full_name or gh_data.get("name") or canonical_login).strip()
-    avatar_url = gh_data.get("avatar_url") or f"https://github.com/{canonical_login}.png"
+    try:
+        gh_data = gh_resp.json()
+    except Exception as exc:
+        logger.warning("Reponse JSON GitHub invalide pour %s : %s", login_clean, exc)
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse de profil GitHub invalide.",
+        ) from exc
+
+    if not isinstance(gh_data, dict) or not gh_data.get("id"):
+        raise HTTPException(
+            status_code=502,
+            detail="Réponse de profil GitHub invalide.",
+        )
+
+    github_id = str(gh_data["id"])[:64]
+    canonical_login = str(gh_data.get("login") or login_clean).strip()[:100]
+    resolved_name = str(payload.full_name or gh_data.get("name") or canonical_login).strip()[:120]
+    avatar_url = str(gh_data.get("avatar_url") or f"https://github.com/{canonical_login}.png").strip()[:500]
 
     user = db.scalar(select(User).where(User.github_id == github_id))
     if user is None:
@@ -357,7 +392,7 @@ def github_demo_login(payload: GithubDemoLoginRequest, db: Session = Depends(get
         user.avatar_url = avatar_url
         # Securite B03 : en mode demo, ne jamais ecraser le nom complet d'un compte existant
         if not (user.full_name or "").strip() and (payload.full_name or "").strip():
-            user.full_name = (payload.full_name or "").strip()
+            user.full_name = (payload.full_name or "").strip()[:120]
 
     try:
         db.commit()

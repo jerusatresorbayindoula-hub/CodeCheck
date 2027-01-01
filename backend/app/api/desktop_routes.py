@@ -10,6 +10,7 @@ Fournit :
 
 from __future__ import annotations
 
+import json
 import subprocess
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -19,7 +20,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.agents.base import AgentStepTrace, record_agent_trace
 from app.agents.examiner_agent import load_examiner_state, save_examiner_state
 from app.api.routes import _get_submission_lock, _require_submission_access
 from app.auth.security import require_teacher, require_user
@@ -27,10 +27,14 @@ from app.db.database import get_db
 from app.db.models import Assignment, Report, Submission, User
 from app.languages.registry import SUPPORTED_LANGUAGES
 from app.llm.router import get_shared_router
+from app.reports.builder import is_evaluation_complete
 
 router = APIRouter(prefix="/api/desktop", tags=["Desktop Salle d'Examen & Cockpit Prof"])
 
 MAX_STORED_EVENTS = 100
+_FOCUS_DURATION_EVENT_TYPES = frozenset(
+    {"window_blur", "visibility_hidden", "alt_tab", "focus_restored", "fullscreen_exit"}
+)
 
 ExamEventType = Literal[
     "window_blur",
@@ -145,6 +149,13 @@ def record_exam_events(
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
         _require_submission_access(sub, current_user, db)
 
+        # A46 : bloque toute ecriture de telemetrie une fois l'evaluation terminee
+        if is_evaluation_complete(sub):
+            raise HTTPException(
+                status_code=409,
+                detail="Évaluation déjà terminée : la télémétrie d'examen est verrouillée.",
+            )
+
         state = load_examiner_state(sub)
         tel = state.get("exam_telemetry")
         if not isinstance(tel, dict):
@@ -176,7 +187,8 @@ def record_exam_events(
                 tel["large_paste_count"] = int(tel.get("large_paste_count", 0)) + 1
                 tel["total_pasted_chars"] = int(tel.get("total_pasted_chars", 0)) + ev.pasted_chars
 
-            if ev.duration_ms > 0:
+            # A46 : n'additionne duration_ms a total_unfocused_ms que sur les evenements de perte/retour focus
+            if ev.duration_ms > 0 and ev.event_type in _FOCUS_DURATION_EVENT_TYPES:
                 tel["total_unfocused_ms"] = int(tel.get("total_unfocused_ms", 0)) + ev.duration_ms
 
             if len(events_list) < MAX_STORED_EVENTS:
@@ -198,18 +210,34 @@ def record_exam_events(
 
         state["exam_telemetry"] = tel
         save_examiner_state(sub, state)
-        record_agent_trace(
-            sub,
-            AgentStepTrace(
-                agent="ExamProctoringTelemetryAgent",
-                role="Télémétrie neutre Salle d'Examen Desktop / Web (focus, Alt+Tab, plein écran, collage — 0 LLM)",
-                action="record_exam_events",
-                status="ok",
-                duration_ms=1,
-                summary=tel["summary_fr"],
-                uses_llm=False,
-            ),
-        )
+
+        # A46 : met a jour sur place une unique entree ExamProctoringTelemetryAgent au lieu d'empiler sans borne
+        trace_entry = {
+            "agent": "ExamProctoringTelemetryAgent",
+            "role": "Télémétrie neutre Salle d'Examen Desktop / Web (focus, Alt+Tab, plein écran, collage — 0 LLM)",
+            "action": "record_exam_events",
+            "status": "ok",
+            "duration_ms": 1,
+            "summary": tel["summary_fr"],
+            "uses_llm": False,
+            "timestamp": now_iso,
+        }
+        try:
+            existing_traces = json.loads(sub.agent_trace_json) if sub.agent_trace_json else []
+            if not isinstance(existing_traces, list):
+                existing_traces = []
+        except json.JSONDecodeError:
+            existing_traces = []
+        updated_in_place = False
+        for idx, item in enumerate(existing_traces):
+            if isinstance(item, dict) and item.get("agent") == "ExamProctoringTelemetryAgent":
+                existing_traces[idx] = trace_entry
+                updated_in_place = True
+                break
+        if not updated_in_place:
+            existing_traces.append(trace_entry)
+        sub.agent_trace_json = json.dumps(existing_traces, ensure_ascii=False)
+
         db.commit()
         return {"recorded": len(payload.events), "status": "ok"}
 

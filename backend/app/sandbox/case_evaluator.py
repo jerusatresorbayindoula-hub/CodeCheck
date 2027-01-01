@@ -24,9 +24,41 @@ _SKIP_SCAN_DIRS = {
     ".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv",
     "target", ".dart_tool", "vendor", "tests", "test", "tests_publics", "tests_caches",
 }
-_INFRA_EXCEPTIONS = frozenset(
-    {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs", "FileNotFoundError"}
+INFRA_EXCEPTIONS = frozenset(
+    {
+        "SandboxError",
+        "SandboxRequiredError",
+        "ExecutionError",
+        "CompileError",
+        "ModuleLoadError",
+        "InvalidTargetPath",
+        "InvalidProbeArgs",
+        "TargetFileNotFoundError",
+    }
 )
+_INFRA_EXCEPTIONS = INFRA_EXCEPTIONS
+
+
+def _safe_read_repo_file(repo_dir: Path, rel_path: str) -> str | None:
+    """Lit un fichier du depot en bloquant strictement tout lien symbolique ou sortie hors repo_dir (A53)."""
+    repo_root = repo_dir.resolve()
+    candidate = repo_dir / rel_path
+    if candidate.is_symlink():
+        return None
+    for parent in candidate.parents:
+        if parent == repo_dir or repo_dir not in parent.parents:
+            break
+        if parent.is_symlink():
+            return None
+    if not candidate.exists() or not candidate.is_file():
+        return None
+    try:
+        resolved = candidate.resolve(strict=True)
+        if not resolved.is_relative_to(repo_root):
+            return None
+        return resolved.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
 
 
 def _is_test_source_filename(lname: str) -> bool:
@@ -100,8 +132,7 @@ def resolve_target_file_in_repo(
     if raw and raw.lower() != "auto":
         try:
             safe_rel = normalize_safe_relpath(raw, require_py=False, allowed_extensions=exts)
-            candidate = repo_dir / safe_rel
-            if candidate.exists() and not candidate.is_symlink():
+            if _safe_read_repo_file(repo_dir, safe_rel) is not None:
                 return safe_rel
         except ValueError:
             pass
@@ -225,16 +256,26 @@ def evaluate_cases_server_side(
 
         # En mode auto ou multi-dossiers, trouve automatiquement le fichier exact definissant `func_name`
         effective_target = target_file
-        if auto_mode or (func_name in fn_file_map and not (repo_dir / target_file).exists()):
+        target_norm: str | None = None
+        if not auto_mode:
+            try:
+                target_norm = normalize_safe_relpath(
+                    target_file,
+                    require_py=False,
+                    allowed_extensions=allowed_extensions_for_language(adapter_lang),
+                )
+            except ValueError:
+                target_norm = None
+
+        target_source = _safe_read_repo_file(repo_dir, target_norm) if target_norm else None
+        if auto_mode or (func_name in fn_file_map and target_source is None):
             effective_target = fn_file_map.get(func_name) or target_file
-        elif func_name in fn_file_map:
+        elif func_name in fn_file_map and target_norm is not None and target_source is not None:
             # Si le fichier cible existe mais ne definit pas `func_name`, on sonde le module qui la definit !
-            target_norm = target_file.replace("\\", "/").lstrip("./")
             if fn_file_map[func_name] != target_norm:
                 try:
-                    t_src = (repo_dir / target_norm).read_text(encoding="utf-8", errors="ignore")
                     defined_in_target = {
-                        fn["name"] for fn in analyze_source(t_src, target_norm, language=adapter_lang)
+                        fn["name"] for fn in analyze_source(target_source, target_norm, language=adapter_lang)
                     }
                     if func_name not in defined_in_target:
                         effective_target = fn_file_map[func_name]
@@ -242,7 +283,7 @@ def evaluate_cases_server_side(
                     pass
 
         if not effective_target or effective_target.strip().lower() == "auto":
-            probe = {"ok": False, "value": None, "exception": "FileNotFoundError"}
+            probe = {"ok": False, "value": None, "exception": "TargetFileNotFoundError"}
         else:
             probe = adapter.call_function(repo_dir, effective_target, func_name, args)
         probe_ok = bool(probe.get("ok"))

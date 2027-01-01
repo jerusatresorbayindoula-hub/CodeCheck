@@ -38,13 +38,13 @@ def _sign_proof(
     session: dict,
     files: list[dict],
     *,
-    keystrokes: int = 180,
-    typed_chars: int = 260,
-    pasted_chars: int = 10,
+    keystrokes: int = 45,
+    typed_chars: int = 60,
+    pasted_chars: int = 5,
     paste_events: int = 1,
     large_paste_events: int = 0,
-    deletions: int = 25,
-    active_seconds: int = 340,
+    deletions: int = 6,
+    active_seconds: int = 4,
     files_edited: int = 1,
     override_sig: str | None = None,
 ) -> dict:
@@ -156,11 +156,26 @@ def test_vscode_companion_end_to_end_authentic_proof_and_post_tp_debrief():
         assert debrief["scores"]["total"] >= 0
         assert debrief["typing_proof"]["verdict_code"] == "authentic_progressive"
 
-        # 6. Cote enseignant : la preuve de frappe est bien visible dans le rapport officiel
+        # 6. Cote enseignant : la preuve de frappe est bien visible dans le rapport officiel + export PDF (A07)
         rep_prof = client.get(f"/api/submissions/{sub_id}/report", headers=t_headers).json()
         assert rep_prof["vscode_typing_proof"] is not None
         assert rep_prof["vscode_typing_proof"]["signature_valid"] is True
         assert rep_prof["vscode_typing_proof"]["verdict_code"] == "authentic_progressive"
+
+        pdf_resp = client.get(f"/api/submissions/{sub_id}/report/pdf", headers=t_headers)
+        assert pdf_resp.status_code == 200
+        assert pdf_resp.headers["content-type"].startswith("application/pdf")
+        assert pdf_resp.content.startswith(b"%PDF-1.4")
+
+        # 7. A11 : rejouer la meme session consommee doit etre rejete (unverified_signature)
+        r_replay = client.post(
+            "/api/companion/submit",
+            headers=st_headers,
+            json={"assignment_id": "tp1", "files": files, "typing_proof": proof},
+        )
+        assert r_replay.status_code == 200
+        assert r_replay.json()["typing_proof"]["signature_valid"] is False
+        assert r_replay.json()["typing_proof"]["verdict_code"] == "unverified_signature"
 
 
 def test_vscode_companion_detects_tampered_proof_high_paste_and_path_traversal():
@@ -195,7 +210,7 @@ def test_vscode_companion_detects_tampered_proof_high_paste_and_path_traversal()
             pasted_chars=650,
             paste_events=3,
             large_paste_events=3,
-            active_seconds=12,
+            active_seconds=3,
         )
         r_paste = client.post(
             "/api/companion/submit",

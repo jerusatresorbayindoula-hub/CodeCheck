@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import tempfile
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 
 from app.languages.registry import LanguageSpec, get_language_spec, normalize_language
@@ -69,7 +71,11 @@ class MultiLangDockerRunner:
             self.spec.pids_limit,
             "--read-only",
             "--tmpfs",
-            f"/tmp:rw,nosuid,size={self.spec.tmpfs_size}",
+            (
+                f"/tmp:rw,nosuid,nodev,size={self.spec.tmpfs_size}"
+                if self.language == "rust"
+                else f"/tmp:rw,nosuid,nodev,noexec,size={self.spec.tmpfs_size}"
+            ),
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -179,7 +185,12 @@ class MultiLangDockerRunner:
             pass
         return {"ok": False, "value": None, "exception": "SandboxError"}
 
-    def run_public_tests(self, repo_dir: Path, tests_dir: Path) -> dict:
+    def run_public_tests(
+        self,
+        repo_dir: Path,
+        tests_dir: Path,
+        requirement_map: Mapping[str, str] | None = None,
+    ) -> dict:
         """Execute une suite de tests native Node.js (`node --test`) si disponible,
         ou indique d'utiliser les cas serveur (evaluate_cases_server_side)."""
         if self.language == "javascript" and tests_dir.exists() and any(tests_dir.glob("*.test.*js")):
@@ -187,6 +198,7 @@ class MultiLangDockerRunner:
             cmd = self._base_docker_cmd(container_name, repo_dir, tests_dir=tests_dir) + [
                 "node",
                 "--test",
+                "--test-reporter=tap",
                 "/tests",
             ]
             stdout, stderr, run_err = self._run_docker(cmd, container_name)
@@ -201,8 +213,8 @@ class MultiLangDockerRunner:
                     "test_errors": [],
                     "case_results": [],
                 }
-            passed = sum(1 for ln in stdout.splitlines() if ln.strip().startswith("ok "))
-            failed = sum(1 for ln in stdout.splitlines() if ln.strip().startswith("not ok "))
+            passed = sum(1 for ln in stdout.splitlines() if re.match(r"^ok\s+\d+\b", ln))
+            failed = sum(1 for ln in stdout.splitlines() if re.match(r"^not ok\s+\d+\b", ln))
             total = passed + failed
             if total == 0:
                 return {

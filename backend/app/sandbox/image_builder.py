@@ -122,7 +122,8 @@ def build_assignment_image(
                 f"FROM {base_image}\n"
                 "USER root\n"
                 "WORKDIR /opt/codecheck\n"
-                f"RUN npm install --no-audit --no-fund {pkgs_joined}\n"
+                f"RUN npm install --no-audit --no-fund {pkgs_joined} "
+                "&& ln -sfn /opt/codecheck/node_modules /node_modules\n"
                 "USER 1000:1000\n"
                 "WORKDIR /workspace\n"
             )

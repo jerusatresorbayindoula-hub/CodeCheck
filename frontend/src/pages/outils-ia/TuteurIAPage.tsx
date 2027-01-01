@@ -852,7 +852,11 @@ export default function TuteurIAPage() {
           messages.length > 1,
       )
       .slice(-10)
-      .map(({ role, content }) => ({ role, content }));
+      .map(({ role, content }) => ({
+        role,
+        content: content.slice(0, 7900),
+      }))
+      .filter((message) => message.content.trim().length > 0);
 
     setMessages((anciens) => [
       ...anciens,
@@ -867,7 +871,7 @@ export default function TuteurIAPage() {
     try {
       const resultat = await sendTutorChat(
         submissionId,
-        texteQuestion,
+        texteQuestion.slice(0, 4000),
         historiqueMessages,
         langue,
       );
@@ -981,6 +985,18 @@ export default function TuteurIAPage() {
 
     if (!confirmation) return;
 
+    // A62 : invalide toute requete en cours et arrete micro / synthese vocale
+    if (id === conversationActiveId) {
+      requestSeqRef.current += 1;
+      reconnaissanceRef.current?.abort();
+      reconnaissanceRef.current = null;
+      setEcouteActive(false);
+      setErreurMicro("");
+      arreterLecture();
+      setQuestion("");
+      setChargement(false);
+    }
+
     const conversationsRestantes = historique.conversations.filter(
       (conversation) => conversation.id !== id,
     );
@@ -996,6 +1012,7 @@ export default function TuteurIAPage() {
         conversationActiveId: conversation.id,
       });
 
+      activeConvIdRef.current = conversation.id;
       setConversationActiveId(conversation.id);
       setMessages(conversation.messages);
       return;
@@ -1013,6 +1030,7 @@ export default function TuteurIAPage() {
       conversationActiveId: nouvelleActive.id,
     });
 
+    activeConvIdRef.current = nouvelleActive.id;
     setConversationActiveId(nouvelleActive.id);
     setMessages(nouvelleActive.messages);
   }

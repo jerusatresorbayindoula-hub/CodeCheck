@@ -21,7 +21,12 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentStepTrace, record_agent_trace
-from app.agents.examiner_agent import load_examiner_state, save_examiner_state
+from app.agents.examiner_agent import (
+    load_examiner_state,
+    lock_submission_state,
+    refresh_locked_submission_state,
+    save_examiner_state_section,
+)
 from app.agents.question_agent import analyze_repo_python_files
 from app.db.models import Submission
 from app.llm.base import LLMClient
@@ -224,50 +229,50 @@ class OralDefenseAgent:
         language: str = "fr",
         programming_language: str | None = None,
     ) -> dict:
-        state = load_examiner_state(submission)
-        oral = state.get("oral_defense")
-        if isinstance(oral, dict) and oral.get("questions"):
+        with lock_submission_state(submission.id):
+            state = refresh_locked_submission_state(db, submission)
+            oral = state.get("oral_defense")
+            if isinstance(oral, dict) and oral.get("questions"):
+                return self._public_view(submission.id, oral)
+
+            resolved_prog_lang = programming_language
+            if not resolved_prog_lang:
+                from app.db.models import Assignment
+
+                assign = db.get(Assignment, submission.assignment_id)
+                resolved_prog_lang = (assign.language if assign else "python") or "python"
+
+            questions = _build_oral_questions(
+                submission,
+                language=language,
+                programming_language=resolved_prog_lang,
+            )
+            oral = {
+                "status": "in_progress",
+                "language": language,
+                "current_index": 0,
+                "awaiting_followup": False,
+                "questions": questions,
+                "transcript": [],
+                "started_at": datetime.now(timezone.utc).isoformat(),
+                "completed_at": None,
+                "summary_fr": "",
+            }
+            save_examiner_state_section(db, submission, oral_defense=oral)
+            record_agent_trace(
+                submission,
+                AgentStepTrace(
+                    agent=self.name,
+                    role=self.role,
+                    action="start_oral_defense",
+                    status="ok",
+                    duration_ms=5,
+                    summary=f"Soutenance orale démarrée ({len(questions)} question(s) ciblée(s) sur l'AST).",
+                    uses_llm=False,
+                ),
+            )
+            db.commit()
             return self._public_view(submission.id, oral)
-
-        resolved_prog_lang = programming_language
-        if not resolved_prog_lang:
-            from app.db.models import Assignment
-
-            assign = db.get(Assignment, submission.assignment_id)
-            resolved_prog_lang = (assign.language if assign else "python") or "python"
-
-        questions = _build_oral_questions(
-            submission,
-            language=language,
-            programming_language=resolved_prog_lang,
-        )
-        oral = {
-            "status": "in_progress",
-            "language": language,
-            "current_index": 0,
-            "awaiting_followup": False,
-            "questions": questions,
-            "transcript": [],
-            "started_at": datetime.now(timezone.utc).isoformat(),
-            "completed_at": None,
-            "summary_fr": "",
-        }
-        state["oral_defense"] = oral
-        save_examiner_state(submission, state)
-        record_agent_trace(
-            submission,
-            AgentStepTrace(
-                agent=self.name,
-                role=self.role,
-                action="start_oral_defense",
-                status="ok",
-                duration_ms=5,
-                summary=f"Soutenance orale démarrée ({len(questions)} question(s) ciblée(s) sur l'AST).",
-                uses_llm=False,
-            ),
-        )
-        db.commit()
-        return self._public_view(submission.id, oral)
 
     def submit_answer(
         self,
@@ -279,111 +284,109 @@ class OralDefenseAgent:
         duration_seconds: int = 0,
     ) -> dict:
         t0 = time.perf_counter()
-        state = load_examiner_state(submission)
-        oral = state.get("oral_defense")
-        if not isinstance(oral, dict) or not oral.get("questions"):
-            oral = self.start_or_resume(db, submission)
-            state = load_examiner_state(submission)
-            oral = state["oral_defense"]
+        with lock_submission_state(submission.id):
+            state = refresh_locked_submission_state(db, submission)
+            oral = state.get("oral_defense")
+            if not isinstance(oral, dict) or not oral.get("questions"):
+                self.start_or_resume(db, submission)
+                state = refresh_locked_submission_state(db, submission)
+                oral = state["oral_defense"]
 
-        if oral.get("status") == "completed":
-            return self._public_view(submission.id, oral)
+            if oral.get("status") == "completed":
+                return self._public_view(submission.id, oral)
 
-        cleaned = (transcript or "").strip()
-        if not cleaned:
-            raise ValueError("La réponse orale/transcrite ne peut pas être vide.")
+            cleaned = (transcript or "").strip()
+            if not cleaned:
+                raise ValueError("La réponse orale/transcrite ne peut pas être vide.")
 
-        idx = int(oral.get("current_index", 0))
-        questions = oral["questions"]
-        if idx < 0 or idx >= len(questions):
-            oral["status"] = "completed"
-            state["oral_defense"] = oral
-            save_examiner_state(submission, state)
-            db.commit()
-            return self._public_view(submission.id, oral)
-        q = questions[idx]
-        awaiting_followup = bool(oral.get("awaiting_followup", False))
+            idx = int(oral.get("current_index", 0))
+            questions = oral["questions"]
+            if idx < 0 or idx >= len(questions):
+                oral["status"] = "completed"
+                save_examiner_state_section(db, submission, oral_defense=oral)
+                db.commit()
+                return self._public_view(submission.id, oral)
+            q = questions[idx]
+            awaiting_followup = bool(oral.get("awaiting_followup", False))
 
-        # Si 1re reponse trop courte/floue -> relance orale adaptative !
-        if not awaiting_followup and _is_answer_vague(cleaned, q.get("keywords", [])):
-            followup_text = q["followup_prompt"]
+            # Si 1re reponse trop courte/floue -> relance orale adaptative !
+            if not awaiting_followup and _is_answer_vague(cleaned, q.get("keywords", [])):
+                followup_text = q["followup_prompt"]
+                oral["transcript"].append(
+                    {
+                        "question_index": q["index"],
+                        "file": q["file"],
+                        "function": q["function"],
+                        "lineno": q["lineno"],
+                        "question": q["prompt"],
+                        "student_transcript": cleaned,
+                        "input_mode": input_mode,
+                        "duration_seconds": max(0, int(duration_seconds)),
+                        "is_followup": False,
+                        "triggered_followup": followup_text,
+                        "answered_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+                oral["awaiting_followup"] = True
+                save_examiner_state_section(db, submission, oral_defense=oral)
+                db.commit()
+                return self._public_view(submission.id, oral, last_feedback=followup_text, needs_followup=True)
+
+            # Reponse claire (ou reponse a la relance) -> enregistre et passe a la question suivante
             oral["transcript"].append(
                 {
                     "question_index": q["index"],
                     "file": q["file"],
                     "function": q["function"],
                     "lineno": q["lineno"],
-                    "question": q["prompt"],
+                    "question": q["followup_prompt"] if awaiting_followup else q["prompt"],
                     "student_transcript": cleaned,
                     "input_mode": input_mode,
                     "duration_seconds": max(0, int(duration_seconds)),
-                    "is_followup": False,
-                    "triggered_followup": followup_text,
+                    "is_followup": awaiting_followup,
+                    "triggered_followup": None,
                     "answered_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
-            oral["awaiting_followup"] = True
-            state["oral_defense"] = oral
-            save_examiner_state(submission, state)
+            oral["awaiting_followup"] = False
+            oral["current_index"] = idx + 1
+
+            if oral["current_index"] >= len(questions):
+                oral["status"] = "completed"
+                oral["completed_at"] = datetime.now(timezone.utc).isoformat()
+                voice_turns = sum(1 for t in oral["transcript"] if t.get("input_mode") == "voice")
+                followups_count = sum(1 for t in oral["transcript"] if t.get("triggered_followup"))
+                oral["summary_fr"] = (
+                    f"Soutenance orale terminée ({len(questions)} question(s), {len(oral['transcript'])} échange(s), "
+                    f"{voice_turns} réponse(s) vocale(s), {followups_count} relance(s) adaptative(s)). "
+                    "Transcription complète transmise dans la Fiche d'oral de l'enseignant."
+                )
+                duration_ms = int((time.perf_counter() - t0) * 1000)
+                record_agent_trace(
+                    submission,
+                    AgentStepTrace(
+                        agent=self.name,
+                        role=self.role,
+                        action="conclude_oral_defense",
+                        status="ok",
+                        duration_ms=duration_ms,
+                        summary=oral["summary_fr"],
+                        uses_llm=False,
+                    ),
+                )
+
+            save_examiner_state_section(db, submission, oral_defense=oral)
             db.commit()
-            return self._public_view(submission.id, oral, last_feedback=followup_text, needs_followup=True)
-
-        # Reponse claire (ou reponse a la relance) -> enregistre et passe a la question suivante
-        oral["transcript"].append(
-            {
-                "question_index": q["index"],
-                "file": q["file"],
-                "function": q["function"],
-                "lineno": q["lineno"],
-                "question": q["followup_prompt"] if awaiting_followup else q["prompt"],
-                "student_transcript": cleaned,
-                "input_mode": input_mode,
-                "duration_seconds": max(0, int(duration_seconds)),
-                "is_followup": awaiting_followup,
-                "triggered_followup": None,
-                "answered_at": datetime.now(timezone.utc).isoformat(),
-            }
-        )
-        oral["awaiting_followup"] = False
-        oral["current_index"] = idx + 1
-
-        if oral["current_index"] >= len(questions):
-            oral["status"] = "completed"
-            oral["completed_at"] = datetime.now(timezone.utc).isoformat()
-            voice_turns = sum(1 for t in oral["transcript"] if t.get("input_mode") == "voice")
-            followups_count = sum(1 for t in oral["transcript"] if t.get("triggered_followup"))
-            oral["summary_fr"] = (
-                f"Soutenance orale terminée ({len(questions)} question(s), {len(oral['transcript'])} échange(s), "
-                f"{voice_turns} réponse(s) vocale(s), {followups_count} relance(s) adaptative(s)). "
-                "Transcription complète transmise dans la Fiche d'oral de l'enseignant."
-            )
-            duration_ms = int((time.perf_counter() - t0) * 1000)
-            record_agent_trace(
-                submission,
-                AgentStepTrace(
-                    agent=self.name,
-                    role=self.role,
-                    action="conclude_oral_defense",
-                    status="ok",
-                    duration_ms=duration_ms,
-                    summary=oral["summary_fr"],
-                    uses_llm=False,
+            return self._public_view(
+                submission.id,
+                oral,
+                last_feedback=(
+                    oral["summary_fr"]
+                    if oral["status"] == "completed"
+                    else "Réponse enregistrée. Passons à la question suivante."
                 ),
+                needs_followup=False,
             )
-
-        state["oral_defense"] = oral
-        save_examiner_state(submission, state)
-        db.commit()
-        return self._public_view(
-            submission.id,
-            oral,
-            last_feedback=(
-                oral["summary_fr"]
-                if oral["status"] == "completed"
-                else "Réponse enregistrée. Passons à la question suivante."
-            ),
-            needs_followup=False,
-        )
 
     def get_state(self, submission: Submission) -> dict:
         state = load_examiner_state(submission)

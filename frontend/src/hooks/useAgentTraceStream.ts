@@ -32,7 +32,7 @@ export interface AgentTraceSnapshot {
 
 const API_BASE =
   (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, "") ||
-  "http://localhost:8000/api";
+  "/api";
 
 export function useAgentTraceStream(
   submissionId: string,
@@ -54,14 +54,20 @@ export function useAgentTraceStream(
         ? `/audit/${encodeURIComponent(submissionId)}`
         : `/submissions/${encodeURIComponent(submissionId)}`;
 
-    async function fetchSnapshotOnce(): Promise<AgentTraceSnapshot | null> {
+    async function fetchSnapshotOnce(): Promise<{
+      snapshot: AgentTraceSnapshot | null;
+      status: number;
+    }> {
       const token = getStoredToken();
       const resp = await fetch(`${API_BASE}${basePath}/trace`, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
         signal: abortCtrl.signal,
       });
-      if (!resp.ok) return null;
-      return (await resp.json()) as AgentTraceSnapshot;
+      if (!resp.ok) return { snapshot: null, status: resp.status };
+      return {
+        snapshot: (await resp.json()) as AgentTraceSnapshot,
+        status: resp.status,
+      };
     }
 
     function startFallbackPolling() {
@@ -70,15 +76,21 @@ export function useAgentTraceStream(
         if (cancelled || attempts >= 40) return;
         attempts += 1;
         try {
-          const snap = await fetchSnapshotOnce();
-          if (snap && !cancelled) {
+          const { snapshot: snap, status } = await fetchSnapshotOnce();
+          if (cancelled) return;
+          if (snap) {
             setSnapshot(snap);
             if (snap.status !== "ready" && snap.status !== "failed") {
               pollTimer = window.setTimeout(poll, 1500);
             }
+          } else if (status !== 401 && status !== 403 && status !== 404) {
+            // A31 : reprograme le polling sur erreur serveur transitoire (5xx/429)
+            pollTimer = window.setTimeout(poll, 1500);
           }
-        } catch {
-          // ignore
+        } catch (err) {
+          if (cancelled) return;
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          pollTimer = window.setTimeout(poll, 1500);
         }
       };
       void poll();
@@ -107,12 +119,12 @@ export function useAgentTraceStream(
           const { value, done } = await reader.read();
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
-          const frames = buffer.split("\n\n");
+          const frames = buffer.split(/\r?\n\r?\n/);
           buffer = frames.pop() || "";
 
           for (const frame of frames) {
             const dataLine = frame
-              .split("\n")
+              .split(/\r?\n/)
               .find((l) => l.startsWith("data:"));
             if (!dataLine) continue;
             try {

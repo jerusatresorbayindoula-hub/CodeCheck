@@ -251,6 +251,11 @@ const UPLOAD_SKIP_DIRS = new Set([
   ".idea",
   ".vscode",
   "__MACOSX",
+  "target",
+  ".dart_tool",
+  "vendor",
+  ".gradle",
+  "out",
 ]);
 
 function filterSafeUploadFiles(files: File[]): File[] {
@@ -665,12 +670,13 @@ function AccueilPage() {
   const [erreur, setErreur] = useState("");
   const [chargement, setChargement] = useState(false);
 
-  // B62 : defilement fluide vers #soumission via React Router <Link to="/#soumission">
+  // B62 / A79 : defilement fluide vers #soumission via React Router <Link to="/#soumission"> avec cleanup
   useEffect(() => {
     if (location.hash === "#soumission") {
-      window.setTimeout(() => {
+      const timerId = window.setTimeout(() => {
         document.getElementById("soumission")?.scrollIntoView({ behavior: "smooth" });
       }, 50);
+      return () => window.clearTimeout(timerId);
     }
   }, [location.hash]);
 
@@ -887,7 +893,7 @@ function AccueilPage() {
               >
                 {assignments.map((tp) => (
                   <option key={tp.id} value={tp.id}>
-                    {tp.id} — {tp.title} ({tp.class_code})
+                    {tp.id} — {tp.title} [{(tp.language || "python").toUpperCase()}] ({tp.class_code})
                   </option>
                 ))}
               </select>

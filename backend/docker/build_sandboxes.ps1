@@ -14,6 +14,9 @@ $Images = @(
 foreach ($img in $Images) {
     Write-Host "==> Construction de $($img.Tag) ($($img.Label))..." -ForegroundColor Cyan
     docker build -f (Join-Path $DockerDir $img.File) -t $img.Tag $DockerDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "Echec de la construction de l'image $($img.Tag) (code de sortie $LASTEXITCODE)."
+    }
 }
 
 Write-Host "Toutes les 6 images sandbox CodeCheck sont pretes !" -ForegroundColor Green

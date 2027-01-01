@@ -38,14 +38,14 @@ class AssignmentCreate(BaseModel):
     id: str | None = Field(default=None, max_length=50)
     class_code: str = Field(default="L3GL-ISI", min_length=2, max_length=40)
     title: str = Field(min_length=3, max_length=200)
-    description: str = ""
-    instructions: str = ""
+    description: str = Field(default="", max_length=10_000)
+    instructions: str = Field(default="", max_length=100_000)
     language: str = Field(default="python", min_length=1, max_length=30)
     challenge_target_file: str = Field(default="stats.py", min_length=1, max_length=120)
-    challenge_prompt: str = ""
-    public_test_cases: list[TestCaseSpec] = Field(default_factory=list)
-    hidden_test_cases: list[TestCaseSpec] = Field(default_factory=list)
-    dependencies: list[str] = Field(default_factory=list)
+    challenge_prompt: str = Field(default="", max_length=20_000)
+    public_test_cases: list[TestCaseSpec] = Field(default_factory=list, max_length=100)
+    hidden_test_cases: list[TestCaseSpec] = Field(default_factory=list, max_length=100)
+    dependencies: list[str] = Field(default_factory=list, max_length=30)
     allow_self_audit: bool = False
 
 
@@ -126,7 +126,7 @@ class AnswerItem(BaseModel):
 
 
 class AnswersSubmit(BaseModel):
-    answers: list[AnswerItem]
+    answers: list[AnswerItem] = Field(max_length=50)
 
 
 class AnswersSubmittedResponse(BaseModel):

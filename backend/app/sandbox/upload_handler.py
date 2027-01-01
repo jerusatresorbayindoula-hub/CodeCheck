@@ -252,6 +252,8 @@ def extract_safe_zip(zip_bytes: bytes, *, strip_root: bool = True) -> list[dict]
 
 def collect_safe_uploaded_files(
     uploaded_items: list[tuple[str, bytes]],
+    *,
+    strip_root: bool = True,
 ) -> list[dict]:
     """Traite soit une archive .zip unique, soit un ensemble de fichiers d'un dossier local."""
     if not uploaded_items:
@@ -259,7 +261,7 @@ def collect_safe_uploaded_files(
 
     # Cas 1 : un seul fichier .zip -> extraction securisee
     if len(uploaded_items) == 1 and uploaded_items[0][0].lower().endswith(".zip"):
-        return extract_safe_zip(uploaded_items[0][1])
+        return extract_safe_zip(uploaded_items[0][1], strip_root=strip_root)
 
     captured: list[dict] = []
     total_bytes = 0
@@ -325,7 +327,8 @@ def collect_safe_uploaded_files(
             }
         )
 
-    captured = _strip_common_root(captured)
+    if strip_root:
+        captured = _strip_common_root(captured)
     captured.sort(key=lambda item: item["path"])
     if not captured:
         raise UploadSecurityError(

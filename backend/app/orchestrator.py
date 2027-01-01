@@ -50,9 +50,9 @@ def get_language_adapter(
 
 def get_llm_client() -> LLMClient:
     router = get_shared_router()
-    # Respecte strictement le bouton Mode Hors-Ligne (LLMStatusBadge / /api/system/llm-mode)
-    # meme lorsque LLM_PROVIDER=gemini est configure dans .env (0 appel cloud sortant).
-    if router.mode == "offline":
+    # Respecte strictement le basculement runtime (/api/system/llm-mode : offline, auto, single)
+    # meme lorsque LLM_PROVIDER=gemini ou fallback est configure dans .env.
+    if router.mode == "offline" or getattr(router, "mode_overridden_at_runtime", False):
         return router
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).strip().lower()
     if provider in {"router", "auto", "multi"}:

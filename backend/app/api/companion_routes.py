@@ -14,12 +14,17 @@ from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentStepTrace, record_agent_trace
 from app.agents.diagnostic_agent import DiagnosticScoringAgent
 from app.agents.examiner_agent import load_examiner_state, save_examiner_state
-from app.api.routes import _require_submission_access
+from app.api.routes import (
+    _check_tutor_eligibility,
+    _effective_target_file,
+    _require_submission_access,
+)
 from app.auth.security import require_user
 from app.config import FRONTEND_ORIGIN
 from app.db.database import get_db
@@ -89,7 +94,7 @@ def start_companion_session(
     assignment = db.get(Assignment, payload.assignment_id)
     if not assignment:
         raise HTTPException(status_code=404, detail=f"TP introuvable : {payload.assignment_id}")
-    session_data = create_companion_session(user_id=current_user.id, assignment_id=assignment.id)
+    session_data = create_companion_session(user_id=current_user.id, assignment_id=assignment.id, db=db)
     return {
         **session_data,
         "assignment_title": assignment.title,
@@ -144,18 +149,22 @@ def submit_from_vscode(
         raw_items.append((item.path, raw_bytes))
 
     try:
-        captured_files = collect_safe_uploaded_files(raw_items)
+        # A09 : preserve les chemins exacts relatifs au workspace VS Code (strip_root=False)
+        # afin que le hash SHA-256 et les diagnostics fichier/ligne correspondent exactement a VS Code.
+        captured_files = collect_safe_uploaded_files(raw_items, strip_root=False)
     except UploadSecurityError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    sub_id = str(uuid.uuid4())
     verified_proof = verify_and_summarize_typing_proof(
         raw_proof=payload.typing_proof.model_dump() if payload.typing_proof else None,
         user_id=current_user.id,
         assignment_id=assignment.id,
         submitted_files=captured_files,
+        db=db,
+        submission_id=sub_id,
     )
 
-    sub_id = str(uuid.uuid4())
     submission = Submission(
         id=sub_id,
         assignment_id=assignment.id,
@@ -221,15 +230,39 @@ def get_vscode_debrief(
     typing_proof = state.get("vscode_typing_proof") if isinstance(state, dict) else None
     web_base = FRONTEND_ORIGIN.rstrip("/")
 
-    # Verrou anti-triche strict : pendant un TP actif, pas de Tuteur IA ni de diagnostics correctifs dans VS Code !
-    if not complete and not is_owning_teacher:
+    # A12 : verifie egalement qu'aucune AUTRE soumission de l'etudiant n'est active en cours
+    other_active_assignment: str | None = None
+    if not is_owning_teacher and current_user.role == "student":
+        active_others = db.scalars(
+            select(Submission).where(
+                Submission.student_id == current_user.id,
+                Submission.id != sub.id,
+                Submission.status.in_(["queued", "testing", "analyzing", "ready"]),
+            )
+        ).all()
+        for other in active_others:
+            if not is_evaluation_complete(other):
+                other_active_assignment = other.assignment_id
+                break
+
+    # Verrou anti-triche strict : pendant un TP actif (celui-ci ou un autre), pas de Tuteur IA ni de diagnostics dans VS Code !
+    if (not complete or other_active_assignment is not None) and not is_owning_teacher:
+        lock_msg = (
+            f"Un autre TP est actuellement en cours ({other_active_assignment}) : le débriefing complet, "
+            "les diagnostics sur vos fichiers et le Tuteur IA sont temporairement verrouillés dans VS Code."
+            if other_active_assignment
+            else (
+                "TP en cours : le débriefing complet, les diagnostics sur vos fichiers et le Tuteur IA "
+                "sont verrouillés dans VS Code jusqu'à la fin des questions et du défi sur la salle web verrouillée."
+            )
+        )
         return {
             "submission_id": sub.id,
             "assignment_id": sub.assignment_id,
             "assignment_title": assignment.title if assignment else sub.assignment_id,
             "language": (assignment.language if assignment else "python") or "python",
             "status": sub.status,
-            "evaluation_complete": False,
+            "evaluation_complete": complete,
             "locked": True,
             "tutor_allowed": False,
             "web_exam_url": f"{web_base}/questions/{sub.id}",
@@ -241,10 +274,7 @@ def get_vscode_debrief(
             "diagnostics": [],
             "anomalies_grouped": [],
             "requirements_coverage": [],
-            "message_fr": (
-                "TP en cours : le débriefing complet, les diagnostics sur vos fichiers et le Tuteur IA "
-                "sont verrouillés dans VS Code jusqu'à la fin des questions et du défi sur la salle web verrouillée."
-            ),
+            "message_fr": lock_msg,
         }
 
     diagnostic_agent = DiagnosticScoringAgent(get_llm_client())
@@ -253,14 +283,17 @@ def get_vscode_debrief(
     anomalies_grouped = group_test_anomalies(test_errors)
     req_coverage, cov_summary = extract_requirements_coverage(sub.tests_raw_json)
 
+    # A12 : repli dynamique par langage/soumission au lieu de "stats.py" code en dur
+    fallback_target = _effective_target_file(sub, assignment)
+
     # Diagnostics prets pour `vscode.DiagnosticCollection` (surlignage direct sur les vrais fichiers locaux)
     diagnostics: list[dict[str, Any]] = []
     for err in test_errors:
         file_rel = str(err.get("file") or "").strip()
         if not file_rel or file_rel == "auto":
-            file_rel = (assignment.challenge_target_file if assignment else "stats.py") or "stats.py"
+            file_rel = fallback_target
         raw_line = err.get("line")
-        line_no = int(raw_line) if isinstance(raw_line, int) and raw_line >= 1 else 1
+        line_no = int(raw_line) if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line >= 1 else 1
         diagnostics.append(
             {
                 "file": file_rel,
@@ -276,6 +309,9 @@ def get_vscode_debrief(
     if not is_owning_teacher and "\n\nSignal contextuel (Mode Audit)" in explanation:
         explanation = explanation.split("\n\nSignal contextuel (Mode Audit)", 1)[0]
 
+    # A12 : aligne tutor_allowed exactement sur _check_tutor_eligibility (evite les 403 prof / autre TP)
+    tutor_allowed, _tutor_reason, _ = _check_tutor_eligibility(db, sub, current_user)
+
     return {
         "submission_id": sub.id,
         "assignment_id": sub.assignment_id,
@@ -284,7 +320,7 @@ def get_vscode_debrief(
         "status": sub.status,
         "evaluation_complete": complete,
         "locked": False,
-        "tutor_allowed": True,
+        "tutor_allowed": tutor_allowed,
         "web_exam_url": f"{web_base}/rapport/{sub.id}",
         "tracking_url": f"{web_base}/suivi/{sub.id}",
         "typing_proof": typing_proof,

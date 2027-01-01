@@ -73,6 +73,12 @@ export interface UserProfile {
   github_login?: string | null;
 }
 
+export interface GithubAuthStatus {
+  configured: boolean;
+  demo_auth_enabled: boolean;
+  login_url: string;
+}
+
 export class CodeCheckApiClient {
   constructor(private readonly secrets: vscode.SecretStorage) {}
 
@@ -120,13 +126,59 @@ export class CodeCheckApiClient {
       data = { detail: text };
     }
     if (!res.ok) {
-      const detail =
-        typeof data === "object" && data !== null && "detail" in data
-          ? String((data as { detail: unknown }).detail)
-          : `HTTP ${res.status}`;
+      let detail = `HTTP ${res.status}`;
+      if (typeof data === "object" && data !== null && "detail" in data) {
+        const rawDetail = (data as { detail: unknown }).detail;
+        if (typeof rawDetail === "string") {
+          detail = rawDetail;
+        } else if (Array.isArray(rawDetail)) {
+          const messages = rawDetail
+            .map((item) => {
+              if (typeof item === "string") return item;
+              if (typeof item === "object" && item !== null && "msg" in item) {
+                const loc =
+                  "loc" in item && Array.isArray((item as { loc?: unknown }).loc)
+                    ? `${(item as { loc: unknown[] }).loc.join(".")}: `
+                    : "";
+                return `${loc}${String((item as { msg: unknown }).msg)}`;
+              }
+              return JSON.stringify(item);
+            })
+            .filter(Boolean);
+          detail = messages.length > 0 ? messages.join("; ") : `HTTP ${res.status}`;
+        } else if (rawDetail !== null && rawDetail !== undefined) {
+          detail = JSON.stringify(rawDetail);
+        }
+      }
       throw new Error(detail);
     }
     return data as T;
+  }
+
+  public async getGithubAuthStatus(): Promise<GithubAuthStatus> {
+    return this.request<GithubAuthStatus>("/api/auth/github/status", {}, false);
+  }
+
+  public async loginGithubDemo(
+    githubLogin: string,
+    fullName?: string
+  ): Promise<{ access_token: string; user: UserProfile }> {
+    const body: { github_login: string; full_name?: string } = {
+      github_login: githubLogin.trim(),
+    };
+    if (fullName && fullName.trim()) {
+      body.full_name = fullName.trim();
+    }
+    const res = await this.request<{ access_token: string; user: UserProfile }>(
+      "/api/auth/github/demo",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      false
+    );
+    await this.setToken(res.access_token);
+    return res;
   }
 
   public async loginWithEmail(email: string, password: string): Promise<{ access_token: string; user: UserProfile }> {
@@ -177,8 +229,8 @@ export class CodeCheckApiClient {
     submissionId: string,
     message: string,
     history: Array<{ role: "user" | "assistant"; content: string }>
-  ): Promise<{ reply: string; used_remote_llm: boolean }> {
-    return this.request<{ reply: string; used_remote_llm: boolean }>("/api/tutor/chat", {
+  ): Promise<{ answer: string; used_remote_llm: boolean }> {
+    return this.request<{ answer: string; used_remote_llm: boolean }>("/api/tutor/chat", {
       method: "POST",
       body: JSON.stringify({
         submission_id: submissionId,

@@ -50,8 +50,16 @@ _CONTROL_KEYWORDS = frozenset(
 )
 
 
-def _strip_comments_keep_lines(source: str, *, allow_hash: bool = False) -> str:
-    """Remplace les commentaires par des espaces tout en preservant exactement les numeros de lignes."""
+_RUST_CHAR_ESC_RE = re.compile(r"^'\\(?:[nrt0'\"\\]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\})'")
+
+
+def _strip_comments_keep_lines(
+    source: str,
+    *,
+    allow_hash: bool = False,
+    rust_mode: bool = False,
+) -> str:
+    """Remplace commentaires et litteraux chaine par des espaces en preservant les numeros de lignes (A20)."""
     out: list[str] = []
     i = 0
     n = len(source)
@@ -70,7 +78,57 @@ def _strip_comments_keep_lines(source: str, *, allow_hash: bool = False) -> str:
             i += 1
             continue
 
-        if ch in {'"', "'", "`"}:
+        # A20 : gestion specifique Rust (raw strings r#"..."#, char literals sans avaler les lifetimes 'a/'static)
+        if rust_mode:
+            prev_ident = i > 0 and (source[i - 1].isalnum() or source[i - 1] == "_")
+            if not prev_ident and (ch == "r" or (ch == "b" and nxt == "r")):
+                j = i + (2 if ch == "b" else 1)
+                hashes = 0
+                while j < n and source[j] == "#":
+                    hashes += 1
+                    j += 1
+                if j < n and source[j] == '"':
+                    # Remplace le raw string complet en preservant les \n
+                    out.extend(" " for _ in range(j - i + 1))
+                    j += 1
+                    while j < n:
+                        if source[j] == '"':
+                            k = j + 1
+                            matched = 0
+                            while matched < hashes and k < n and source[k] == "#":
+                                matched += 1
+                                k += 1
+                            if matched == hashes:
+                                out.extend(" " for _ in range(k - j))
+                                j = k
+                                break
+                        out.append("\n" if source[j] == "\n" else " ")
+                        j += 1
+                    i = j
+                    continue
+
+            if ch == "'":
+                esc_match = _RUST_CHAR_ESC_RE.match(source[i : i + 16])
+                if esc_match:
+                    span = esc_match.end()
+                    out.extend(" " for _ in range(span))
+                    i += span
+                    continue
+                if i + 2 < n and source[i + 1] not in {"'", "\n"} and source[i + 2] == "'":
+                    out.extend([" ", " ", " "])
+                    i += 3
+                    continue
+                # Sinon c'est une lifetime ('a, 'static, '_) : on la conserve intacte !
+                out.append("'")
+                i += 1
+                continue
+
+            if ch == '"':
+                in_str = '"'
+                out.append(" ")
+                i += 1
+                continue
+        elif ch in {'"', "'", "`"}:
             in_str = ch
             out.append(" ")
             i += 1
@@ -90,15 +148,22 @@ def _strip_comments_keep_lines(source: str, *, allow_hash: bool = False) -> str:
                 i += 1
             continue
 
-        # Commentaire bloc /* ... */
+        # Commentaire bloc /* ... */ (supporte l'imbrication en Rust)
         if ch == "/" and nxt == "*":
             out.extend([" ", " "])
             i += 2
-            while i < n:
+            depth = 1
+            while i < n and depth > 0:
+                if rust_mode and source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    out.extend([" ", " "])
+                    i += 2
+                    depth += 1
+                    continue
                 if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
                     out.extend([" ", " "])
                     i += 2
-                    break
+                    depth -= 1
+                    continue
                 out.append("\n" if source[i] == "\n" else " ")
                 i += 1
             continue
@@ -106,6 +171,14 @@ def _strip_comments_keep_lines(source: str, *, allow_hash: bool = False) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _decl_start_idx(cleaned: str, match_start: int, match_end: int) -> int:
+    """Avance apres d'eventuels separateurs/espaces initiaux pour calculer le lineno exact (A20)."""
+    idx = match_start
+    while idx < match_end and cleaned[idx] in "; \t\r\n":
+        idx += 1
+    return idx
 
 
 def _find_block_end(cleaned: str, open_brace_idx: int) -> int:
@@ -211,23 +284,28 @@ def _analyze_javascript(source: str, filename: str) -> list[dict]:
     patterns = [
         # export async function foo(a, b) {
         re.compile(
-            r"(?:^|[;\n])\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{"
+            r"(?:^|;)[ \t]*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)\s*\{",
+            re.MULTILINE,
         ),
         # const foo = (a, b) => {  |  exports.foo = async (a, b) => {
         re.compile(
-            r"(?:^|[;\n])\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*\{"
+            r"(?:^|;)[ \t]*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*\{",
+            re.MULTILINE,
         ),
         # const foo = (a, b) => expr;
         re.compile(
-            r"(?:^|[;\n])\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*([^\{;\n]+)"
+            r"(?:^|;)[ \t]*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*=>\s*([^\{;\n]+)",
+            re.MULTILINE,
         ),
         # const foo = x => { ... } ou const foo = x => expr;
         re.compile(
-            r"(?:^|[;\n])\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*(\{|[^\{;\n]+)"
+            r"(?:^|;)[ \t]*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*=>\s*(\{|[^\{;\n]+)",
+            re.MULTILINE,
         ),
         # const foo = function(a, b) {
         re.compile(
-            r"(?:^|[;\n])\s*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\s*\(([^)]*)\)\s*\{"
+            r"(?:^|;)[ \t]*(?:(?:export\s+)?(?:const|let|var)\s+|(?:module\.)?exports\.)([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s+)?function\s*\(([^)]*)\)\s*\{",
+            re.MULTILINE,
         ),
     ]
     found: dict[str, dict] = {}
@@ -243,7 +321,8 @@ def _analyze_javascript(source: str, filename: str) -> list[dict]:
                 end_idx = _find_block_end(cleaned, brace_idx)
             else:
                 end_idx = m.end()
-            lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, m.start(), end_idx)
+            start_idx = _decl_start_idx(cleaned, m.start(), m.end())
+            lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, start_idx, end_idx)
             found[name] = _build_entry(filename, name, args, lineno, length, loops, ifs, trys)
     return sorted(found.values(), key=lambda item: item["importance"], reverse=True)
 
@@ -272,7 +351,8 @@ def _analyze_java(source: str, filename: str) -> list[dict]:
         args = [a for a in (_clean_param_name(p, "java") for p in _split_params(m.group(3))) if a]
         brace_idx = m.end() - 1
         end_idx = _find_block_end(cleaned, brace_idx)
-        lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, m.start(), end_idx)
+        start_idx = _decl_start_idx(cleaned, m.start(), m.end())
+        lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, start_idx, end_idx)
         found[name] = _build_entry(filename, name, args, lineno, length, loops, ifs, trys)
     return sorted(found.values(), key=lambda item: item["importance"], reverse=True)
 
@@ -290,7 +370,8 @@ def _analyze_php(source: str, filename: str) -> list[dict]:
         args = [a for a in (_clean_param_name(p, "php") for p in _split_params(m.group(2))) if a]
         brace_idx = m.end() - 1
         end_idx = _find_block_end(cleaned, brace_idx)
-        lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, m.start(), end_idx)
+        start_idx = _decl_start_idx(cleaned, m.start(), m.end())
+        lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, start_idx, end_idx)
         found[name] = _build_entry(filename, name, args, lineno, length, loops, ifs, trys)
     return sorted(found.values(), key=lambda item: item["importance"], reverse=True)
 
@@ -299,7 +380,8 @@ def _analyze_dart(source: str, filename: str) -> list[dict]:
     cleaned = _strip_comments_keep_lines(source)
     class_names = set(re.findall(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)", cleaned))
     pat = re.compile(
-        r"(?:^|\n)\s*(?:static\s+)?(?:(?:[A-Za-z_][A-Za-z0-9_<>, ?]*)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:async\s*)?(\{|=>)"
+        r"^[ \t]*(?:static\s+)?(?:(?:[A-Za-z_][A-Za-z0-9_<>, ?]*)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:async\s*)?(\{|=>)",
+        re.MULTILINE,
     )
     found: dict[str, dict] = {}
     for m in pat.finditer(cleaned):
@@ -312,15 +394,17 @@ def _analyze_dart(source: str, filename: str) -> list[dict]:
         else:
             semi = cleaned.find(";", m.end())
             end_idx = semi if semi != -1 else m.end()
-        lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, m.start(), end_idx)
+        start_idx = _decl_start_idx(cleaned, m.start(), m.end())
+        lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, start_idx, end_idx)
         found[name] = _build_entry(filename, name, args, lineno, length, loops, ifs, trys)
     return sorted(found.values(), key=lambda item: item["importance"], reverse=True)
 
 
 def _analyze_rust(source: str, filename: str) -> list[dict]:
-    cleaned = _strip_comments_keep_lines(source)
+    cleaned = _strip_comments_keep_lines(source, rust_mode=True)
     pat = re.compile(
-        r"(?:^|\n)\s*(?:(#\[test\]\s*))?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?:->\s*[^\{]+)?\{"
+        r"^[ \t]*(?:(#\[test\]\s*))?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?:->\s*[^\{]+)?\{",
+        re.MULTILINE,
     )
     found: dict[str, dict] = {}
     for m in pat.finditer(cleaned):
@@ -331,7 +415,8 @@ def _analyze_rust(source: str, filename: str) -> list[dict]:
         args = [a for a in (_clean_param_name(p, "rust") for p in _split_params(m.group(3))) if a]
         brace_idx = m.end() - 1
         end_idx = _find_block_end(cleaned, brace_idx)
-        lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, m.start(), end_idx)
+        start_idx = _decl_start_idx(cleaned, m.start(), m.end())
+        lineno, length, loops, ifs, trys = _extract_body_metrics(cleaned, start_idx, end_idx)
         found[name] = _build_entry(filename, name, args, lineno, length, loops, ifs, trys)
     return sorted(found.values(), key=lambda item: item["importance"], reverse=True)
 

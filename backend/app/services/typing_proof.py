@@ -13,26 +13,65 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import threading
 import time
+from datetime import datetime, timezone
 from typing import Any
 
+from sqlalchemy import update
+from sqlalchemy.orm import Session
+
 from app import config
+from app.db.models import CompanionSession
 
 SESSION_TTL_SECONDS = 6 * 3600  # 6 heures (une seance complete de TP)
+MAX_CLOCK_SKEW_SECONDS = 5
+MAX_TYPING_CHARS_PER_SEC = 25.0
+
+_MEM_CONSUMED_LOCK = threading.Lock()
+_MEM_CONSUMED_SESSIONS: dict[str, int] = {}
+_MAX_MEM_CONSUMED = 4096
+
+
+def _normalize_proof_relpath(raw: Any) -> str:
+    """Normalise un chemin relatif en retirant uniquement le prefixe './' (preserve les dotfiles .eslintrc.json — A09)."""
+    rel = str(raw or "").replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel
 
 
 def _derive_session_proof_key(session_id: str, user_id: str, assignment_id: str, issued_at: int) -> str:
-    """Derive une cle HMAC ephemere liee a (session_id, user_id, assignment_id, issued_at) sans etat RAM requis."""
+    """Derive une cle HMAC ephemere liee a (session_id, user_id, assignment_id, issued_at)."""
     msg = f"cc-vscode-key|{session_id}|{user_id}|{assignment_id}|{issued_at}".encode("utf-8")
     return hmac.new(config.JWT_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 
-def create_companion_session(user_id: str, assignment_id: str) -> dict[str, Any]:
-    """Cree un jeton de session signe permettant a l'extension VS Code de signer sa telemetrie."""
+def create_companion_session(
+    user_id: str,
+    assignment_id: str,
+    db: Session | None = None,
+) -> dict[str, Any]:
+    """Cree et persiste un jeton de session a usage unique permettant a VS Code de signer sa telemetrie."""
     session_id = secrets.token_hex(16)
     issued_at = int(time.time())
     expires_at = issued_at + SESSION_TTL_SECONDS
     proof_key = _derive_session_proof_key(session_id, user_id, assignment_id, issued_at)
+
+    if db is not None:
+        db.add(
+            CompanionSession(
+                session_id=session_id,
+                user_id=user_id,
+                assignment_id=assignment_id,
+                issued_at=issued_at,
+                expires_at=expires_at,
+                used_at=None,
+                submission_id=None,
+            )
+        )
+        db.commit()
+
     return {
         "session_id": session_id,
         "assignment_id": assignment_id,
@@ -48,7 +87,7 @@ def compute_files_content_sha256(files: list[dict[str, Any]]) -> str:
     h = hashlib.sha256()
     normalized = sorted(
         (
-            str(item.get("path") or "").replace("\\", "/").lstrip("./"),
+            _normalize_proof_relpath(item.get("path")),
             str(item.get("content") or "").replace("\r\n", "\n"),
         )
         for item in files
@@ -97,14 +136,69 @@ def build_proof_canonical_message(
     )
 
 
+def _consume_session_single_use(
+    *,
+    session_id: str,
+    user_id: str,
+    assignment_id: str,
+    issued_at: int,
+    now: int,
+    db: Session | None,
+    submission_id: str | None,
+) -> tuple[bool, bool]:
+    """Verifie et consomme une session compagnon a usage unique.
+    Retourne (session_ok, replay_detected).
+    """
+    if db is not None:
+        sess = db.get(CompanionSession, session_id)
+        if sess is None:
+            return False, False
+        if (
+            sess.user_id != user_id
+            or sess.assignment_id != assignment_id
+            or int(sess.issued_at) != issued_at
+            or now > int(sess.expires_at)
+        ):
+            return False, False
+        if sess.used_at is not None:
+            return False, True
+        res = db.execute(
+            update(CompanionSession)
+            .where(
+                CompanionSession.session_id == session_id,
+                CompanionSession.used_at.is_(None),
+            )
+            .values(used_at=datetime.now(timezone.utc), submission_id=submission_id)
+        )
+        if res.rowcount == 0:
+            return False, True
+        return True, False
+
+    # Fallback memoire borne pour appels unitaires sans session DB
+    with _MEM_CONSUMED_LOCK:
+        expired = [k for k, exp in _MEM_CONSUMED_SESSIONS.items() if exp <= now]
+        for k in expired:
+            _MEM_CONSUMED_SESSIONS.pop(k, None)
+        if session_id in _MEM_CONSUMED_SESSIONS:
+            return False, True
+        if len(_MEM_CONSUMED_SESSIONS) >= _MAX_MEM_CONSUMED:
+            oldest = sorted(_MEM_CONSUMED_SESSIONS.items(), key=lambda kv: kv[1])[: _MAX_MEM_CONSUMED // 4]
+            for k, _ in oldest:
+                _MEM_CONSUMED_SESSIONS.pop(k, None)
+        _MEM_CONSUMED_SESSIONS[session_id] = issued_at + SESSION_TTL_SECONDS
+    return True, False
+
+
 def verify_and_summarize_typing_proof(
     *,
     raw_proof: dict[str, Any] | None,
     user_id: str,
     assignment_id: str,
     submitted_files: list[dict[str, Any]],
+    db: Session | None = None,
+    submission_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Verifie la signature HMAC + hash des fichiers et produit un resume neutre et factuel."""
+    """Verifie la signature HMAC + hash des fichiers + usage unique + invariants physiques/temporels (A11)."""
     if not raw_proof or not isinstance(raw_proof, dict):
         return None
 
@@ -134,9 +228,14 @@ def verify_and_summarize_typing_proof(
     content_hash_match = bool(client_sha256) and hmac.compare_digest(client_sha256, server_sha256)
 
     now = int(time.time())
-    not_expired = issued_at > 0 and (now - issued_at) <= SESSION_TTL_SECONDS and (issued_at - now) <= 300
+    # A11 : borne stricte issued_at <= now + 5s (plus de derive future +300s)
+    not_expired = (
+        issued_at > 0
+        and (now - issued_at) <= SESSION_TTL_SECONDS
+        and (issued_at - now) <= MAX_CLOCK_SKEW_SECONDS
+    )
 
-    signature_valid = False
+    hmac_valid = False
     if session_id and client_sig and not_expired:
         expected_key = _derive_session_proof_key(session_id, user_id, assignment_id, issued_at)
         canonical = build_proof_canonical_message(
@@ -158,17 +257,59 @@ def verify_and_summarize_typing_proof(
             canonical.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
-        signature_valid = hmac.compare_digest(client_sig, expected_sig)
+        hmac_valid = hmac.compare_digest(client_sig, expected_sig)
+
+    # A11 : verification & consommation atomique usage unique (ne consomme que si HMAC + hash valides)
+    session_ok = False
+    replay_detected = False
+    if hmac_valid and content_hash_match:
+        session_ok, replay_detected = _consume_session_single_use(
+            session_id=session_id,
+            user_id=user_id,
+            assignment_id=assignment_id,
+            issued_at=issued_at,
+            now=now,
+            db=db,
+            submission_id=submission_id,
+        )
+    signature_valid = hmac_valid and (session_ok if content_hash_match else True)
+    if replay_detected or (hmac_valid and content_hash_match and not session_ok):
+        signature_valid = False
+
+    # A11 : invariants temporels et physiques
+    elapsed_session_seconds = max(0, now - issued_at) if issued_at > 0 else 0
+    timing_plausible = active_seconds <= (elapsed_session_seconds + MAX_CLOCK_SKEW_SECONDS)
+    typing_rate = typed_chars / max(1, active_seconds)
+    progressive_invariants_ok = (
+        keystrokes >= 1
+        and active_seconds >= 1
+        and typing_rate <= MAX_TYPING_CHARS_PER_SEC
+    )
 
     total_inserted = typed_chars + pasted_chars
     paste_ratio = round(pasted_chars / total_inserted, 3) if total_inserted > 0 else 0.0
 
     if not signature_valid or not content_hash_match:
         verdict_code = "unverified_signature"
+        if replay_detected:
+            summary_fr = (
+                "Preuve de rédaction VS Code rejetée (session déjà consommée par une soumission précédente — anti-rejeu)."
+            )
+        else:
+            summary_fr = (
+                "Preuve de rédaction VS Code non vérifiée (signature expirée/invalide ou fichiers modifiés après signature)."
+            )
+    elif not timing_plausible:
+        verdict_code = "unverified_signature"
         summary_fr = (
-            "Preuve de rédaction VS Code non vérifiée (signature expirée/invalide ou fichiers modifiés après signature)."
+            "Preuve de rédaction VS Code non vérifiée (durée active incohérente avec l'horodatage serveur de la session)."
         )
-    elif typed_chars >= 40 and paste_ratio <= 0.35 and large_paste_events <= 1:
+    elif (
+        typed_chars >= 40
+        and paste_ratio <= 0.35
+        and large_paste_events <= 1
+        and progressive_invariants_ok
+    ):
         verdict_code = "authentic_progressive"
         summary_fr = (
             f"Preuve de Travail Authentique vérifiée (VS Code) : rédaction progressive "
@@ -180,6 +321,12 @@ def verify_and_summarize_typing_proof(
         summary_fr = (
             f"Signal contextuel VS Code (non accusatoire) : forte proportion de copier-coller observée "
             f"({int(paste_ratio * 100)} %, {large_paste_events} collage(s) > 80 car. sur {active_seconds}s)."
+        )
+    elif typed_chars >= 40 and not progressive_invariants_ok:
+        verdict_code = "unverified_signature"
+        summary_fr = (
+            "Preuve de rédaction VS Code non vérifiée (métriques de frappe physiquement incohérentes : "
+            f"{keystrokes} frappes pour {typed_chars} car. en {active_seconds}s)."
         )
     else:
         verdict_code = "mixed_editing"
@@ -193,6 +340,8 @@ def verify_and_summarize_typing_proof(
         "session_id": session_id[:32],
         "signature_valid": signature_valid,
         "content_hash_match": content_hash_match,
+        "timing_plausible": timing_plausible,
+        "replay_detected": replay_detected,
         "keystrokes": keystrokes,
         "typed_chars": typed_chars,
         "pasted_chars": pasted_chars,

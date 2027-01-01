@@ -28,6 +28,11 @@ from sqlalchemy.orm import Session
 from app.agents.sandbox_agent import SandboxTestAgent
 from app.config import is_host_probe_allowed
 from app.db.models import Assignment, FixProof, Submission, User
+from app.languages.registry import (
+    allowed_extensions_for_language,
+    get_language_spec,
+    normalize_language,
+)
 from app.orchestrator import get_language_adapter
 from app.reports.builder import is_evaluation_complete
 from app.sandbox.case_evaluator import (
@@ -40,6 +45,54 @@ from app.sandbox.docker_runner import materialize_workspace_files, normalize_saf
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
 _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
+
+# A15 : bloque l'injection de hooks pytest / Python startup / fichiers de tests dans patched_files
+_FORBIDDEN_FIX_FILENAMES = frozenset(
+    {
+        "conftest.py",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "pytest.ini",
+        "pyproject.toml",
+        "setup.cfg",
+        "tox.ini",
+        "setup.py",
+    }
+)
+
+
+def _normalize_snapshot_key(raw_path: str) -> str:
+    try:
+        return normalize_safe_relpath(raw_path, require_py=False)
+    except ValueError:
+        cleaned = str(raw_path or "").strip().replace("\\", "/")
+        while cleaned.startswith("./"):
+            cleaned = cleaned[2:]
+        return cleaned
+
+
+def _validate_fix_patch_path(raw_path: str, language: str) -> str:
+    """Valide un chemin de correctif : restreint aux extensions du langage du TP et interdit hooks/tests (A15)."""
+    lang_exts = allowed_extensions_for_language(language)
+    clean_path = normalize_safe_relpath(
+        raw_path,
+        require_py=False,
+        allowed_extensions=lang_exts,
+    )
+    parts = [p.lower() for p in clean_path.split("/")]
+    basename = parts[-1]
+    if basename in _FORBIDDEN_FIX_FILENAMES:
+        raise ValueError(f"Modification interdite du fichier système/test : '{clean_path}'.")
+    if basename.startswith("test_") or basename.endswith(
+        ("_test.py", ".test.js", ".spec.js", "test.java", "test.php", "_test.dart", "_test.rs")
+    ):
+        raise ValueError(f"Modification interdite d'un fichier de test : '{clean_path}'.")
+    if any(
+        seg in {"tests", "test"} or seg.startswith(("tests_", "test_"))
+        for seg in parts[:-1]
+    ):
+        raise ValueError(f"Modification interdite dans un dossier de tests : '{clean_path}'.")
+    return clean_path
 
 
 class FixProofAccessError(PermissionError):
@@ -86,17 +139,32 @@ def _load_original_files(sub: Submission, assignment: Assignment) -> dict[str, s
             if isinstance(parsed, list):
                 for item in parsed:
                     if isinstance(item, dict) and item.get("path"):
-                        files_map[str(item["path"])] = str(item.get("content") or "")
+                        norm_key = _normalize_snapshot_key(str(item["path"]))
+                        if norm_key:
+                            files_map[norm_key] = str(item.get("content") or "")
             elif isinstance(parsed, dict):
                 for k, v in parsed.items():
-                    files_map[str(k)] = str(v)
+                    norm_key = _normalize_snapshot_key(str(k))
+                    if norm_key:
+                        files_map[norm_key] = str(v)
         except json.JSONDecodeError:
             pass
     if not files_map and sub.source_code_snapshot:
-        target = assignment.challenge_target_file
+        target = (assignment.challenge_target_file or "").strip()
         if not target or target.lower() == "auto":
-            target = "stats.py"
-        files_map[target] = sub.source_code_snapshot
+            resolved_from_raw = ""
+            if sub.tests_raw_json:
+                try:
+                    raw_t = json.loads(sub.tests_raw_json)
+                    if isinstance(raw_t, dict) and raw_t.get("resolved_target_file"):
+                        resolved_from_raw = str(raw_t["resolved_target_file"]).strip()
+                except json.JSONDecodeError:
+                    pass
+            if resolved_from_raw and resolved_from_raw.lower() != "auto":
+                target = resolved_from_raw
+            else:
+                target = get_language_spec(assignment.language or "python").default_target_file
+        files_map[_normalize_snapshot_key(target)] = sub.source_code_snapshot
     return files_map
 
 
@@ -110,9 +178,10 @@ def _run_public_cases_on_dir(
     assignment: Assignment | None = None,
 ) -> tuple[int, int]:
     """Execute les tests publics (suite pytest validee, Docker, ou sonde Python bornee multi-fichiers)."""
-    # B29 : supporte aussi les TP avec suite pytest validee par l'enseignant
+    # B29 & A18 : supporte les TP Python avec suite pytest validee par l'enseignant
     if (
         assignment is not None
+        and normalize_language(assignment.language or "python") == "python"
         and (getattr(assignment, "tests_validation_status", "none") or "none").strip().lower() == "validated"
         and getattr(assignment, "generated_tests_code", None)
         and getattr(adapter, "runner", None) is not None
@@ -209,11 +278,13 @@ def prove_submission_fix(
     if len(patched_files) > 20:
         raise ValueError("Trop de fichiers dans le correctif (maximum 20).")
 
-    # Valide strictement TOUS les chemins contre path traversal + bornes de taille (B19)
+    tp_lang = normalize_language(assignment.language or "python")
+
+    # Valide strictement TOUS les chemins contre path traversal, hooks pytest/tests et bornes de taille (B19 & A15)
     safe_patches: dict[str, str] = {}
     total_patch_bytes = 0
     for raw_path, content in patched_files.items():
-        clean_path = normalize_safe_relpath(raw_path, require_py=False)
+        clean_path = _validate_fix_patch_path(raw_path, tp_lang)
         content_str = str(content)
         size = len(content_str.encode("utf-8"))
         if size > 200_000:
@@ -261,14 +332,14 @@ def prove_submission_fix(
             except json.JSONDecodeError:
                 pass
     if not target_file or target_file.lower() == "auto":
-        target_file = next(iter(safe_patches.keys()), next(iter(original_map.keys()), "stats.py"))
+        default_file = get_language_spec(tp_lang).default_target_file
+        target_file = next(iter(safe_patches.keys()), next(iter(original_map.keys()), default_file))
 
     target_image = (
         assignment.docker_image
         if (assignment.image_status == "ready" and assignment.docker_image)
         else None
     )
-    tp_lang = assignment.language or "python"
     adapter = get_language_adapter(docker_image=target_image, language=tp_lang)
 
     t0 = time.perf_counter()

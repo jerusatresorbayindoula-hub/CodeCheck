@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -109,6 +110,11 @@ def decode_access_token(token: str) -> dict[str, Any]:
     return payload
 
 
+_OAUTH_STATE_LOCK = threading.Lock()
+_CONSUMED_OAUTH_STATES: dict[str, int] = {}
+_MAX_CONSUMED_OAUTH_STATES = 2048
+
+
 # Jeton d'etat signe (anti-CSRF) pour le flux GitHub OAuth
 def create_oauth_state() -> str:
     nonce = secrets.token_urlsafe(16)
@@ -139,6 +145,29 @@ def verify_oauth_state(state: str, max_age_seconds: int = 600) -> bool:
         return False
     now = int(time.time())
     return 0 <= (now - ts) <= max_age_seconds
+
+
+def consume_oauth_state(state: str, max_age_seconds: int = 600) -> bool:
+    """Verifie puis consomme de maniere atomique un state OAuth (usage unique anti-rejeu — A50)."""
+    if not verify_oauth_state(state, max_age_seconds=max_age_seconds):
+        return False
+    now = int(time.time())
+    with _OAUTH_STATE_LOCK:
+        # Nettoie les entrees expirees
+        expired_keys = [k for k, exp in _CONSUMED_OAUTH_STATES.items() if exp <= now]
+        for k in expired_keys:
+            _CONSUMED_OAUTH_STATES.pop(k, None)
+        if state in _CONSUMED_OAUTH_STATES:
+            return False
+        if len(_CONSUMED_OAUTH_STATES) >= _MAX_CONSUMED_OAUTH_STATES:
+            # Eviction des plus anciens par expiration
+            oldest = sorted(_CONSUMED_OAUTH_STATES.items(), key=lambda kv: kv[1])[
+                : _MAX_CONSUMED_OAUTH_STATES // 4
+            ]
+            for k, _ in oldest:
+                _CONSUMED_OAUTH_STATES.pop(k, None)
+        _CONSUMED_OAUTH_STATES[state] = now + max_age_seconds
+    return True
 
 
 def get_optional_user(

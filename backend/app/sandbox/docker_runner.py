@@ -1,3 +1,4 @@
+import ast
 import json
 import logging
 import os
@@ -17,6 +18,144 @@ PYTEST_MARKER = "___CODECHECK_PYTEST_JSON___"
 PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
 MODULE_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]")
 SYNTAX_ERROR_RE = re.compile(r"SyntaxError:\s*(.+)")
+
+# A01 : wrapper Python interne qui lit le nonce depuis stdin (absent de /proc/*/cmdline et environ),
+# cree un dossier prive 0700 sous /tmp pour le rapport JSON, lance pytest en sous-processus nettoye
+# et renvoie le code de sortie + rapport encapsule uniquement depuis le parent de confiance.
+_PYTEST_WRAPPER_PUBLIC = (
+    "import json,os,shutil,subprocess,sys,tempfile;"
+    "m=sys.stdin.readline().strip() or os.environ.pop('CODECHECK_NONCE','');"
+    "os.environ.pop('CODECHECK_NONCE',None);"
+    "d=tempfile.mkdtemp(prefix='cc_rpt_',dir='/tmp');"
+    "os.chmod(d,0o700);"
+    "rf=os.path.join(d,'r.json');"
+    "env={k:v for k,v in os.environ.items() if k!='CODECHECK_NONCE'};"
+    "p=subprocess.run(['pytest','/tests','-q','--tb=short','--json-report','--json-report-file='+rf],"
+    "stdin=subprocess.DEVNULL,env=env);"
+    "raw=open(rf,encoding='utf-8').read() if os.path.exists(rf) else '{}';"
+    "shutil.rmtree(d,ignore_errors=True);"
+    "payload={'_cc_returncode':p.returncode,'_cc_raw':raw};"
+    "sys.stdout.write('\\n'+m+'\\n'+json.dumps(payload)+'\\n');"
+    "sys.stdout.flush()"
+)
+
+_PYTEST_WRAPPER_HIDDEN = (
+    "import json,os,shutil,subprocess,sys,tempfile;"
+    "m=sys.stdin.readline().strip() or os.environ.pop('CODECHECK_NONCE','');"
+    "os.environ.pop('CODECHECK_NONCE',None);"
+    "d=tempfile.mkdtemp(prefix='cc_rpt_',dir='/tmp');"
+    "os.chmod(d,0o700);"
+    "rf=os.path.join(d,'r.json');"
+    "env={k:v for k,v in os.environ.items() if k!='CODECHECK_NONCE'};"
+    "p=subprocess.run(['pytest','/tests','-q','--tb=no','--json-report','--json-report-file='+rf],"
+    "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env);"
+    "raw=open(rf,encoding='utf-8').read() if os.path.exists(rf) else '{}';"
+    "shutil.rmtree(d,ignore_errors=True);"
+    "payload={'_cc_returncode':p.returncode,'_cc_raw':raw};"
+    "sys.stdout.write('\\n'+m+'\\n'+json.dumps(payload)+'\\n');"
+    "sys.stdout.flush()"
+)
+
+
+def _collect_expected_test_names(tests_dir: Path) -> set[str]:
+    """Recense cote serveur les noms de fonctions `test_*` attendues dans `tests_dir` (A01)."""
+    expected: set[str] = set()
+    if not tests_dir or not tests_dir.exists() or not tests_dir.is_dir():
+        return expected
+    root = tests_dir.resolve()
+    for path in sorted(tests_dir.rglob("*.py")):
+        if path.is_symlink():
+            continue
+        lname = path.name.lower()
+        if not (lname.startswith("test_") or lname.endswith("_test.py")):
+            continue
+        try:
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(root):
+                continue
+            tree = ast.parse(resolved.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, SyntaxError):
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+                expected.add(node.name)
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test_"):
+                        expected.add(item.name)
+    return expected
+
+
+def _unwrap_pytest_payload(raw_json: str) -> tuple[dict, int | None, bool]:
+    """Desencapsule le payload produit par `_PYTEST_WRAPPER_*` (ou un rapport brut en test unitaire)."""
+    if not raw_json:
+        return {}, None, True
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return {}, None, True
+    if not isinstance(parsed, dict):
+        return {}, None, True
+
+    if "_cc_returncode" in parsed and "_cc_raw" in parsed:
+        raw_rc = parsed.get("_cc_returncode")
+        pytest_rc = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+        inner_raw = parsed.get("_cc_raw")
+        if not isinstance(inner_raw, str) or not inner_raw.strip():
+            return {}, pytest_rc, True
+        try:
+            inner = json.loads(inner_raw)
+        except json.JSONDecodeError:
+            return {}, pytest_rc, True
+        if not isinstance(inner, dict):
+            return {}, pytest_rc, True
+        return inner, pytest_rc, False
+
+    return parsed, None, False
+
+
+def _validate_pytest_integrity(
+    report: dict,
+    passed: int,
+    failed: int,
+    total: int,
+    pytest_rc: int | None,
+    expected_test_names: set[str],
+) -> bool:
+    """Verifie cote serveur la coherence du code retour pytest et des nodeids attendus (A01)."""
+    if passed < 0 or failed < 0 or total < 0:
+        return False
+
+    if pytest_rc is not None:
+        if pytest_rc not in (0, 1):
+            return False
+        if pytest_rc == 0 and (failed > 0 or passed == 0):
+            return False
+        if pytest_rc == 1 and failed == 0:
+            return False
+
+    if expected_test_names:
+        raw_tests = report.get("tests")
+        if not isinstance(raw_tests, list) or len(raw_tests) < len(expected_test_names):
+            return False
+        reported_names: set[str] = set()
+        actual_passed = 0
+        for item in raw_tests:
+            if not isinstance(item, dict):
+                return False
+            nodeid = str(item.get("nodeid") or "").strip()
+            test_base = nodeid.rsplit("::", 1)[-1].split("[", 1)[0].strip() if nodeid else ""
+            if not test_base or test_base not in expected_test_names:
+                return False
+            reported_names.add(test_base)
+            if str(item.get("outcome") or "").strip().lower() == "passed":
+                actual_passed += 1
+        if passed > actual_passed:
+            return False
+        if not expected_test_names.issubset(reported_names):
+            return False
+
+    return True
 
 
 _RELPATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -318,7 +457,7 @@ class DockerSandboxRunner:
             "64",
             "--read-only",
             "--tmpfs",
-            "/tmp:rw,nosuid,size=64m",
+            "/tmp:rw,nosuid,nodev,noexec,size=64m",
             "--cap-drop",
             "ALL",
             "--security-opt",
@@ -349,15 +488,23 @@ class DockerSandboxRunner:
         except Exception:
             logger.warning("Echec nettoyage conteneur %s", container_name)
 
-    def _run_docker(self, cmd: list[str], container_name: str, timeout: int | None = None) -> tuple[str, str, str | None]:
+    def _run_docker(
+        self,
+        cmd: list[str],
+        container_name: str,
+        timeout: int | None = None,
+        stdin_data: str | None = None,
+    ) -> tuple[str, str, str | None]:
         effective_timeout = timeout or self.timeout_seconds
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=effective_timeout,
-            )
+            run_kwargs: dict = {
+                "capture_output": True,
+                "text": True,
+                "timeout": effective_timeout,
+            }
+            if stdin_data is not None:
+                run_kwargs["input"] = stdin_data
+            proc = subprocess.run(cmd, **run_kwargs)
             return proc.stdout, proc.stderr, None
         except subprocess.TimeoutExpired:
             self._force_kill_container(container_name)
@@ -377,16 +524,14 @@ class DockerSandboxRunner:
     ) -> dict:
         """Execute les tests publics dans la sandbox et extrait le resume + erreurs + resultats individuels."""
         container_name = f"codecheck-pub-{uuid.uuid4().hex[:10]}"
-        report_file = f"/tmp/cc_pub_{uuid.uuid4().hex[:12]}.json"
-        # B06 : marqueur aleatoire par conteneur + rsplit(..., 1) pour empecher toute forge par print()
+        # A01 : marqueur aleatoire transmis par stdin (absent de /proc/*/cmdline et environ)
         nonce_marker = f"___CC_PYTEST_{uuid.uuid4().hex}___"
-        inner_cmd = (
-            f"pytest /tests -q --tb=short --json-report --json-report-file={report_file}; "
-            f"echo '{nonce_marker}'; "
-            f"cat {report_file} 2>/dev/null || echo '{{}}'"
+        expected_test_names = _collect_expected_test_names(tests_dir)
+        base_cmd = self._base_docker_cmd(container_name, repo_dir, tests_dir)
+        cmd = base_cmd[:-1] + ["-i", base_cmd[-1], "python", "-c", _PYTEST_WRAPPER_PUBLIC]
+        stdout, stderr, run_err = self._run_docker(
+            cmd, container_name, stdin_data=f"{nonce_marker}\n"
         )
-        cmd = self._base_docker_cmd(container_name, repo_dir, tests_dir) + ["sh", "-c", inner_cmd]
-        stdout, stderr, run_err = self._run_docker(cmd, container_name)
 
         if run_err:
             status = "timeout" if "Délai d'exécution dépassé" in run_err else "error"
@@ -414,18 +559,7 @@ class DockerSandboxRunner:
             }
 
         raw_json = stdout.rsplit(nonce_marker, 1)[1].strip()
-        report_invalid = not raw_json
-        report: dict = {}
-        if raw_json:
-            try:
-                parsed_report = json.loads(raw_json)
-            except json.JSONDecodeError:
-                report_invalid = True
-            else:
-                if isinstance(parsed_report, dict):
-                    report = parsed_report
-                else:
-                    report_invalid = True
+        report, pytest_rc, report_invalid = _unwrap_pytest_payload(raw_json)
 
         blocking = _detect_blocking_error(report, stderr)
         if blocking:
@@ -466,6 +600,19 @@ class DockerSandboxRunner:
                 "case_results": [],
             }
 
+        if not _validate_pytest_integrity(
+            report, passed, failed, total, pytest_rc, expected_test_names
+        ):
+            return {
+                "status": "error",
+                "passed": 0,
+                "failed": 0,
+                "total": 0,
+                "error": "Exécution pytest incohérente ou interrompue de manière anormale.",
+                "test_errors": [],
+                "case_results": [],
+            }
+
         return {
             "status": "ok",
             "passed": passed,
@@ -487,6 +634,7 @@ class DockerSandboxRunner:
         SECURITE : renvoie UNIQUEMENT {status, passed, total} (jamais les logs ou assertions pytest !).
         """
         safe_rel = _safe_filename(target_file)
+        expected_test_names = _collect_expected_test_names(hidden_tests_dir)
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_challenge_"))
         try:
             materialize_workspace_files(
@@ -496,15 +644,12 @@ class DockerSandboxRunner:
                 override_content=modified_code,
             )
             container_name = f"codecheck-chal-{uuid.uuid4().hex[:10]}"
-            report_file = f"/tmp/cc_chal_{uuid.uuid4().hex[:12]}.json"
             nonce_marker = f"___CC_CHAL_{uuid.uuid4().hex}___"
-            inner_cmd = (
-                f"pytest /tests -q --tb=no --json-report --json-report-file={report_file} >/dev/null 2>&1; "
-                f"echo '{nonce_marker}'; "
-                f"cat {report_file} 2>/dev/null || echo '{{}}'"
+            base_cmd = self._base_docker_cmd(container_name, tmp_dir, hidden_tests_dir)
+            cmd = base_cmd[:-1] + ["-i", base_cmd[-1], "python", "-c", _PYTEST_WRAPPER_HIDDEN]
+            stdout, _stderr, run_err = self._run_docker(
+                cmd, container_name, stdin_data=f"{nonce_marker}\n"
             )
-            cmd = self._base_docker_cmd(container_name, tmp_dir, hidden_tests_dir) + ["sh", "-c", inner_cmd]
-            stdout, _stderr, run_err = self._run_docker(cmd, container_name)
 
             if run_err:
                 return {"status": "timeout" if "Délai" in run_err else "error", "passed": 0, "total": 0}
@@ -513,23 +658,25 @@ class DockerSandboxRunner:
                 return {"status": "error", "passed": 0, "total": 0}
 
             raw_json = stdout.rsplit(nonce_marker, 1)[1].strip()
-            if not raw_json:
-                return {"status": "error", "passed": 0, "total": 0}
-            try:
-                report = json.loads(raw_json)
-            except json.JSONDecodeError:
+            report, pytest_rc, report_invalid = _unwrap_pytest_payload(raw_json)
+            if report_invalid:
                 return {"status": "error", "passed": 0, "total": 0}
 
-            if not isinstance(report, dict):
-                return {"status": "error", "passed": 0, "total": 0}
             summary = report.get("summary")
             if not isinstance(summary, dict) or not summary:
                 return {"status": "error", "passed": 0, "total": 0}
             try:
                 passed = int(summary.get("passed", 0))
-                total = int(summary.get("total", passed + int(summary.get("failed", 0))))
+                failed = int(summary.get("failed", 0)) + int(summary.get("error", 0))
+                total = int(summary.get("total", passed + failed))
             except (TypeError, ValueError):
                 return {"status": "error", "passed": 0, "total": 0}
+
+            if not _validate_pytest_integrity(
+                report, passed, failed, total, pytest_rc, expected_test_names
+            ):
+                return {"status": "error", "passed": 0, "total": 0}
+
             # Retour strictement limite : aucune fuite des tests caches
             return {"status": "ok", "passed": passed, "total": total}
         finally:
@@ -573,7 +720,7 @@ class DockerSandboxRunner:
                 "evidence": f"{func_name}({args_display}) -> SandboxError",
             }
 
-        raw_tail = stdout.split(nonce_marker, 1)[1].strip()
+        raw_tail = stdout.rsplit(nonce_marker, 1)[1].strip()
         raw_lines = raw_tail.splitlines()
         if not raw_lines:
             return {

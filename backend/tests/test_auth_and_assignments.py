@@ -121,8 +121,9 @@ def test_github_oauth_callback_and_student_role(monkeypatch):
         assert login_resp.status_code == 302
         assert "github.com/login/oauth/authorize" in login_resp.headers["location"]
 
-        # 2. Callback GitHub simule (echange code -> token -> profil GitHub -> JWT)
-        state = create_oauth_state()
+        # 2. Callback GitHub simule (state lie au cookie HttpOnly cc_oauth_state — A50)
+        login_loc = urllib.parse.urlparse(login_resp.headers["location"])
+        state = urllib.parse.parse_qs(login_loc.query)["state"][0]
         mock_token_resp = MagicMock()
         mock_token_resp.json.return_value = {"access_token": "gho_fake_token_123"}
 
@@ -144,6 +145,13 @@ def test_github_oauth_callback_and_student_role(monkeypatch):
             )
 
         assert cb_resp.status_code == 302
+
+        # A50 : rejouer le meme state ou appeler le callback sans cookie doit etre bloque (400)
+        replay_resp = client.get(
+            f"/api/auth/github/callback?code=fake_code&state={state}",
+            follow_redirects=False,
+        )
+        assert replay_resp.status_code == 400
         location = cb_resp.headers["location"]
         parsed = urllib.parse.urlparse(location)
         # B37 : le JWT OAuth est passe via le fragment #token= (jamais dans la query string)

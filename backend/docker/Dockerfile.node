@@ -5,7 +5,8 @@ FROM node:20-alpine
 RUN mkdir -p /opt/codecheck \
     && cd /opt/codecheck \
     && npm init -y >/dev/null 2>&1 \
-    && npm install --no-audit --no-fund acorn@8.14.0 >/dev/null 2>&1
+    && npm install --no-audit --no-fund acorn@8.14.0 >/dev/null 2>&1 \
+    && ln -sfn /opt/codecheck/node_modules /node_modules
 
 ENV NODE_PATH=/opt/codecheck/node_modules
 
