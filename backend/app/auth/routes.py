@@ -201,6 +201,11 @@ def _is_github_oauth_configured() -> bool:
 @router.get("/github/status")
 def github_oauth_status():
     configured = _is_github_oauth_configured()
+    login_url = "/api/auth/github/login"
+    if configured and config.GITHUB_REDIRECT_URI:
+        parsed_cb = urllib.parse.urlparse(config.GITHUB_REDIRECT_URI)
+        if parsed_cb.scheme and parsed_cb.netloc:
+            login_url = f"{parsed_cb.scheme}://{parsed_cb.netloc}/api/auth/github/login"
     return {
         "configured": configured,
         "demo_auth_enabled": (
@@ -208,7 +213,7 @@ def github_oauth_status():
             and config.is_demo_environment()
             and not configured
         ),
-        "login_url": "/api/auth/github/login",
+        "login_url": login_url,
     }
 
 
