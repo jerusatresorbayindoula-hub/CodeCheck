@@ -1,6 +1,7 @@
 import hmac
 import logging
 import re
+import ssl
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -29,6 +30,8 @@ from app.db.models import ClassRoom, RevokedToken, User
 
 logger = logging.getLogger("codecheck.auth")
 router = APIRouter(prefix="/api/auth", tags=["Authentification"])
+# Utilise le magasin de certificats systeme (Windows/macOS/Linux) avec verification TLS stricte
+_SYSTEM_SSL_CONTEXT = ssl.create_default_context()
 
 
 class TeacherRegisterRequest(BaseModel):
@@ -276,7 +279,8 @@ def github_callback(
                 "code": code,
                 "redirect_uri": config.GITHUB_REDIRECT_URI,
             },
-            timeout=10.0,
+            verify=_SYSTEM_SSL_CONTEXT,
+            timeout=15.0,
         )
         token_data = token_resp.json()
         access_token = token_data.get("access_token")
@@ -289,7 +293,8 @@ def github_callback(
                 "Authorization": f"Bearer {access_token}",
                 "Accept": "application/vnd.github+json",
             },
-            timeout=10.0,
+            verify=_SYSTEM_SSL_CONTEXT,
+            timeout=15.0,
         )
         if user_resp.status_code != 200:
             raise HTTPException(status_code=400, detail="Impossible de lire le profil GitHub.")
@@ -375,7 +380,8 @@ def github_demo_login(request: Request, payload: GithubDemoLoginRequest, db: Ses
         gh_resp = httpx.get(
             f"https://api.github.com/users/{login_clean}",
             headers={"Accept": "application/vnd.github+json"},
-            timeout=6.0,
+            verify=_SYSTEM_SSL_CONTEXT,
+            timeout=10.0,
         )
     except Exception as exc:
         logger.warning("Verification GitHub impossible pour %s : %s", login_clean, exc)
