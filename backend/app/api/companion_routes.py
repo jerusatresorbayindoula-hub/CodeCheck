@@ -29,7 +29,8 @@ from app.auth.security import require_user
 from app.config import FRONTEND_ORIGIN
 from app.db.database import get_db
 from app.db.models import Assignment, Submission, User
-from app.orchestrator import get_llm_client, process_submission_pipeline
+from app.jobs.submission_queue import enqueue_submission
+from app.orchestrator import get_llm_client
 from app.reports.builder import (
     extract_requirements_coverage,
     extract_test_errors,
@@ -43,6 +44,7 @@ from app.sandbox.upload_handler import (
     collect_safe_uploaded_files,
 )
 from app.services.anomaly_grouping import group_test_anomalies
+from app.services.submission_service import create_submission_record
 from app.services.typing_proof import (
     create_companion_session,
     verify_and_summarize_typing_proof,
@@ -120,17 +122,6 @@ def submit_from_vscode(
             status_code=403,
             detail="Vous ne pouvez soumettre ou tester que sur vos propres TP.",
         )
-    if assignment.image_status == "building":
-        raise HTTPException(
-            status_code=409,
-            detail="L'environnement Docker de ce TP est encore en cours de construction.",
-        )
-    if assignment.image_status == "failed":
-        raise HTTPException(
-            status_code=409,
-            detail="La construction de l'environnement Docker de ce TP a échoué.",
-        )
-
     effective_name = (payload.student_name or current_user.full_name or "").strip()[:120]
     if not effective_name:
         raise HTTPException(status_code=400, detail="Le nom de l'étudiant est requis.")
@@ -165,14 +156,14 @@ def submit_from_vscode(
         submission_id=sub_id,
     )
 
-    submission = Submission(
-        id=sub_id,
-        assignment_id=assignment.id,
-        student_id=current_user.id if current_user.role == "student" else None,
-        student_name=effective_name,
+    submission = create_submission_record(
+        db,
+        assignment=assignment,
         repo_url="upload://vscode-companion",
-        status="queued",
+        student_name=effective_name,
+        current_user=current_user,
         files_snapshot_json=json.dumps(captured_files, ensure_ascii=False),
+        submission_id=sub_id,
     )
 
     if verified_proof is not None:
@@ -192,10 +183,8 @@ def submit_from_vscode(
             ),
         )
 
-    db.add(submission)
     db.commit()
-
-    background_tasks.add_task(process_submission_pipeline, sub_id)
+    enqueue_submission(submission.id, background_tasks)
 
     web_base = FRONTEND_ORIGIN.rstrip("/")
     return {

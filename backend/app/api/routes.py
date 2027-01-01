@@ -64,7 +64,8 @@ from app.config import (
 )
 from app.db.database import get_db
 from app.db.models import Answer, Assignment, ClassRoom, Question, Report, Submission, User
-from app.orchestrator import get_language_adapter, get_llm_client, process_submission_pipeline
+from app.jobs.submission_queue import enqueue_submission
+from app.orchestrator import get_language_adapter, get_llm_client
 from app.reports.builder import (
     extract_requirements_coverage,
     extract_test_errors,
@@ -78,6 +79,8 @@ from app.sandbox.image_builder import (
     make_tp_image_tag,
     validate_dependencies,
 )
+from app.services.submission_service import create_submission_record
+from app.services.json_validation import parse_json_list
 
 router = APIRouter(prefix="/api", tags=["CodeCheck"])
 logger = logging.getLogger("codecheck.routes")
@@ -90,13 +93,7 @@ def _slugify_tp_id(title: str) -> str:
 
 
 def _parse_json_list(raw: str | None) -> list:
-    if not raw:
-        return []
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, list) else []
-    except json.JSONDecodeError:
-        return []
+    return parse_json_list(raw)
 
 
 def _serialize_assignment(a: Assignment, *, include_build_log: bool = False) -> AssignmentOut:
@@ -450,35 +447,15 @@ def create_submission(
             detail="Vous ne pouvez soumettre ou tester que sur vos propres TP.",
         )
 
-    if assignment.image_status == "building":
-        raise HTTPException(
-            status_code=409,
-            detail="L'environnement Docker de ce TP est encore en cours de construction. Réessayez dans quelques instants.",
-        )
-    if assignment.image_status == "failed":
-        raise HTTPException(
-            status_code=409,
-            detail="La construction de l'environnement Docker de ce TP a échoué. Contactez votre enseignant.",
-        )
-
-    student_name = payload.student_name.strip() or current_user.full_name
-    if not student_name:
-        raise HTTPException(status_code=400, detail="Le nom de l'étudiant est requis.")
-
-    sub_id = str(uuid.uuid4())
-    submission = Submission(
-        id=sub_id,
-        assignment_id=payload.assignment_id,
-        student_id=current_user.id if current_user.role == "student" else None,
-        student_name=student_name,
+    submission = create_submission_record(
+        db,
+        assignment=assignment,
         repo_url=str(payload.repo_url),
-        status="queued",
+        student_name=payload.student_name,
+        current_user=current_user,
     )
-    db.add(submission)
-    db.commit()
-
-    background_tasks.add_task(process_submission_pipeline, sub_id)
-    return SubmissionCreated(submission_id=sub_id, status="queued")
+    enqueue_submission(submission.id, background_tasks)
+    return SubmissionCreated(submission_id=submission.id, status="queued")
 
 
 # Upload securise d'un dossier local (webkitdirectory) ou archive .zip pour un TP
@@ -546,23 +523,18 @@ async def create_submission_upload(
     except UploadSecurityError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    sub_id = str(uuid.uuid4())
     archive_label = (files[0].filename or "dossier") if files else "dossier"
     safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", archive_label)[:80]
-    submission = Submission(
-        id=sub_id,
-        assignment_id=assignment_id,
-        student_id=current_user.id if current_user.role == "student" else None,
-        student_name=effective_name,
+    submission = create_submission_record(
+        db,
+        assignment=assignment,
         repo_url=f"upload://{safe_label}",
+        student_name=effective_name,
+        current_user=current_user,
         files_snapshot_json=json.dumps(captured_files, ensure_ascii=False),
-        status="queued",
     )
-    db.add(submission)
-    db.commit()
-
-    background_tasks.add_task(process_submission_pipeline, sub_id)
-    return SubmissionCreated(submission_id=sub_id, status="queued")
+    enqueue_submission(submission.id, background_tasks)
+    return SubmissionCreated(submission_id=submission.id, status="queued")
 
 
 # Vue protegee : liste les soumissions (strictement authentifiee — isolation par enseignant ou etudiant)

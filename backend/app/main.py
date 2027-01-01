@@ -1,10 +1,13 @@
 import json
-import logging
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
@@ -18,6 +21,7 @@ from app.api.routes import router as api_router
 from app.api.system_routes import router as system_router
 from app.api.trace_routes import router as trace_router
 from app.auth.routes import router as auth_router
+from app.auth.rate_limit import limiter
 from app.auth.security import hash_password
 from app.config import (
     ALLOW_DEMO_AUTH,
@@ -26,14 +30,18 @@ from app.config import (
     FRONTEND_ORIGIN,
     JWT_SECRET,
     TEACHER_INVITE_CODE,
+    validate_production_config,
 )
 from app.db.database import SessionLocal, engine
-from app.db.models import Assignment, Base, ClassRoom, User
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+from app.db.models import Assignment, ClassRoom, User
+from app.observability import (
+    CorrelationIdMiddleware,
+    MetricsMiddleware,
+    configure_logging,
 )
+
+configure_logging()
+import logging
 logger = logging.getLogger("codecheck")
 
 DEMO_TEACHER_EMAIL = "prof@isi.sn"
@@ -232,11 +240,27 @@ def _ensure_schema_columns() -> None:
                     conn.execute(text("ALTER TABLE answers MODIFY COLUMN given_answer TEXT NOT NULL"))
 
 
+def _run_alembic_migrations() -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    from app.config import DATABASE_URL
+
+    cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
+    tables = set(inspect(engine).get_table_names())
+    if tables and "alembic_version" not in tables:
+        _ensure_schema_columns()
+        command.stamp(cfg, "head")
+    else:
+        command.upgrade(cfg, "head")
+
+
 # Initialise les tables MySQL et les donnees de depart au lancement du serveur
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    _ensure_schema_columns()
+    validate_production_config()
+    _run_alembic_migrations()
     seed_default_assignments()
     if JWT_SECRET == "codecheck-dev-secret-change-me-2026":
         logger.warning(
@@ -264,6 +288,13 @@ app = FastAPI(
     description="API backend du projet CodeCheck — Hackathon ISI Génie Logiciel.",
     lifespan=lifespan,
 )
+
+app.add_middleware(CorrelationIdMiddleware)
+app.add_middleware(MetricsMiddleware)
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(SlowAPIMiddleware)
 
 # Autorise le frontend React (localhost:5173) a appeler l'API
 allowed_origins = list(

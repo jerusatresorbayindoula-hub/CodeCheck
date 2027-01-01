@@ -3,6 +3,7 @@ import logging
 import re
 import urllib.parse
 import uuid
+from datetime import datetime, timezone
 
 import httpx
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request
@@ -17,12 +18,14 @@ from app.auth.security import (
     consume_oauth_state,
     create_access_token,
     create_oauth_state,
+    decode_access_token,
     hash_password,
     require_user,
     verify_password,
 )
+from app.auth.rate_limit import limiter
 from app.db.database import get_db
-from app.db.models import ClassRoom, User
+from app.db.models import ClassRoom, RevokedToken, User
 
 logger = logging.getLogger("codecheck.auth")
 router = APIRouter(prefix="/api/auth", tags=["Authentification"])
@@ -83,7 +86,8 @@ def _serialize_user(user: User) -> UserPublic:
 
 # Inscription enseignant protegee par code d'invitation (empeche un etudiant de se creer un compte prof)
 @router.post("/register", response_model=AuthTokenResponse)
-def register_teacher(payload: TeacherRegisterRequest, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+def register_teacher(request: Request, payload: TeacherRegisterRequest, db: Session = Depends(get_db)):
     expected_code = (config.TEACHER_INVITE_CODE or "").strip()
     if not expected_code or not hmac.compare_digest(payload.invite_code.strip(), expected_code):
         raise HTTPException(
@@ -138,7 +142,8 @@ def register_teacher(payload: TeacherRegisterRequest, db: Session = Depends(get_
 # Connexion enseignant (email + mot de passe ; alias /teacher/login conserve pour compatibilite PR #7)
 @router.post("/login", response_model=AuthTokenResponse)
 @router.post("/teacher/login", response_model=AuthTokenResponse)
-def login_teacher(payload: TeacherLoginRequest, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+def login_teacher(request: Request, payload: TeacherLoginRequest, db: Session = Depends(get_db)):
     email_norm = payload.email.strip().lower()
     user = db.scalar(select(User).where(User.email == email_norm, User.role == "teacher"))
     if not user or not verify_password(payload.password, user.password_hash):
@@ -152,6 +157,30 @@ def login_teacher(payload: TeacherLoginRequest, db: Session = Depends(get_db)):
 @router.get("/me", response_model=UserPublic)
 def get_me(user: User = Depends(require_user)):
     return _serialize_user(user)
+
+
+@router.post("/logout")
+@limiter.limit("10/minute")
+def logout(
+    request: Request,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    authorization = request.headers.get("authorization", "")
+    parts = authorization.strip().split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Authentification requise.")
+    try:
+        payload = decode_access_token(parts[1])
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    jti = str(payload.get("jti") or "")
+    if not jti:
+        return {"status": "ok"}
+    expires_at = datetime.fromtimestamp(int(payload.get("exp", 0)), tz=timezone.utc)
+    db.add(RevokedToken(jti=jti, expires_at=expires_at))
+    db.commit()
+    return {"status": "ok"}
 
 
 _GITHUB_LOGIN_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?$")
@@ -171,7 +200,11 @@ def github_oauth_status():
     configured = _is_github_oauth_configured()
     return {
         "configured": configured,
-        "demo_auth_enabled": config.ALLOW_DEMO_AUTH and not configured,
+        "demo_auth_enabled": (
+            config.ALLOW_DEMO_AUTH
+            and config.is_demo_environment()
+            and not configured
+        ),
         "login_url": "/api/auth/github/login",
     }
 
@@ -315,7 +348,8 @@ def github_callback(
 # Connexion etudiant de demonstration (uniquement si OAuth non configure ET ALLOW_DEMO_AUTH=true)
 # Verifie obligatoirement l'existence reelle du compte sur l'API publique GitHub !
 @router.post("/github/demo", response_model=AuthTokenResponse)
-def github_demo_login(payload: GithubDemoLoginRequest, db: Session = Depends(get_db)):
+@limiter.limit("5/minute")
+def github_demo_login(request: Request, payload: GithubDemoLoginRequest, db: Session = Depends(get_db)):
     if _is_github_oauth_configured():
         raise HTTPException(
             status_code=403,
@@ -323,6 +357,11 @@ def github_demo_login(payload: GithubDemoLoginRequest, db: Session = Depends(get
         )
     if not config.ALLOW_DEMO_AUTH:
         raise HTTPException(status_code=403, detail="Connexion de démonstration désactivée.")
+    if not config.is_demo_environment():
+        raise HTTPException(
+            status_code=403,
+            detail="Connexion de démonstration réservée aux environnements de développement/demo.",
+        )
 
     login_clean = payload.github_login.strip().lstrip("@")
     if not _GITHUB_LOGIN_RE.match(login_clean):

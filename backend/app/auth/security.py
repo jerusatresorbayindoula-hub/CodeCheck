@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app import config
 from app.db.database import get_db
-from app.db.models import User
+from app.db.models import RevokedToken, User
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -78,6 +78,7 @@ def create_access_token(
     }
     if extra:
         payload.update(extra)
+    payload["jti"] = secrets.token_urlsafe(16)
 
     h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
     p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -186,6 +187,9 @@ def get_optional_user(
     user = db.get(User, payload.get("sub"))
     if not user:
         raise HTTPException(status_code=401, detail="Utilisateur introuvable ou session expirée.")
+    jti = payload.get("jti")
+    if jti and db.get(RevokedToken, str(jti)):
+        raise HTTPException(status_code=401, detail="Session révoquée.")
     return user
 
 

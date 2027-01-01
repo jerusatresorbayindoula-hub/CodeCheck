@@ -1,6 +1,7 @@
 import os
 import tempfile
 import urllib.parse
+import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -13,6 +14,28 @@ from fastapi.testclient import TestClient  # noqa: E402
 from app import config  # noqa: E402
 from app.auth.security import create_oauth_state  # noqa: E402
 from app.main import DEMO_TEACHER_EMAIL, DEMO_TEACHER_PASSWORD, app  # noqa: E402
+
+
+def _make_student_headers(full_name: str) -> dict[str, str]:
+    from app.auth.security import create_access_token
+    from app.db.database import SessionLocal
+    from app.db.models import User
+
+    uid = str(uuid.uuid4())
+    login = f"gh-{uid[:8]}"
+    with SessionLocal() as db:
+        db.add(
+            User(
+                id=uid,
+                role="student",
+                full_name=full_name,
+                github_id=f"id-{uid[:10]}",
+                github_login=login,
+            )
+        )
+        db.commit()
+    token = create_access_token(uid, "student", {"github_login": login})
+    return {"Authorization": f"Bearer {token}"}
 
 
 def test_teacher_login_and_isolation_and_assignment_creation():
@@ -69,10 +92,8 @@ def test_teacher_login_and_isolation_and_assignment_creation():
         assert tp_res.json()["id"] == "tp2-m1"
 
         # 5. Soumission sur tp1 (Prof 1) et tp2-m1 (Prof 2) par des etudiants connectes
-        from tests.conftest import make_student_headers
-
-        headers_s1 = make_student_headers("Fatou L3")
-        headers_s2 = make_student_headers("Ibrahima M1")
+        headers_s1 = _make_student_headers("Fatou L3")
+        headers_s2 = _make_student_headers("Ibrahima M1")
         s1 = client.post(
             "/api/submissions",
             headers=headers_s1,
@@ -214,3 +235,33 @@ def test_github_demo_verifies_account_exists_on_github(monkeypatch):
         assert res_ok.status_code == 200
         assert res_ok.json()["user"]["github_login"] == "papi343"
         assert res_ok.json()["user"]["full_name"] == "Yaya Dabo"
+
+
+def test_logout_revokes_current_jwt():
+    headers = _make_student_headers("JWT Revocation")
+    with TestClient(app) as client:
+        assert client.get("/api/auth/me", headers=headers).status_code == 200
+        assert client.post("/api/auth/logout", headers=headers).status_code == 200
+        assert client.get("/api/auth/me", headers=headers).status_code == 401
+
+
+def test_login_rate_limit_returns_429_after_five_attempts():
+    from app.auth.rate_limit import limiter
+
+    limiter.enabled = True
+    limiter.reset()
+    try:
+        with TestClient(app) as client:
+            for _ in range(5):
+                response = client.post(
+                    "/api/auth/login",
+                    json={"email": "unknown@example.com", "password": "wrong"},
+                )
+                assert response.status_code == 401
+            assert client.post(
+                "/api/auth/login",
+                json={"email": "unknown@example.com", "password": "wrong"},
+            ).status_code == 429
+    finally:
+        limiter.reset()
+        limiter.enabled = False
