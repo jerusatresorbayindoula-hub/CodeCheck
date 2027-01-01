@@ -233,6 +233,10 @@ function renderCodeBlock(
       }}
     >
       <div
+        onCopy={(e) => e.preventDefault()}
+        onCut={(e) => e.preventDefault()}
+        onContextMenu={(e) => e.preventDefault()}
+        onDragStart={(e) => e.preventDefault()}
         style={{
           display: "flex",
           justifyContent: "space-between",
@@ -242,6 +246,8 @@ function renderCodeBlock(
           color: "#cbd5e1",
           fontSize: "12px",
           fontFamily: 'Consolas, "Courier New", monospace',
+          userSelect: "none",
+          WebkitUserSelect: "none",
         }}
       >
         <span>{labelExtrait} — {file}</span>
@@ -251,6 +257,10 @@ function renderCodeBlock(
       </div>
 
       <pre
+        onCopy={(e) => e.preventDefault()}
+        onCut={(e) => e.preventDefault()}
+        onContextMenu={(e) => e.preventDefault()}
+        onDragStart={(e) => e.preventDefault()}
         style={{
           margin: 0,
           padding: "14px 16px",
@@ -259,6 +269,8 @@ function renderCodeBlock(
           fontFamily: 'Consolas, "Courier New", monospace',
           fontSize: "14px",
           lineHeight: 1.75,
+          userSelect: "none",
+          WebkitUserSelect: "none",
         }}
       >
         {snippet.split("\n").map((line, lineIdx) => {
@@ -808,7 +820,18 @@ function QuestionsPage() {
                   t("ligne")
                 )}
 
-                <h2>{pendingExamQ.question}</h2>
+                <h2
+                  onCopy={(e) => e.preventDefault()}
+                  onCut={(e) => e.preventDefault()}
+                  onContextMenu={(e) => e.preventDefault()}
+                  onDragStart={(e) => e.preventDefault()}
+                  style={{
+                    userSelect: "none",
+                    WebkitUserSelect: "none",
+                  }}
+                >
+                  {pendingExamQ.question}
+                </h2>
 
                 {pendingExamQ.free_text ||
                 pendingExamQ.choices.length === 0 ? (
@@ -832,11 +855,17 @@ function QuestionsPage() {
                   <div
                     role="radiogroup"
                     aria-label={t("choixReponse")}
+                    onCopy={(e) => e.preventDefault()}
+                    onCut={(e) => e.preventDefault()}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onDragStart={(e) => e.preventDefault()}
                     style={{
                       display: "flex",
                       flexDirection: "column",
                       gap: "12px",
                       marginBottom: "14px",
+                      userSelect: "none",
+                      WebkitUserSelect: "none",
                     }}
                   >
                     {pendingExamQ.choices.map((choice, idx) => {
@@ -1028,16 +1057,33 @@ function QuestionsPage() {
                 t("ligne")
               )}
 
-              <h2>{questionActuelle.text}</h2>
+              <h2
+                onCopy={(e) => e.preventDefault()}
+                onCut={(e) => e.preventDefault()}
+                onContextMenu={(e) => e.preventDefault()}
+                onDragStart={(e) => e.preventDefault()}
+                style={{
+                  userSelect: "none",
+                  WebkitUserSelect: "none",
+                }}
+              >
+                {questionActuelle.text}
+              </h2>
 
               <div
                 role="radiogroup"
                 aria-label={t("choixReponse")}
+                onCopy={(e) => e.preventDefault()}
+                onCut={(e) => e.preventDefault()}
+                onContextMenu={(e) => e.preventDefault()}
+                onDragStart={(e) => e.preventDefault()}
                 style={{
                   display: "flex",
                   flexDirection: "column",
                   gap: "12px",
                   marginBottom: "16px",
+                  userSelect: "none",
+                  WebkitUserSelect: "none",
                 }}
               >
                 {questionActuelle.choices.map((choice, idx) => {
