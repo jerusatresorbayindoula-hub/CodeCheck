@@ -124,6 +124,20 @@ class ASTQuestionAgent:
         fn_names = ", ".join(f["name"] for f in functions[:4])
         py_files_count = len(sources_by_file)
         actually_used_llm = bool(getattr(self.llm, "is_remote_llm", False))
+        if not questions:
+            trace = AgentStepTrace(
+                agent=self.name,
+                role=self.role,
+                action="analyze_and_generate_qlc",
+                status="error",
+                duration_ms=duration_ms,
+                summary=(
+                    f"{len(functions)} fonction(s) analysée(s) sur {py_files_count} fichier(s) Python ({fn_names}), "
+                    "mais aucune question QLC n'a pu être prouvée (erreur technique sandbox ou timeout)."
+                ),
+                uses_llm=False,
+            )
+            return [], trace
         trace = AgentStepTrace(
             agent=self.name,
             role=self.role,

@@ -32,8 +32,12 @@ from app.agents.security_audit_agent import SecurityAuditAgent
 from app.config import is_host_probe_allowed
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
-from app.sandbox.case_evaluator import values_match
-from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
+from app.sandbox.case_evaluator import classify_probe_error, values_match
+from app.sandbox.docker_runner import (
+    _parse_probe_payload,
+    materialize_workspace_files,
+    normalize_safe_relpath,
+)
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
 _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
@@ -64,8 +68,7 @@ _NON_VERIFIABLE_HINTS = (
 
 # Ex: moyenne([10, 14]) == 12  ou  calculer_ttc(100, 0.2) -> 120.0  ou  f(1) == 2 et f(5) == 10
 _INLINE_SPEC_CALL_RE = re.compile(
-    r"([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]{0,160})\)\s*(?:==|->|=>|doit retourner|retourne|renvoie|vaut|=)\s*"
-    r"(\[[^\]\n]*\]|\{[^\}\n]*\}|\([^)\n]*\)|'[^'\n]*'|\"[^\"\n]*\"|-?\d+(?:\.\d+)?|\b(?:True|False|None|ValueError|TypeError|ZeroDivisionError|KeyError|IndexError|RuntimeError)\b)",
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*\(([^()]{0,160})\)\s*(?:==|->|=>|doit retourner|retourne|renvoie|vaut|=)\s*(.+?)(?=\s+(?:et|and)\s+[A-Za-z_][A-Za-z0-9_]*\s*\(|[\n;,]|$)",
     re.IGNORECASE,
 )
 
@@ -249,6 +252,7 @@ def _try_llm_cases_for_specs(
         raw = llm.chat(
             message=prompt,
             history=[],
+            tp_context={},
             language="fr",
         )
         m = re.search(r"\{.*\}", raw, re.DOTALL)
@@ -386,32 +390,46 @@ class SpecAuditAgent:
         if not target_path.exists() or not _PROBE_SCRIPT.exists():
             return self.adapter.call_function(tmp_dir, rel_file, func_name, args)
         try:
-            marker = f"___CC_SPEC_PROBE_{secrets.token_hex(12)}___"
             env = os.environ.copy()
-            env["CODECHECK_PROBE_MARKER"] = marker
+            env.pop("PYTHONPATH", None)
             proc = subprocess.run(
-                [sys.executable, str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
+                [sys.executable, "-I", str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
                 cwd=str(tmp_dir),
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5,
             )
+            if proc.returncode != 0:
+                return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
             out = proc.stdout or ""
-            if marker in out:
-                lines = out.rsplit(marker, 1)[1].strip().splitlines()
-                if lines:
-                    return json.loads(lines[0])
+            if out.count(_PROBE_MARKER) != 1:
+                return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+            pre, post = out.split(_PROBE_MARKER, 1)
+            if pre.strip():
+                return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+            parsed = _parse_probe_payload(post)
+            if parsed is None:
+                return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+            return parsed
+        except subprocess.TimeoutExpired:
             return {
                 "ok": False,
                 "value": None,
-                "exception": "ExecutionError",
-                "error": (proc.stderr or out).strip()[:200] or "Erreur d'exécution",
+                "exception": "TimeoutError",
+                "error_kind": "timeout",
+                "error": "Délai dépassé (5s)",
             }
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "value": None, "exception": "TimeoutError", "error": "Délai dépassé (5s)"}
-        except Exception as exc:
-            return {"ok": False, "value": None, "exception": type(exc).__name__, "error": str(exc)}
+        except Exception:
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "SandboxError",
+                "error_kind": "infra",
+                "error": "Erreur d'exécution sandbox",
+            }
 
     def audit_project(
         self,
@@ -476,17 +494,41 @@ class SpecAuditAgent:
                     continue
 
                 passed_req = 0
+                infra_req = 0
+                failed_req = 0
                 execs_req: list[dict] = []
                 for case in cases:
                     probe = self._run_case_probe(
                         tmp_dir, case["file"], case["function"], case["args"]
                     )
+                    err_kind = classify_probe_error(probe)
                     exp_exc = case.get("expected_exception")
+
+                    if err_kind in {"infra", "timeout"}:
+                        infra_req += 1
+                        exec_item = {
+                            "requirement_id": req_id,
+                            "file": case["file"],
+                            "function": case["function"],
+                            "args": case["args"],
+                            "description": case.get("description", ""),
+                            "expected": exp_exc if exp_exc else repr(case.get("expected")),
+                            "actual": str(probe.get("exception") or "SandboxError"),
+                            "passed": False,
+                            "infra_error": True,
+                            "error_kind": err_kind,
+                            "diagnosis_fr": (
+                                "Exécution interrompue (timeout sandbox)."
+                                if err_kind == "timeout"
+                                else f"Exécution impossible (erreur technique sandbox : {probe.get('exception') or 'SandboxError'})."
+                            ),
+                        }
+                        execs_req.append(exec_item)
+                        continue
+
                     if exp_exc:
-                        passed = values_match(probe, exp_exc, is_exception=True) or (
-                            (not probe.get("ok"))
-                            and (exp_exc in str(probe.get("error") or probe.get("exception") or ""))
-                        )
+                        # Respecte strictement le fail-closed de values_match (aucun contournement par sous-chaine)
+                        passed = values_match(probe, exp_exc, is_exception=True)
                     else:
                         passed = values_match(probe, case.get("expected"), is_exception=False)
 
@@ -511,6 +553,7 @@ class SpecAuditAgent:
                     if passed:
                         passed_req += 1
                     else:
+                        failed_req += 1
                         group_key = f"{case['file']}::{case['function']}"
                         grp = anomalies_grouped.setdefault(
                             group_key,
@@ -527,23 +570,33 @@ class SpecAuditAgent:
                         if req_id not in grp["requirements"]:
                             grp["requirements"].append(req_id)
 
-                status = "verifiee" if passed_req == len(cases) else "en_echec"
-                first_failure_diag = next(
-                    (e["diagnosis_fr"] for e in execs_req if not e.get("passed") and e.get("diagnosis_fr")),
-                    "Test en échec.",
-                )
+                valid_total_req = passed_req + failed_req
+                first_failed = next((e for e in execs_req if not e["passed"] and not e.get("infra_error")), None)
+                first_infra = next((e for e in execs_req if e.get("infra_error")), None)
+                if failed_req > 0:
+                    status = "en_echec"
+                    reason_fr = (
+                        f"{failed_req}/{valid_total_req} test(s) en échec : "
+                        f"{first_failed['diagnosis_fr'] if first_failed else ''}"
+                    )
+                elif infra_req > 0 or valid_total_req == 0:
+                    status = "non_verifiee"
+                    reason_fr = (
+                        first_infra["diagnosis_fr"]
+                        if first_infra
+                        else "Aucun test exécutable concluant pour vérifier cette exigence."
+                    )
+                else:
+                    status = "verifiee"
+                    reason_fr = f"{passed_req}/{valid_total_req} test(s) vérifié(s) en sandbox."
                 req_results.append(
                     {
                         "id": req_id,
                         "text": req_text,
                         "status": status,
-                        "reason_fr": (
-                            f"{passed_req}/{len(cases)} test(s) vérifié(s) en sandbox."
-                            if status == "verifiee"
-                            else f"{len(cases) - passed_req}/{len(cases)} test(s) en échec : {first_failure_diag}"
-                        ),
+                        "reason_fr": reason_fr,
                         "tests_passed": passed_req,
-                        "tests_total": len(cases),
+                        "tests_total": valid_total_req,
                         "executions": execs_req,
                     }
                 )
@@ -557,10 +610,13 @@ class SpecAuditAgent:
         }
         tests_passed = sum(1 for t in all_test_executions if t["passed"])
         tests_total = len(all_test_executions)
+        any_infra_error = any(
+            e.get("infra_error") for r in req_results for e in r.get("executions", [])
+        )
 
         # Score global transparent (60 % conformite testable + 40 % securite statique)
-        # B28 : si des exigences existent mais 0 test n'est executable (ex. code casse/SyntaxError), 0/60 !
-        test_ratio = (tests_passed / tests_total) if tests_total > 0 else (0.0 if requirements else 1.0)
+        # Ne jamais accorder 60/60 lorsque zero test n'a ete execute
+        test_ratio = (tests_passed / tests_total) if tests_total > 0 else 0.0
         sec_score = security_report["security_score"]
         overall_score = round(test_ratio * 60.0 + (sec_score / 100.0) * 40.0, 1)
 
@@ -578,7 +634,7 @@ class SpecAuditAgent:
                 agent=self.name,
                 role=self.role,
                 action="spec_coverage_and_tests",
-                status="ok",
+                status="error" if (any_infra_error and tests_total == 0) else "ok",
                 duration_ms=duration_ms,
                 summary=summary_fr,
                 uses_llm=bool(llm_cases_by_req),

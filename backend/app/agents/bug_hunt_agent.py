@@ -27,8 +27,16 @@ from pathlib import Path
 from app.agents.base import AgentStepTrace
 from app.config import is_host_probe_allowed
 from app.languages.base import LanguageAdapter
-from app.sandbox.case_evaluator import values_match
-from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
+from app.sandbox.case_evaluator import (
+    classify_probe_error,
+    is_usable_student_probe,
+    values_match,
+)
+from app.sandbox.docker_runner import (
+    _parse_probe_payload,
+    materialize_workspace_files,
+    normalize_safe_relpath,
+)
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
 _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
@@ -69,25 +77,34 @@ def _run_probe(
     if not target_path.exists() or not _PROBE_SCRIPT.exists():
         return adapter.call_function(tmp_dir, rel_file, func_name, args)
     try:
-        marker = f"___CC_BH_PROBE_{secrets.token_hex(12)}___"
         env = os.environ.copy()
-        env["CODECHECK_PROBE_MARKER"] = marker
+        env.pop("PYTHONPATH", None)
         proc = subprocess.run(
-            [sys.executable, str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
+            [sys.executable, "-I", str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
             cwd=str(tmp_dir),
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
+        if proc.returncode != 0:
+            return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
         out = proc.stdout or ""
-        if marker in out:
-            lines = out.rsplit(marker, 1)[1].strip().splitlines()
-            if lines:
-                return json.loads(lines[0])
-        return {"ok": False, "value": None, "exception": "ExecutionError"}
-    except Exception as exc:
-        return {"ok": False, "value": None, "exception": type(exc).__name__}
+        if out.count(_PROBE_MARKER) != 1:
+            return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+        pre, post = out.split(_PROBE_MARKER, 1)
+        if pre.strip():
+            return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+        parsed = _parse_probe_payload(post)
+        if parsed is None:
+            return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+        return parsed
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "value": None, "exception": "TimeoutError", "error_kind": "timeout"}
+    except Exception:
+        return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
 
 
 def _discover_probe_cases(
@@ -330,10 +347,16 @@ class BugHuntAgent:
             baseline: list[dict] = []
             for case in probe_cases:
                 res = _run_probe(self.adapter, tmp_dir, safe_rel, case["function"], case["args"])
-                # B29 : exclut les timeouts et erreurs d'infra de la baseline (jamais attendus comme reference)
-                if not res.get("ok") and str(res.get("exception") or "") in _NON_BASELINE_EXCEPTIONS:
+                # Ignore toute erreur infra / timeout dans la reference
+                if not is_usable_student_probe(res):
                     continue
                 baseline.append({"case": case, "result": res})
+
+            if not baseline:
+                raise ValueError(
+                    "Impossible d'établir une référence fiable pour ce fichier "
+                    "(erreur technique sandbox ou timeout)."
+                )
 
             # 2. Teste chaque mutation jusqu'a en trouver une qui casse reellement au moins 1 cas
             mutations = (
@@ -353,10 +376,14 @@ class BugHuntAgent:
                     allowed_override_extensions=exts,
                 )
                 diffs_found: list[dict] = []
+                mut_has_tech_error = False
                 for item in baseline:
                     c = item["case"]
                     orig = item["result"]
                     mut_res = _run_probe(self.adapter, tmp_dir, safe_rel, c["function"], c["args"])
+                    if not is_usable_student_probe(mut_res):
+                        mut_has_tech_error = True
+                        break
                     if (
                         orig.get("ok") != mut_res.get("ok")
                         or orig.get("value") != mut_res.get("value")
@@ -378,7 +405,7 @@ class BugHuntAgent:
                                 ),
                             }
                         )
-                if diffs_found:
+                if not mut_has_tech_error and diffs_found:
                     selected = mut
                     broken_cases = diffs_found[:4]
                     break
@@ -412,6 +439,7 @@ class BugHuntAgent:
                 "expected_ok": bool(item["result"].get("ok")),
                 "expected_value": item["result"].get("value"),
                 "expected_exception": item["result"].get("exception"),
+                "expected_error_kind": classify_probe_error(item["result"]),
             }
             for item in baseline
         ]
@@ -452,6 +480,8 @@ class BugHuntAgent:
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_bughunt_eval_"))
         passed = 0
         total = len(verification_cases)
+        infra_errors = 0
+        timeouts = 0
         failed_details: list[str] = []
 
         try:
@@ -464,6 +494,22 @@ class BugHuntAgent:
             )
             for vc in verification_cases:
                 res = _run_probe(self.adapter, tmp_dir, safe_rel, vc["function"], vc["args"])
+                err_kind = classify_probe_error(res)
+                if err_kind == "infra":
+                    infra_errors += 1
+                    args_disp = ", ".join(repr(a) for a in vc["args"])
+                    failed_details.append(
+                        f"`{vc['function']}({args_disp})` : erreur technique sandbox ({res.get('exception')})"
+                    )
+                    continue
+                if err_kind == "timeout":
+                    timeouts += 1
+                    args_disp = ", ".join(repr(a) for a in vc["args"])
+                    failed_details.append(
+                        f"`{vc['function']}({args_disp})` : délai d'exécution dépassé (TimeoutError)"
+                    )
+                    continue
+
                 if vc["expected_ok"]:
                     ok = values_match(res, vc["expected_value"], is_exception=False)
                 else:
@@ -489,29 +535,49 @@ class BugHuntAgent:
                 lineterm="",
             )
         )
-        fixed = total > 0 and passed == total
+        has_tech_error = infra_errors > 0 or timeouts > 0
+        if has_tech_error:
+            eval_status = "timeout" if (timeouts > 0 and infra_errors == 0) else "infra_error"
+            fixed = False
+            verdict_fr = (
+                "Évaluation interrompue : délai d'exécution dépassé dans la sandbox."
+                if eval_status == "timeout"
+                else "Évaluation interrompue : erreur technique de la sandbox (non imputable à votre correction)."
+            )
+        else:
+            eval_status = "ok"
+            fixed = total > 0 and passed == total
+            verdict_fr = (
+                f"Bug retrouvé et réparé ({passed}/{total} cas vérifiés en sandbox) !"
+                if fixed
+                else f"Le bug n'est pas encore entièrement corrigé ({passed}/{total} cas validés)."
+            )
+
         duration_ms = int((time.perf_counter() - t0) * 1000)
         trace = AgentStepTrace(
             agent=self.name,
             role=self.role,
             action="evaluate_bug_hunt_fix",
-            status="ok",
+            status="error" if has_tech_error else "ok",
             duration_ms=duration_ms,
-            summary=f"Réparation Bug Hunt évaluée en sandbox : {passed}/{total} cas validés.",
+            summary=(
+                f"Réparation Bug Hunt interrompue ({eval_status}) : {infra_errors} erreur(s) infra, {timeouts} timeout(s)."
+                if has_tech_error
+                else f"Réparation Bug Hunt évaluée en sandbox : {passed}/{total} cas validés."
+            ),
             uses_llm=False,
         )
         return (
             {
+                "status": eval_status,
                 "fixed": fixed,
                 "tests_passed": passed,
                 "tests_total": total,
+                "infra_errors": infra_errors,
+                "timeouts": timeouts,
                 "failed_details": failed_details[:4],
                 "diff": "\n".join(diff_lines),
-                "verdict_fr": (
-                    f"Bug retrouvé et réparé ({passed}/{total} cas vérifiés en sandbox) !"
-                    if fixed
-                    else f"Le bug n'est pas encore entièrement corrigé ({passed}/{total} cas validés)."
-                ),
+                "verdict_fr": verdict_fr,
             },
             trace,
         )

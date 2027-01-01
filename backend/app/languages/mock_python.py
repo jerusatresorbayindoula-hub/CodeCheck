@@ -106,20 +106,22 @@ class MockPythonAdapter:
             and probe_script.exists()
         ):
             try:
-                marker = f"___CC_MOCK_PROBE_{secrets.token_hex(12)}___"
+                probe_marker = "___CODECHECK_PROBE_JSON___"
                 env = os.environ.copy()
-                env["CODECHECK_PROBE_MARKER"] = marker
+                env.pop("PYTHONPATH", None)
                 proc = subprocess.run(
-                    [sys.executable, str(probe_script), str(candidate_path), func_name, json.dumps(args), "3"],
+                    [sys.executable, "-I", str(probe_script), str(candidate_path), func_name, json.dumps(args), "3"],
                     cwd=str(repo_dir),
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                 )
                 out = proc.stdout or ""
-                if marker in out:
-                    lines = out.rsplit(marker, 1)[1].strip().splitlines()
+                if proc.returncode == 0 and out.count(probe_marker) == 1:
+                    lines = out.split(probe_marker, 1)[1].strip().splitlines()
                     if lines:
                         parsed = json.loads(lines[0])
                         args_display = ", ".join(repr(a) for a in args)

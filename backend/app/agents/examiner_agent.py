@@ -21,15 +21,20 @@ import time
 import uuid
 from pathlib import Path
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentStepTrace, record_agent_trace
 from app.agents.question_agent import analyze_repo_python_files
-from app.db.models import Answer, Assignment, Question, Submission
+from app.db.models import Answer, Assignment, ExaminationEvent, Question, Submission
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
 from app.llm.fallback import FallbackLLMClient
-from app.sandbox.case_evaluator import values_match
+from app.sandbox.case_evaluator import (
+    classify_probe_error,
+    is_usable_student_probe,
+    values_match,
+)
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
 ALLOWED_TOOLS = {"executer", "interroger", "conclure"}
@@ -42,7 +47,7 @@ def _extract_snippet(source: str, func_name: str, fallback_line: int = 1) -> tup
     try:
         tree = ast.parse(source)
         for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == func_name:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name:
                 start = max(1, node.lineno)
                 end = min(len(lines), node.end_lineno or node.lineno)
                 return "\n".join(lines[start - 1 : end]), start
@@ -53,7 +58,90 @@ def _extract_snippet(source: str, func_name: str, fallback_line: int = 1) -> tup
     return "\n".join(lines[start - 1 : end]), start
 
 
-_INFRA_ERRORS = {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs"}
+def record_exam_event(
+    db: Session,
+    submission_id: str,
+    event_type: str,
+    *,
+    source: str = "examiner",
+    error_kind: str | None = None,
+    payload: dict | None = None,
+) -> ExaminationEvent:
+    """Enregistre un evenement durable (append-only) dans le journal des preuves."""
+    ev = ExaminationEvent(
+        id=str(uuid.uuid4()),
+        submission_id=submission_id,
+        event_type=str(event_type)[:40],
+        source=str(source)[:30],
+        error_kind=str(error_kind)[:20] if error_kind else None,
+        payload_json=json.dumps(payload or {}, ensure_ascii=False),
+    )
+    db.add(ev)
+    return ev
+
+
+def list_exam_events(db: Session, submission_id: str, limit: int = 100) -> list[dict]:
+    """Retourne les evenements du journal des preuves dans l'ordre chronologique."""
+    rows = db.scalars(
+        select(ExaminationEvent)
+        .where(ExaminationEvent.submission_id == submission_id)
+        .order_by(ExaminationEvent.created_at.asc())
+        .limit(max(1, min(limit, 500)))
+    ).all()
+    out: list[dict] = []
+    for r in rows:
+        try:
+            payload = json.loads(r.payload_json or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
+        except json.JSONDecodeError:
+            payload = {}
+        out.append(
+            {
+                "id": r.id,
+                "event_type": r.event_type,
+                "source": r.source,
+                "error_kind": r.error_kind,
+                "payload": payload,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+        )
+    return out
+
+
+def recover_examiner_state_from_journal(db: Session, submission: Submission) -> dict:
+    """Reconstruit un etat d'examen minimal depuis `examination_events` si le JSON est corrompu/absent.
+    N'invente JAMAIS aucune preuve qui n'a pas ete effectivement enregistree.
+    """
+    state = _default_state()
+    events = list_exam_events(db, submission.id, limit=500)
+    if not events:
+        return state
+
+    state["recovered_from_journal"] = True
+    pending: dict | None = None
+    for ev in events:
+        etype = ev["event_type"]
+        payload = ev["payload"]
+        if ev["source"] != "examiner":
+            continue
+        if etype == "proof_executed" and isinstance(payload.get("proof_key"), str) and isinstance(payload.get("proof"), dict):
+            state["proofs"][payload["proof_key"]] = payload["proof"]
+        elif etype == "question_asked" and isinstance(payload.get("question"), dict):
+            pending = payload["question"]
+        elif etype == "answer_submitted" and isinstance(payload.get("entry"), dict):
+            state["history"].append(payload["entry"])
+            pending = None
+        elif etype == "interview_concluded":
+            state["status"] = "concluded"
+            state["bilan"] = str(payload.get("bilan") or state["bilan"])
+            if payload.get("technical_failure"):
+                state["technical_failure"] = True
+            pending = None
+
+    if state["status"] != "concluded":
+        state["pending_question"] = pending
+    return state
 
 
 def _ensure_choices_include_answer(
@@ -248,6 +336,26 @@ class ExaminerAgent:
     ) -> dict:
         """Fait avancer la boucle d'agent jusqu'a produire une question a poser ou conclure."""
         state = load_examiner_state(submission)
+        # Reprise sure depuis le journal persistant si examiner_state_json est absent/corrompu
+        if not submission.examiner_state_json or (
+            not state.get("proofs") and not state.get("history") and state.get("pending_question") is None
+        ):
+            recovered = recover_examiner_state_from_journal(db, submission)
+            if recovered.get("proofs") or recovered.get("history") or recovered.get("pending_question"):
+                state = recovered
+                save_examiner_state(submission, state)
+                record_exam_event(
+                    db,
+                    submission.id,
+                    "session_resumed",
+                    source="examiner",
+                    payload={
+                        "proofs_recovered": len(state["proofs"]),
+                        "history_recovered": len(state["history"]),
+                        "has_pending_question": state.get("pending_question") is not None,
+                    },
+                )
+                db.commit()
         if state["status"] == "concluded" or state.get("pending_question") is not None:
             return state
 
@@ -369,15 +477,32 @@ class ExaminerAgent:
                     args,
                     files_snapshot_json=submission.files_snapshot_json,
                 )
+                probe_err_kind = classify_probe_error(probe)
                 result_val = str(probe["value"]) if probe.get("ok") else str(probe.get("exception") or "Error")
-                # Ne transforme JAMAIS une erreur d'infrastructure sandbox en "bonne reponse" de QCM !
-                if not probe.get("ok") and result_val in _INFRA_ERRORS:
+                # Ne transforme JAMAIS une erreur d'infrastructure ou un timeout sandbox en "bonne reponse" !
+                if not is_usable_student_probe(probe):
                     consecutive_errors += 1
+                    record_exam_event(
+                        db,
+                        submission.id,
+                        "technical_error",
+                        source="examiner",
+                        error_kind=probe_err_kind,
+                        payload={
+                            "step": state["step_count"],
+                            "function": fn_name,
+                            "file": fn_file,
+                            "exception": result_val,
+                        },
+                    )
                     state["journal"].append(
                         {
                             "step": state["step_count"],
                             "choix": choix,
-                            "resultat": f"erreur technique sandbox ({result_val}), choisissez un autre cas",
+                            "resultat": (
+                                f"erreur technique sandbox ({probe_err_kind}:{result_val}), "
+                                "choisissez un autre cas"
+                            ),
                         }
                     )
                     continue
@@ -387,10 +512,19 @@ class ExaminerAgent:
                     "file": fn_file,
                     "args": args,
                     "ok": bool(probe.get("ok")),
+                    "error_kind": probe_err_kind,
                     "result": result_val,
                     "evidence": probe.get("evidence") or f"{fn_name}({args}) -> {result_val}",
                     "lineno": fn_map[fn_name].get("lineno", 1),
                 }
+                record_exam_event(
+                    db,
+                    submission.id,
+                    "proof_executed",
+                    source="examiner",
+                    error_kind=probe_err_kind,
+                    payload={"proof_key": pkey, "proof": state["proofs"][pkey]},
+                )
                 consecutive_errors = 0
                 state["journal"].append(
                     {
@@ -466,6 +600,13 @@ class ExaminerAgent:
                         "resultat": {"en_attente_reponse": q_id, "preuve": pkey},
                     }
                 )
+                record_exam_event(
+                    db,
+                    submission.id,
+                    "question_asked",
+                    source="examiner",
+                    payload={"question": state["pending_question"]},
+                )
                 save_examiner_state(submission, state)
                 db.commit()
                 return state
@@ -493,12 +634,23 @@ class ExaminerAgent:
             self._finalize_interview(db, submission, state, int((time.perf_counter() - t0) * 1000))
             return state
 
-        # Plafond max_steps atteint : conclusion propre garantie
+        # Plafond max_steps atteint : distinguer un arret technique d'une conclusion normale
         state["status"] = "concluded"
         state["pending_question"] = None
-        if not state["bilan"]:
+        if len(state["history"]) == 0 and len(state["proofs"]) == 0:
+            state["technical_failure"] = True
+            state["bilan"] = (
+                "Entretien interrompu : erreur technique répétée lors de l'exécution dans la sandbox."
+            )
+        elif not state["bilan"]:
             state["bilan"] = "Entretien terminé (limite d'étapes atteinte) : points à revoir à l'oral."
-        self._finalize_interview(db, submission, state, int((time.perf_counter() - t0) * 1000))
+        self._finalize_interview(
+            db,
+            submission,
+            state,
+            int((time.perf_counter() - t0) * 1000),
+            trace_status="error" if state.get("technical_failure") else "ok",
+        )
         return state
 
     def submit_answer(
@@ -524,16 +676,20 @@ class ExaminerAgent:
             # Reponse libre transmise a l'enseignant SANS notation automatique (page 9)
             is_correct = None
         else:
+            proof_ok = bool(proof.get("ok", True))
             probe_like = {
-                "ok": bool(proof.get("ok", True)),
-                "value": expected if proof.get("ok", True) else None,
-                "exception": None if proof.get("ok", True) else expected,
+                "ok": proof_ok,
+                "value": expected if proof_ok else None,
+                "exception": None if proof_ok else expected,
             }
+            if not proof_ok and proof.get("error_kind") is not None:
+                probe_like["error_kind"] = proof["error_kind"]
+            # Respecte strictement le fail-closed de values_match (aucun contournement par egalite brute)
             is_correct = values_match(
                 probe_like,
                 given_answer.strip(),
-                is_exception=(not bool(proof.get("ok", True))),
-            ) or given_answer.strip() == expected.strip()
+                is_exception=(not proof_ok),
+            )
 
         entry = {
             "id": pending["id"],
@@ -552,6 +708,14 @@ class ExaminerAgent:
         }
         state["history"].append(entry)
         state["pending_question"] = None
+        record_exam_event(
+            db,
+            submission.id,
+            "answer_submitted",
+            source="examiner",
+            error_kind=None if is_free_text else proof.get("error_kind"),
+            payload={"entry": entry},
+        )
 
         # Met a jour la derniere entree `interroger` dans le journal pour que le LLM lise la reponse !
         for j_item in reversed(state["journal"]):
@@ -575,7 +739,12 @@ class ExaminerAgent:
         return self.advance_until_question_or_done(db, submission, assignment)
 
     def _finalize_interview(
-        self, db: Session, submission: Submission, state: dict, duration_ms: int
+        self,
+        db: Session,
+        submission: Submission,
+        state: dict,
+        duration_ms: int,
+        trace_status: str = "ok",
     ) -> None:
         """Persiste la conclusion et synchronise les questions/reponses verifiees pour le scoring 40/30/30."""
         save_examiner_state(submission, state)
@@ -613,13 +782,26 @@ class ExaminerAgent:
                     )
                 )
 
+        record_exam_event(
+            db,
+            submission.id,
+            "interview_concluded",
+            source="examiner",
+            error_kind="infra" if state.get("technical_failure") else None,
+            payload={
+                "bilan": state.get("bilan", ""),
+                "technical_failure": bool(state.get("technical_failure")),
+                "questions_answered": len(state["history"]),
+                "proofs_count": len(state["proofs"]),
+            },
+        )
         record_agent_trace(
             submission,
             AgentStepTrace(
                 agent=self.name,
                 role=self.role,
                 action="adaptive_interview",
-                status="ok",
+                status=trace_status,
                 duration_ms=duration_ms,
                 summary=(
                     f"Entretien adaptatif conclu en {state['step_count']} étape(s) "

@@ -17,6 +17,107 @@ PYTEST_MARKER = "___CODECHECK_PYTEST_JSON___"
 PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
 MODULE_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s+No module named ['\"]([^'\"]+)['\"]")
 SYNTAX_ERROR_RE = re.compile(r"SyntaxError:\s*(.+)")
+_RESERVED_INFRA_EXCEPTIONS = frozenset(
+    {"SandboxError", "InvalidTargetPath", "InvalidProbeArgs", "ResultTooLarge"}
+)
+_INFRA_EXCEPTIONS = _RESERVED_INFRA_EXCEPTIONS | frozenset({"ModuleLoadError", "FileNotFoundError"})
+_VALID_ERROR_KINDS = frozenset({"student", "timeout", "infra"})
+_MAX_PROBE_PAYLOAD_BYTES = 8192
+_MAX_PROBE_ARGS_BYTES = 65536
+_SENSITIVE_STDERR_RE = re.compile(
+    r"(?i)(token|secret|password|passwd|api[_-]?key|authorization|bearer)\s*[:=]\s*\S+"
+)
+_HOST_PATH_RE = re.compile(r"(?:[A-Za-z]:\\[^\s'\"]+|/(?:home|Users|root|var|tmp|opt|etc)/[^\s'\"]+)")
+
+
+def _sanitize_infra_message(raw: str | None, fallback: str) -> str:
+    if not isinstance(raw, str):
+        return fallback
+    text = raw.strip()
+    if not text:
+        return fallback
+    text = _SENSITIVE_STDERR_RE.sub(r"\1=[REDACTED]", text)
+    text = _HOST_PATH_RE.sub("<path>", text)
+    return text[:300] or fallback
+
+
+def _safe_returncode(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _parse_probe_payload(raw_after_marker: str) -> dict | None:
+    """Parse et valide strictement le JSON renvoye par le superviseur probe.py."""
+    cleaned = raw_after_marker.strip()
+    if not cleaned or "\n" in cleaned:
+        return None
+    if len(cleaned.encode("utf-8", errors="ignore")) > _MAX_PROBE_PAYLOAD_BYTES:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
+    ok = parsed.get("ok")
+    if not isinstance(ok, bool):
+        return None
+
+    if ok:
+        val = parsed.get("value")
+        if val is not None and (not isinstance(val, str) or len(val) > 200):
+            return None
+        if parsed.get("exception") is not None:
+            return None
+        if parsed.get("error_kind") is not None:
+            return None
+        return {"ok": True, "value": val, "exception": None}
+
+    exc_name = parsed.get("exception")
+    if not isinstance(exc_name, str) or not exc_name.strip():
+        return None
+    exc_clean = exc_name.strip()[:120]
+
+    raw_kind = parsed.get("error_kind")
+    if raw_kind is None:
+        error_kind = "infra" if exc_clean in _INFRA_EXCEPTIONS else "student"
+    elif isinstance(raw_kind, str) and raw_kind in _VALID_ERROR_KINDS:
+        error_kind = raw_kind
+    else:
+        return None
+
+    if exc_clean in _RESERVED_INFRA_EXCEPTIONS:
+        error_kind = "infra"
+
+    return {
+        "ok": False,
+        "value": None,
+        "exception": exc_clean,
+        "error_kind": error_kind,
+    }
+
+
+def _parse_pytest_json_report(raw_json: str) -> tuple[dict, bool]:
+    """Parse un rapport JSON pytest en distinguant un objet valide d'une sortie absente/invalide."""
+    cleaned = (raw_json or "").strip()
+    if not cleaned:
+        return {}, True
+    try:
+        parsed = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return {}, True
+    if not isinstance(parsed, dict):
+        return {}, True
+    return parsed, False
+
+
+def _extract_summary_int(summary: dict, key: str, default: int = 0) -> int | None:
+    if key not in summary or summary[key] is None:
+        return default
+    val = summary[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None
+    return val
 
 
 _RELPATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -337,6 +438,53 @@ class DockerSandboxRunner:
         cmd.append(self.image)
         return cmd
 
+    def _probe_docker_cmd(self, container_name: str, repo_dir: Path) -> list[str]:
+        """Commande Docker dediee a probe.py : superviseur minimalement privilegie
+        (SETUID/SETGID/KILL uniquement pour isoler et tuer probe_worker.py en UID 65534).
+        Ne transmet aucun secret ni nonce au conteneur.
+        """
+        return [
+            "docker",
+            "run",
+            "--name",
+            container_name,
+            "--rm",
+            "--network",
+            "none",
+            "--memory",
+            "256m",
+            "--memory-swap",
+            "256m",
+            "--cpus",
+            "1.0",
+            "--pids-limit",
+            "64",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,nosuid,size=64m",
+            "--cap-drop",
+            "ALL",
+            "--cap-add",
+            "SETUID",
+            "--cap-add",
+            "SETGID",
+            "--cap-add",
+            "KILL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "0:0",
+            "-w",
+            "/opt/codecheck",
+            "-e",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "-e",
+            "CODECHECK_REQUIRE_ISOLATION=1",
+            "-v",
+            f"{repo_dir.resolve()}:/workspace:ro",
+            self.image,
+        ]
+
     def _force_kill_container(self, container_name: str) -> None:
         # Indispensable apres un timeout : subprocess tue le client CLI mais pas le conteneur !
         try:
@@ -344,30 +492,68 @@ class DockerSandboxRunner:
                 ["docker", "rm", "-f", container_name],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
         except Exception:
             logger.warning("Echec nettoyage conteneur %s", container_name)
 
-    def _run_docker(self, cmd: list[str], container_name: str, timeout: int | None = None) -> tuple[str, str, str | None]:
+    def _run_docker_detailed(
+        self, cmd: list[str], container_name: str, timeout: int | None = None
+    ) -> tuple[str, str, int | None, str | None, str | None]:
+        """Execute Docker et retourne (stdout, stderr, returncode, error_kind, error_msg)."""
         effective_timeout = timeout or self.timeout_seconds
         try:
             proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=effective_timeout,
             )
-            return proc.stdout, proc.stderr, None
+            stdout = proc.stdout if isinstance(proc.stdout, str) else ""
+            stderr = proc.stderr if isinstance(proc.stderr, str) else ""
+            returncode = _safe_returncode(getattr(proc, "returncode", None))
+            return stdout, stderr, returncode, None, None
         except subprocess.TimeoutExpired:
             self._force_kill_container(container_name)
             return (
                 "",
                 "",
+                None,
+                "timeout",
                 f"Délai d'exécution dépassé ({effective_timeout}s) : boucle infinie probable dans le code.",
             )
         except FileNotFoundError:
-            return "", "", "Docker n'est pas installé ou introuvable dans le PATH du serveur."
+            return (
+                "",
+                "",
+                None,
+                "infra",
+                "Docker n'est pas installé ou introuvable dans le PATH du serveur.",
+            )
+        except OSError:
+            return (
+                "",
+                "",
+                None,
+                "infra",
+                "Erreur système lors du lancement de la sandbox Docker.",
+            )
+        except Exception:
+            return (
+                "",
+                "",
+                None,
+                "infra",
+                "Erreur inattendue lors du lancement de la sandbox Docker.",
+            )
+
+    def _run_docker(self, cmd: list[str], container_name: str, timeout: int | None = None) -> tuple[str, str, str | None]:
+        stdout, stderr, _rc, _kind, run_err = self._run_docker_detailed(cmd, container_name, timeout=timeout)
+        return stdout, stderr, run_err
 
     def run_public_tests(
         self,
@@ -386,10 +572,10 @@ class DockerSandboxRunner:
             f"cat {report_file} 2>/dev/null || echo '{{}}'"
         )
         cmd = self._base_docker_cmd(container_name, repo_dir, tests_dir) + ["sh", "-c", inner_cmd]
-        stdout, stderr, run_err = self._run_docker(cmd, container_name)
+        stdout, stderr, returncode, error_kind, run_err = self._run_docker_detailed(cmd, container_name)
 
         if run_err:
-            status = "timeout" if "Délai d'exécution dépassé" in run_err else "error"
+            status = "timeout" if error_kind == "timeout" else "error"
             return {
                 "status": status,
                 "passed": 0,
@@ -402,7 +588,7 @@ class DockerSandboxRunner:
 
         if nonce_marker not in stdout:
             # Cas typique : daemon Docker eteint ou image codecheck-runner non construite
-            msg = stderr.strip()[:300] or "Erreur lors du lancement de la sandbox Docker."
+            msg = _sanitize_infra_message(stderr, "Erreur lors du lancement de la sandbox Docker.")
             return {
                 "status": "error",
                 "passed": 0,
@@ -413,21 +599,10 @@ class DockerSandboxRunner:
                 "case_results": [],
             }
 
-        raw_json = stdout.rsplit(nonce_marker, 1)[1].strip()
-        report_invalid = not raw_json
-        report: dict = {}
-        if raw_json:
-            try:
-                parsed_report = json.loads(raw_json)
-            except json.JSONDecodeError:
-                report_invalid = True
-            else:
-                if isinstance(parsed_report, dict):
-                    report = parsed_report
-                else:
-                    report_invalid = True
+        pre_marker, raw_json = stdout.rsplit(nonce_marker, 1)
+        report, report_invalid = _parse_pytest_json_report(raw_json)
 
-        blocking = _detect_blocking_error(report, stderr)
+        blocking = _detect_blocking_error(report, stderr, pre_marker)
         if blocking:
             return {
                 "status": "error",
@@ -451,17 +626,38 @@ class DockerSandboxRunner:
                 "case_results": [],
             }
 
-        try:
-            passed = int(summary.get("passed", 0))
-            failed = int(summary.get("failed", 0)) + int(summary.get("error", 0))
-            total = int(summary.get("total", passed + failed))
-        except (TypeError, ValueError):
+        passed = _extract_summary_int(summary, "passed", 0)
+        failed_only = _extract_summary_int(summary, "failed", 0)
+        errors_only = _extract_summary_int(summary, "error", 0)
+        if passed is None or failed_only is None or errors_only is None:
             return {
                 "status": "error",
                 "passed": 0,
                 "failed": 0,
                 "total": 0,
                 "error": "Rapport JSON pytest absent ou invalide.",
+                "test_errors": [],
+                "case_results": [],
+            }
+        failed = failed_only + errors_only
+        total = _extract_summary_int(summary, "total", passed + failed)
+        if total is None:
+            return {
+                "status": "error",
+                "passed": 0,
+                "failed": 0,
+                "total": 0,
+                "error": "Rapport JSON pytest absent ou invalide.",
+                "test_errors": [],
+                "case_results": [],
+            }
+        if returncode is not None and returncode not in (0, 1) and total == 0:
+            return {
+                "status": "error",
+                "passed": 0,
+                "failed": 0,
+                "total": 0,
+                "error": _sanitize_infra_message(stderr, "Exécution pytest interrompue ou invalide."),
                 "test_errors": [],
                 "case_results": [],
             }
@@ -504,31 +700,26 @@ class DockerSandboxRunner:
                 f"cat {report_file} 2>/dev/null || echo '{{}}'"
             )
             cmd = self._base_docker_cmd(container_name, tmp_dir, hidden_tests_dir) + ["sh", "-c", inner_cmd]
-            stdout, _stderr, run_err = self._run_docker(cmd, container_name)
+            stdout, _stderr, returncode, error_kind, run_err = self._run_docker_detailed(cmd, container_name)
 
             if run_err:
-                return {"status": "timeout" if "Délai" in run_err else "error", "passed": 0, "total": 0}
+                return {"status": "timeout" if error_kind == "timeout" else "error", "passed": 0, "total": 0}
 
             if nonce_marker not in stdout:
                 return {"status": "error", "passed": 0, "total": 0}
 
-            raw_json = stdout.rsplit(nonce_marker, 1)[1].strip()
-            if not raw_json:
-                return {"status": "error", "passed": 0, "total": 0}
-            try:
-                report = json.loads(raw_json)
-            except json.JSONDecodeError:
+            raw_json = stdout.rsplit(nonce_marker, 1)[1]
+            report, report_invalid = _parse_pytest_json_report(raw_json)
+            summary = report.get("summary")
+            if report_invalid or not isinstance(summary, dict) or not summary:
                 return {"status": "error", "passed": 0, "total": 0}
 
-            if not isinstance(report, dict):
+            passed = _extract_summary_int(summary, "passed", 0)
+            failed_only = _extract_summary_int(summary, "failed", 0)
+            if passed is None or failed_only is None:
                 return {"status": "error", "passed": 0, "total": 0}
-            summary = report.get("summary")
-            if not isinstance(summary, dict) or not summary:
-                return {"status": "error", "passed": 0, "total": 0}
-            try:
-                passed = int(summary.get("passed", 0))
-                total = int(summary.get("total", passed + int(summary.get("failed", 0))))
-            except (TypeError, ValueError):
+            total = _extract_summary_int(summary, "total", passed + failed_only)
+            if total is None or (returncode is not None and returncode not in (0, 1) and total == 0):
                 return {"status": "error", "passed": 0, "total": 0}
             # Retour strictement limite : aucune fuite des tests caches
             return {"status": "ok", "passed": passed, "total": total}
@@ -536,15 +727,45 @@ class DockerSandboxRunner:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def run_probe(self, repo_dir: Path, target_file: str, func_name: str, args: list) -> dict:
-        """Appelle une fonction de l'etudiant dans Docker pour calculer la vraie reponse QLC/cas serveur."""
+        """Appelle une fonction de l'etudiant dans Docker via le superviseur isole probe.py."""
         safe_name = _safe_filename(target_file)
         container_name = f"codecheck-probe-{uuid.uuid4().hex[:10]}"
-        nonce_marker = f"___CC_PROBE_{uuid.uuid4().hex}___"
-        args_json = json.dumps(args)
-        base_cmd = self._base_docker_cmd(container_name, repo_dir)
-        # Injecte le marqueur aleatoire avant le nom de l'image Docker
-        cmd = base_cmd[:-1] + ["-e", f"CODECHECK_PROBE_MARKER={nonce_marker}", base_cmd[-1]] + [
+        try:
+            args_display = ", ".join(repr(a) for a in args)
+        except Exception:
+            args_display = "..."
+
+        if not isinstance(func_name, str) or not func_name.isidentifier() or not isinstance(args, list):
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "InvalidProbeArgs",
+                "error_kind": "infra",
+                "evidence": f"{func_name}({args_display}) -> InvalidProbeArgs",
+            }
+        try:
+            args_json = json.dumps(args)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "InvalidProbeArgs",
+                "error_kind": "infra",
+                "evidence": f"{func_name}({args_display}) -> InvalidProbeArgs",
+            }
+        if len(args_json.encode("utf-8")) > _MAX_PROBE_ARGS_BYTES:
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "InvalidProbeArgs",
+                "error_kind": "infra",
+                "evidence": f"{func_name}({args_display}) -> InvalidProbeArgs",
+            }
+
+        cmd = self._probe_docker_cmd(container_name, repo_dir) + [
             "python",
+            "-I",
+            "-S",
             "/opt/codecheck/probe.py",
             f"/workspace/{safe_name}",
             func_name,
@@ -552,47 +773,66 @@ class DockerSandboxRunner:
             "3",
         ]
 
-        stdout, _stderr, run_err = self._run_docker(cmd, container_name, timeout=min(10, self.timeout_seconds))
-        args_display = ", ".join(repr(a) for a in args)
+        stdout, _stderr, returncode, error_kind, run_err = self._run_docker_detailed(
+            cmd, container_name, timeout=min(10, self.timeout_seconds)
+        )
 
         if run_err:
-            err_kind = "TimeoutError" if "Délai d'exécution dépassé" in run_err else "SandboxError"
-            return {
-                "ok": False,
-                "value": None,
-                "exception": err_kind,
-                "evidence": f"{func_name}({args_display}) -> {err_kind}",
-            }
-
-        # Exige strictement le marqueur aleatoire nonce_marker (empeche toute forge via PROBE_MARKER statique)
-        if nonce_marker not in stdout:
+            if error_kind == "timeout":
+                return {
+                    "ok": False,
+                    "value": None,
+                    "exception": "TimeoutError",
+                    "error_kind": "timeout",
+                    "evidence": f"{func_name}({args_display}) -> TimeoutError",
+                }
             return {
                 "ok": False,
                 "value": None,
                 "exception": "SandboxError",
+                "error_kind": "infra",
                 "evidence": f"{func_name}({args_display}) -> SandboxError",
             }
 
-        raw_tail = stdout.split(nonce_marker, 1)[1].strip()
-        raw_lines = raw_tail.splitlines()
-        if not raw_lines:
+        if returncode is not None and returncode != 0:
             return {
                 "ok": False,
                 "value": None,
                 "exception": "SandboxError",
+                "error_kind": "infra",
                 "evidence": f"{func_name}({args_display}) -> SandboxError",
             }
-        try:
-            parsed = json.loads(raw_lines[0])
-            if not isinstance(parsed, dict):
-                raise ValueError("JSON probe non-objet")
-        except (json.JSONDecodeError, ValueError, TypeError):
+
+        # Le travailleur UID 65534 n'a aucun acces a fd 1 : seul le superviseur emet PROBE_MARKER
+        if stdout.count(PROBE_MARKER) != 1:
             return {
                 "ok": False,
                 "value": None,
                 "exception": "SandboxError",
+                "error_kind": "infra",
                 "evidence": f"{func_name}({args_display}) -> SandboxError",
             }
-        outcome = parsed.get("value") if parsed.get("ok") else parsed.get("exception")
+
+        pre_marker, post_marker = stdout.split(PROBE_MARKER, 1)
+        if pre_marker.strip():
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "SandboxError",
+                "error_kind": "infra",
+                "evidence": f"{func_name}({args_display}) -> SandboxError",
+            }
+
+        parsed = _parse_probe_payload(post_marker)
+        if parsed is None:
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "SandboxError",
+                "error_kind": "infra",
+                "evidence": f"{func_name}({args_display}) -> SandboxError",
+            }
+
+        outcome = parsed["value"] if parsed["ok"] else parsed["exception"]
         parsed["evidence"] = f"{func_name}({args_display}) -> {outcome}"
         return parsed

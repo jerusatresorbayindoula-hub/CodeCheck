@@ -24,9 +24,48 @@ _SKIP_SCAN_DIRS = {
     ".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv",
     "target", ".dart_tool", "vendor", "tests", "test", "tests_publics", "tests_caches",
 }
-_INFRA_EXCEPTIONS = frozenset(
-    {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs", "FileNotFoundError"}
+_RESERVED_INFRA_EXCEPTIONS = frozenset(
+    {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs", "ResultTooLarge"}
 )
+_INFRA_EXCEPTIONS = _RESERVED_INFRA_EXCEPTIONS | frozenset({"FileNotFoundError"})
+
+
+def classify_probe_error(probe_result: dict) -> str | None:
+    """Retourne 'infra', 'timeout', 'student' pour un resultat ok=False, ou None si ok=True.
+    Fail-closed : tout ok non-booleen, error_kind inconnu ou nom d'exception reserve -> 'infra'.
+    """
+    if not isinstance(probe_result, dict):
+        return "infra"
+    ok = probe_result.get("ok")
+    if ok is True:
+        return None
+    if ok is not False:
+        return "infra"
+
+    exc_name = str(probe_result.get("exception") or "").strip()
+    if exc_name in _RESERVED_INFRA_EXCEPTIONS:
+        return "infra"
+
+    raw_kind = probe_result.get("error_kind")
+    if raw_kind is not None:
+        if isinstance(raw_kind, str) and raw_kind in {"infra", "timeout", "student"}:
+            return raw_kind
+        return "infra"
+
+    if exc_name in _INFRA_EXCEPTIONS:
+        return "infra"
+    if exc_name == "TimeoutError":
+        return "timeout"
+    return "student"
+
+
+def is_usable_student_probe(probe_result: dict) -> bool:
+    """Retourne True uniquement pour une vraie execution etudiante (ok=True ou exception metier)."""
+    return classify_probe_error(probe_result) in (None, "student")
+
+
+# Alias interne pour retrocompatibilite
+_classify_probe_error = classify_probe_error
 
 
 def _is_test_source_filename(lname: str) -> bool:
@@ -150,10 +189,11 @@ def values_match(probe_result: dict, expected: object, is_exception: bool = Fals
     if is_exception:
         if probe_result.get("ok"):
             return False
-        exc_name = str(probe_result.get("exception") or "").strip()
-        if exc_name in _INFRA_EXCEPTIONS or exc_name == "TimeoutError":
+        err_kind = _classify_probe_error(probe_result)
+        # Les pannes techniques et les timeouts reels de sandbox ne valident jamais une reponse
+        if err_kind in {"infra", "timeout"}:
             return False
-        return exc_name == str(expected).strip()
+        return str(probe_result.get("exception") or "").strip() == str(expected).strip()
 
     if not probe_result.get("ok"):
         return False
@@ -242,17 +282,23 @@ def evaluate_cases_server_side(
                     pass
 
         if not effective_target or effective_target.strip().lower() == "auto":
-            probe = {"ok": False, "value": None, "exception": "FileNotFoundError"}
+            probe = {
+                "ok": False,
+                "value": None,
+                "exception": "FileNotFoundError",
+                "error_kind": "infra",
+            }
         else:
             probe = adapter.call_function(repo_dir, effective_target, func_name, args)
         probe_ok = bool(probe.get("ok"))
         probe_exc = probe.get("exception")
         probe_exc_name = str(probe_exc or "").strip()
+        err_kind = _classify_probe_error(probe)
         safe_file = effective_target if effective_target and effective_target != "auto" else "auto"
         expected_label = f"exception {expected}" if is_exc else repr(expected)
 
         # 1. Erreurs d'infrastructure : jamais comptabilisees comme reussites
-        if not probe_ok and probe_exc_name in _INFRA_EXCEPTIONS:
+        if err_kind == "infra":
             failed += 1
             error_msg = f"{func_name}({', '.join(repr(a) for a in args)}) : attendu {expected_label}, obtenu {probe_exc}"
             test_errors.append(
@@ -275,8 +321,8 @@ def evaluate_cases_server_side(
             )
             continue
 
-        # 2. Timeouts : toujours classes timeout, jamais reussites
-        if not probe_ok and probe_exc_name == "TimeoutError":
+        # 2. Timeouts reels de la sandbox : toujours classes timeout, jamais reussites
+        if err_kind == "timeout":
             timeouts += 1
             failed += 1
             error_msg = f"{func_name}({', '.join(repr(a) for a in args)}) : attendu {expected_label}, obtenu {probe_exc}"
@@ -300,7 +346,7 @@ def evaluate_cases_server_side(
             )
             continue
 
-        # 3. Resultat normal ou exception produite par le code teste
+        # 3. Resultat normal ou exception produite par le code teste (y compris TimeoutError metier)
         if values_match(probe, expected, is_exception=is_exc):
             passed += 1
             case_results.append(

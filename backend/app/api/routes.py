@@ -18,7 +18,12 @@ from sqlalchemy.orm import Session
 from app.agents.base import record_agent_trace
 from app.agents.challenge_agent import ChallengeEvaluatorAgent
 from app.agents.diagnostic_agent import DiagnosticScoringAgent
-from app.agents.examiner_agent import ExaminerAgent, load_examiner_state
+from app.agents.examiner_agent import (
+    ExaminerAgent,
+    list_exam_events,
+    load_examiner_state,
+    record_exam_event,
+)
 from app.api.schemas import (
     AgentTraceItem,
     AnswersSubmit,
@@ -148,7 +153,7 @@ def _require_submission_access(
         if not is_owner:
             raise HTTPException(
                 status_code=403,
-                detail="Cette soumission n'appartient pas à vos classes.",
+                detail="Cette soumission n'appartient pas Ã  vos classes.",
             )
         return assignment, True
 
@@ -156,11 +161,11 @@ def _require_submission_access(
         if not sub.student_id or sub.student_id != current_user.id:
             raise HTTPException(
                 status_code=403,
-                detail="Vous ne pouvez accéder qu'à vos propres soumissions.",
+                detail="Vous ne pouvez accÃ©der qu'Ã  vos propres soumissions.",
             )
         return assignment, False
 
-    raise HTTPException(status_code=403, detail="Rôle non autorisé.")
+    raise HTTPException(status_code=403, detail="RÃ´le non autorisÃ©.")
 
 
 def _parse_agent_trace(raw_json: str | None) -> list[AgentTraceItem]:
@@ -232,7 +237,7 @@ def create_assignment(
             detail="Identifiant de TP invalide : utilisez uniquement lettres, chiffres, tirets ou points (2 à 50 caractères).",
         )
     if db.get(Assignment, tp_id):
-        raise HTTPException(status_code=409, detail=f"Un TP avec l'identifiant `{tp_id}` existe déjà.")
+        raise HTTPException(status_code=409, detail=f"Un TP avec l'identifiant `{tp_id}` existe dÃ©jÃ .")
 
     from app.languages.registry import (
         allowed_extensions_for_language,
@@ -275,8 +280,8 @@ def create_assignment(
         raise HTTPException(
             status_code=400,
             detail=(
-                "Ajoutez au moins un cas de test public pour ce TP personnalisé "
-                "(sinon le serveur ne peut pas évaluer vos propres fonctions)."
+                "Ajoutez au moins un cas de test public pour ce TP personnalisÃ© "
+                "(sinon le serveur ne peut pas Ã©valuer vos propres fonctions)."
             ),
         )
 
@@ -294,7 +299,7 @@ def create_assignment(
     elif classroom.teacher_id != teacher.id:
         raise HTTPException(
             status_code=403,
-            detail=f"La classe `{code_norm}` appartient à un autre enseignant.",
+            detail=f"La classe `{code_norm}` appartient Ã  un autre enseignant.",
         )
 
     has_custom_deps = len(validated_deps) > 0
@@ -416,17 +421,17 @@ def create_submission(
     if assignment.image_status == "building":
         raise HTTPException(
             status_code=409,
-            detail="L'environnement Docker de ce TP est encore en cours de construction. Réessayez dans quelques instants.",
+            detail="L'environnement Docker de ce TP est encore en cours de construction. RÃ©essayez dans quelques instants.",
         )
     if assignment.image_status == "failed":
         raise HTTPException(
             status_code=409,
-            detail="La construction de l'environnement Docker de ce TP a échoué. Contactez votre enseignant.",
+            detail="La construction de l'environnement Docker de ce TP a Ã©chouÃ©. Contactez votre enseignant.",
         )
 
     student_name = payload.student_name.strip() or current_user.full_name
     if not student_name:
-        raise HTTPException(status_code=400, detail="Le nom de l'étudiant est requis.")
+        raise HTTPException(status_code=400, detail="Le nom de l'Ã©tudiant est requis.")
 
     sub_id = str(uuid.uuid4())
     submission = Submission(
@@ -474,12 +479,12 @@ async def create_submission_upload(
     if assignment.image_status == "building":
         raise HTTPException(
             status_code=409,
-            detail="L'environnement Docker de ce TP est encore en cours de construction. Réessayez dans quelques instants.",
+            detail="L'environnement Docker de ce TP est encore en cours de construction. RÃ©essayez dans quelques instants.",
         )
     if assignment.image_status == "failed":
         raise HTTPException(
             status_code=409,
-            detail="La construction de l'environnement Docker de ce TP a échoué. Contactez votre enseignant.",
+            detail="La construction de l'environnement Docker de ce TP a Ã©chouÃ©. Contactez votre enseignant.",
         )
 
     raw_student_name = student_name.strip()
@@ -487,7 +492,7 @@ async def create_submission_upload(
         raise HTTPException(status_code=400, detail="Le nom de l'étudiant ne doit pas dépasser 120 caractères.")
     effective_name = (raw_student_name or current_user.full_name or "").strip()[:120]
     if not effective_name:
-        raise HTTPException(status_code=400, detail="Le nom de l'étudiant est requis.")
+        raise HTTPException(status_code=400, detail="Le nom de l'Ã©tudiant est requis.")
 
     raw_items: list[tuple[str, bytes]] = []
     remaining_budget = MAX_UPLOAD_TOTAL_BYTES
@@ -528,7 +533,7 @@ async def create_submission_upload(
     return SubmissionCreated(submission_id=sub_id, status="queued")
 
 
-# Vue protegee : liste les soumissions (strictement authentifiee — isolation par enseignant ou etudiant)
+# Vue protegee : liste les soumissions (strictement authentifiee â€” isolation par enseignant ou etudiant)
 @router.get("/submissions", response_model=list[SubmissionListItem])
 def list_submissions(
     assignment_id: str | None = Query(default=None, description="Filtre par code TP"),
@@ -551,7 +556,7 @@ def list_submissions(
     elif current_user.role == "student":
         stmt = stmt.where(Submission.student_id == current_user.id)
     else:
-        raise HTTPException(status_code=403, detail="Rôle non autorisé.")
+        raise HTTPException(status_code=403, detail="RÃ´le non autorisÃ©.")
 
     rows = db.execute(stmt).all()
 
@@ -787,9 +792,9 @@ def submit_answers(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    with _get_submission_lock(submission_id):
+    with _get_examiner_lock(submission_id):
         db.expire_all()
-        sub = db.get(Submission, submission_id)
+        sub = _load_submission_locked(db, submission_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
         _require_submission_access(sub, current_user, db)
@@ -850,6 +855,13 @@ def submit_answers(
                 detail=f"Veuillez répondre à toutes les questions avant de valider ({len(seen_qids)}/{len(sub.questions)}).",
             )
 
+        record_exam_event(
+            db,
+            sub.id,
+            "answers_locked",
+            source="qlc",
+            payload={"answered": answered, "correct": correct, "total": len(sub.questions)},
+        )
         try:
             db.commit()
         except IntegrityError as exc:
@@ -939,9 +951,9 @@ def submit_challenge(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    with _get_submission_lock(submission_id):
+    with _get_examiner_lock(submission_id):
         db.expire_all()
-        sub = db.get(Submission, submission_id)
+        sub = _load_submission_locked(db, submission_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
         assignment, _ = _require_submission_access(sub, current_user, db)
@@ -952,14 +964,6 @@ def submit_challenge(
             raise HTTPException(
                 status_code=409,
                 detail="Vous devez d'abord ouvrir le défi afin de démarrer le chronomètre avant de soumettre votre code.",
-            )
-
-        ex_state = load_examiner_state(sub)
-        bug_hunt = ex_state.get("bug_hunt")
-        if isinstance(bug_hunt, dict) and bug_hunt.get("buggy_code") and current_user.role != "teacher":
-            raise HTTPException(
-                status_code=409,
-                detail="Le mode Bug Hunt est actif pour cette soumission : soumettez votre réparation dans l'onglet Bug Hunt.",
             )
 
         remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
@@ -979,9 +983,6 @@ def submit_challenge(
         if not assignment:
             raise HTTPException(status_code=404, detail="TP introuvable.")
 
-        # B11 : reservation atomique de la tentative avant l'execution sandbox (anti-race condition)
-        sub.challenge_attempts = attempts + 1
-        db.commit()
 
         target_image = (
             assignment.docker_image
@@ -1001,16 +1002,36 @@ def submit_challenge(
             files_snapshot_json=sub.files_snapshot_json,
         )
 
+        res_status = res.get("status", "ok")
         passed_count = res.get("passed", 0)
         total_count = res.get("total", 0)
-        sub.challenge_submitted_code = payload.code
-        sub.challenge_passed = passed_count
-        sub.challenge_total = total_count
+        # Ne jamais ecraser une note de defi deja obtenue ni consommer d'essai sur panne technique
+        if res_status == "ok":
+            sub.challenge_submitted_code = payload.code
+            sub.challenge_attempts = attempts + 1
+            sub.challenge_passed = passed_count
+            sub.challenge_total = total_count
+        else:
+            passed_count = sub.challenge_passed or 0
+            total_count = sub.challenge_total or 0
+        record_exam_event(
+            db,
+            sub.id,
+            "challenge_submitted" if res_status == "ok" else "technical_error",
+            source="challenge",
+            error_kind=None if res_status == "ok" else ("timeout" if res_status == "timeout" else "infra"),
+            payload={
+                "status": res_status,
+                "attempt": sub.challenge_attempts or 0,
+                "passed": passed_count,
+                "total": total_count,
+            },
+        )
         record_agent_trace(sub, trace)
         db.commit()
 
         return ChallengeResult(
-            passed=(total_count > 0 and passed_count == total_count),
+            passed=(res_status == "ok" and total_count > 0 and passed_count == total_count),
             tests_passed=passed_count,
             tests_total=total_count,
         )
@@ -1073,6 +1094,18 @@ def get_report(
         if (is_owning_teacher and isinstance(ex_state_for_report, dict))
         else None
     )
+    bughunt_summary: dict | None = None
+    if is_owning_teacher and isinstance(ex_state_for_report, dict):
+        bh = ex_state_for_report.get("bug_hunt")
+        if isinstance(bh, dict) and bh.get("buggy_code"):
+            bughunt_summary = {
+                "target_file": bh.get("target_file"),
+                "mutation_type": bh.get("mutation_type"),
+                "attempts_used": int(bh.get("attempts_used") or 0),
+                "fixed": bool(bh.get("fixed")),
+                "last_result": bh.get("last_result"),
+                "started_at": bh.get("started_at"),
+            }
     return ReportResponse(
         report_id=report.id,
         submission_id=sub.id,
@@ -1098,6 +1131,7 @@ def get_report(
         coverage_summary=CoverageSummaryOut(**cov_summary_raw) if cov_summary_raw else None,
         vscode_typing_proof=typing_proof_raw if isinstance(typing_proof_raw, dict) else None,
         exam_telemetry=exam_telemetry_raw if isinstance(exam_telemetry_raw, dict) else None,
+        bughunt_summary=bughunt_summary,
     )
 
 
@@ -1161,6 +1195,14 @@ def _get_examiner_lock(submission_id: str) -> threading.Lock:
 _get_submission_lock = _get_examiner_lock
 
 
+def _load_submission_locked(db: Session, submission_id: str) -> Submission | None:
+    """Charge une soumission avec verrou transactionnel MySQL (SELECT ... FOR UPDATE) si disponible."""
+    stmt = select(Submission).where(Submission.id == submission_id)
+    if db.bind is not None and db.bind.dialect.name == "mysql":
+        stmt = stmt.with_for_update()
+    return db.scalars(stmt).first()
+
+
 # Etape 5 : demarre (ou reprend) l'entretien adaptatif de l'Agent Examinateur (protege contre double appel concurrent)
 @router.post("/submissions/{submission_id}/examiner/start", response_model=ExaminerStateResponse)
 def start_examiner(
@@ -1220,9 +1262,9 @@ def submit_examiner_answer(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    with _get_submission_lock(submission_id):
+    with _get_examiner_lock(submission_id):
         db.expire_all()
-        sub = db.get(Submission, submission_id)
+        sub = _load_submission_locked(db, submission_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
         assignment, _ = _require_submission_access(sub, current_user, db)
@@ -1239,8 +1281,14 @@ def submit_examiner_answer(
                 status_code=409,
                 detail="Les réponses au QCM classique sont déjà enregistrées et verrouillées pour cette soumission.",
             )
-        if current.get("pending_question") is None:
+        pending = current.get("pending_question")
+        if pending is None:
             raise HTTPException(status_code=409, detail="Aucune question en attente : démarrez d'abord l'entretien.")
+        if payload.question_id and pending.get("id") != payload.question_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Cette question a déjà été traitée ou ne correspond plus à la question active.",
+            )
 
         target_image = (
             assignment.docker_image
@@ -1259,6 +1307,122 @@ def submit_examiner_answer(
             free_text_note=payload.free_text_note,
         )
         return _serialize_examiner_state(sub.id, state)
+
+
+@router.get("/submissions/{submission_id}/examiner/journal")
+def get_examiner_journal(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Consulte le journal persistant des preuves (examination_events) de la soumission."""
+    sub = db.get(Submission, submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    _assignment, is_owning_teacher = _require_submission_access(sub, current_user, db)
+    events = list_exam_events(db, sub.id, limit=200)
+    # Ne jamais exposer les reponses attendues d'une question active a l'etudiant
+    if not is_owning_teacher:
+        sanitized: list[dict] = []
+        for ev in events:
+            payload = dict(ev["payload"])
+            if ev["event_type"] == "proof_executed":
+                payload = {
+                    "proof_key": payload.get("proof_key"),
+                    "function": (payload.get("proof") or {}).get("function"),
+                    "file": (payload.get("proof") or {}).get("file"),
+                    "ok": (payload.get("proof") or {}).get("ok"),
+                }
+            elif ev["event_type"] == "mutation_generated":
+                payload = {
+                    "id": payload.get("id"),
+                    "target_file": payload.get("target_file"),
+                    "target_function": payload.get("target_function"),
+                    "target_lineno": payload.get("target_lineno"),
+                    "mutation_type": payload.get("mutation_type"),
+                }
+            sanitized.append({**ev, "payload": payload})
+        events = sanitized
+    return {"submission_id": sub.id, "count": len(events), "events": events}
+
+
+@router.post("/submissions/{submission_id}/questions/mutation", response_model=QuestionPublic)
+def generate_mutation_qlc(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Genere une question differentielle basee sur une mutation AST verifiee en sandbox."""
+    from app.questions.generator import generate_differential_mutation_question
+
+    with _get_examiner_lock(submission_id):
+        db.expire_all()
+        sub = _load_submission_locked(db, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        assignment, _ = _require_submission_access(sub, current_user, db)
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
+        if not assignment:
+            raise HTTPException(status_code=404, detail="TP introuvable.")
+
+        effective_target = _effective_target_file(sub, assignment)
+        source_code = _resolve_file_source(sub, effective_target) or sub.source_code_snapshot or ""
+        target_image = (
+            assignment.docker_image
+            if (assignment.image_status == "ready" and assignment.docker_image)
+            else None
+        )
+        public_cases = _parse_json_list(getattr(assignment, "public_test_cases_json", None))
+        mut_q = generate_differential_mutation_question(
+            source_code=source_code,
+            target_file=effective_target,
+            adapter=get_language_adapter(docker_image=target_image, language=assignment.language or "python"),
+            public_test_cases=public_cases,
+            files_snapshot_json=sub.files_snapshot_json,
+            seed_key=sub.id,
+        )
+        if mut_q is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Aucune question différentielle vérifiable n'a pu être générée pour cette soumission.",
+            )
+
+        record_exam_event(
+            db,
+            sub.id,
+            "mutation_generated",
+            source="qlc",
+            error_kind=mut_q.get("mutated_error_kind"),
+            payload={
+                "id": mut_q["id"],
+                "target_file": mut_q["target_file"],
+                "target_function": mut_q["target_function"],
+                "target_lineno": mut_q["target_lineno"],
+                "mutation_type": mut_q["mutation_type"],
+                "correct_answer": mut_q["correct_answer"],
+                "evidence": mut_q["execution_evidence"],
+            },
+        )
+        db.commit()
+
+        snippet, start_line = _extract_function_snippet(
+            source_code, mut_q["target_function"], mut_q["target_lineno"]
+        )
+        return QuestionPublic(
+            question_id=mut_q["id"],
+            type=mut_q["type"],
+            target=QuestionTarget(
+                file=mut_q["target_file"],
+                function=mut_q["target_function"],
+                lineno=mut_q["target_lineno"],
+            ),
+            text=mut_q["prompt_text"],
+            choices=mut_q["choices"],
+            computed_by=mut_q["computed_by"],
+            code_snippet=snippet,
+            start_lineno=start_line,
+        )
 
 
 # Spec 01 (#18) : signaux neutres de correlation Mode Audit -> TP (strictement reserve au prof proprietaire)
@@ -1446,14 +1610,14 @@ def _check_tutor_eligibility(
     if is_teacher or current_user.role != "student":
         return (
             False,
-            "Le Tuteur IA post-TP est réservé uniquement aux étudiants après la fin de leur TP.",
+            "Le Tuteur IA post-TP est rÃ©servÃ© uniquement aux Ã©tudiants aprÃ¨s la fin de leur TP.",
             assignment,
         )
 
     if not is_evaluation_complete(sub):
         return (
             False,
-            "Le Tuteur IA est verrouillé tant que votre TP (entretien de compréhension et défi de modification) n'est pas entièrement terminé.",
+            "Le Tuteur IA est verrouillÃ© tant que votre TP (entretien de comprÃ©hension et dÃ©fi de modification) n'est pas entiÃ¨rement terminÃ©.",
             assignment,
         )
 
@@ -1468,7 +1632,7 @@ def _check_tutor_eligibility(
         if not is_evaluation_complete(other):
             return (
                 False,
-                f"Le Tuteur IA est temporairement verrouillé car vous avez une évaluation en cours sur le TP « {other.assignment_id} ». Terminez-la d'abord.",
+                f"Le Tuteur IA est temporairement verrouillÃ© car vous avez une Ã©valuation en cours sur le TP Â« {other.assignment_id} Â». Terminez-la d'abord.",
                 assignment,
             )
 
@@ -1584,7 +1748,7 @@ def tutor_chat(
     """
     message = payload.message.strip()
     if not message:
-        raise HTTPException(status_code=400, detail="Le message ne peut pas être vide.")
+        raise HTTPException(status_code=400, detail="Le message ne peut pas Ãªtre vide.")
 
     sub = db.get(Submission, payload.submission_id)
     if not sub:
@@ -1600,7 +1764,7 @@ def tutor_chat(
         if not callable(chat_method):
             raise HTTPException(
                 status_code=501,
-                detail="Le client IA ne possède pas de méthode chat().",
+                detail="Le client IA ne possÃ¨de pas de mÃ©thode chat().",
             )
 
         history = [
@@ -1619,7 +1783,7 @@ def tutor_chat(
         if not isinstance(answer, str) or not answer.strip():
             raise HTTPException(
                 status_code=502,
-                detail="Le client IA a renvoyé une réponse invalide.",
+                detail="Le client IA a renvoyÃ© une rÃ©ponse invalide.",
             )
 
         return TutorChatResponse(

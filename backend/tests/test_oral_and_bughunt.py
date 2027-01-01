@@ -166,3 +166,107 @@ def test_oral_defense_adaptive_followup_and_teacher_oral_sheet():
         assert rep.status_code == 200, rep.text
         free_answers = rep.json()["oral_sheet"]["free_text_answers"]
         assert any("[Soutenance orale" in item["question"] for item in free_answers)
+
+
+def test_bughunt_rejects_infra_baseline_and_mutations_and_marks_eval_infra_error():
+    import pytest
+
+    class _InfraBaselineAdapter:
+        supports_server_side_cases = True
+
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+
+    # 1. Baseline entierement en erreur technique -> ValueError propre (jamais stockee dans verification_cases)
+    with pytest.raises(ValueError, match="référence fiable"):
+        BugHuntAgent(_InfraBaselineAdapter()).generate_bug_hunt(
+            source_code=SAMPLE_STATS_CODE,
+            target_file="stats.py",
+        )
+
+    # 2. Mutation qui provoque un TimeoutError sandbox -> ignoree (jamais retenue comme bug verifie)
+    class _TimeoutMutantAdapter:
+        supports_server_side_cases = True
+
+        def call_function(self, repo_dir, target_file, func_name, args):
+            src = (repo_dir / target_file).read_text(encoding="utf-8")
+            # La 1re mutation (<=/<) renvoie TimeoutError sandbox : doit etre rejetee !
+            if "0 < n <= 20" in src or "0 <= n < 20" in src:
+                return {"ok": False, "value": None, "exception": "TimeoutError", "error_kind": "timeout"}
+            return {"ok": True, "value": "10", "exception": None}
+
+    with pytest.raises(ValueError):
+        BugHuntAgent(_TimeoutMutantAdapter()).generate_bug_hunt(
+            source_code=SAMPLE_STATS_CODE,
+            target_file="stats.py",
+        )
+
+    # 3. Panne technique pendant evaluate_fix() -> status="infra_error", fixed=False, trace="error"
+    eval_res, trace = BugHuntAgent(_InfraBaselineAdapter()).evaluate_fix(
+        buggy_code=SAMPLE_STATS_CODE,
+        repaired_code=SAMPLE_STATS_CODE,
+        target_file="stats.py",
+        verification_cases=[
+            {"function": "moyenne", "args": [[10, 20]], "expected_ok": True, "expected_value": "15.0"}
+        ],
+    )
+    assert eval_res["status"] == "infra_error"
+    assert eval_res["fixed"] is False
+    assert eval_res["infra_errors"] == 1
+    assert trace.status == "error"
+
+
+def test_challenge_and_bughunt_preserve_score_and_attempts_on_infra_error():
+    from unittest.mock import patch
+
+    with TestClient(app) as client:
+        headers = make_student_headers("Preserve Score")
+        sub_id = _create_ready_submission(client, headers)
+
+        ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=headers).json()
+        # 1er essai reussi partiel/complet en mode mock
+        ok_code = (
+            "def moyenne(notes):\n"
+            "    if any(n is None for n in notes):\n"
+            "        notes = [n for n in notes if n is not None]\n"
+            "    if not notes:\n"
+            "        raise ValueError('vide')\n"
+            "    return sum(notes) / len(notes)\n"
+        )
+        r1 = client.post(f"/api/submissions/{sub_id}/challenge", headers=headers, json={"code": ok_code})
+        assert r1.status_code == 200 and r1.json()["tests_passed"] == 4
+
+        # 2e essai victime d'une panne sandbox -> ne doit NI ecraser 4/4 NI consommer un essai !
+        class _BrokenAdapter(MockPythonAdapter):
+            def run_challenge_tests(self, **_kwargs):
+                return {"status": "error", "passed": 0, "total": 0}
+
+        with patch("app.api.routes.get_language_adapter", return_value=_BrokenAdapter()):
+            r2 = client.post(f"/api/submissions/{sub_id}/challenge", headers=headers, json={"code": ch["starter_code"]})
+        assert r2.status_code == 200
+        assert r2.json()["tests_passed"] == 4
+        assert r2.json()["tests_total"] == 4
+        ch_after = client.get(f"/api/submissions/{sub_id}/challenge", headers=headers).json()
+        assert ch_after["attempts_used"] == 1
+
+        # Bug Hunt : panne technique dans evaluate_fix ne consomme pas attempts_used et n'ecrase pas 4/4
+        r_start = client.post(f"/api/submissions/{sub_id}/bug-hunt/start", headers=headers)
+        assert r_start.status_code == 200
+
+        class _InfraEvalAdapter:
+            supports_server_side_cases = True
+
+            def call_function(self, _repo_dir, _target_file, _func_name, _args):
+                return {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+
+        with patch("app.api.oral_bughunt_routes.get_language_adapter", return_value=_InfraEvalAdapter()):
+            r_bh = client.post(
+                f"/api/submissions/{sub_id}/bug-hunt/submit",
+                headers=headers,
+                json={"code": ch["starter_code"]},
+            )
+        assert r_bh.status_code == 200
+        body = r_bh.json()
+        assert body["status"] == "infra_error"
+        assert body["attempts_used"] == 0
+        assert body["fixed"] is False

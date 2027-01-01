@@ -246,3 +246,46 @@ def test_audit_correlation_emits_neutral_signal_on_matching_tp_submission():
         rep_body = rep.json()
         assert "audit_correlation_signal" in rep_body["flags"]
         assert "Signal contextuel" in rep_body["explanation"]
+
+
+def test_spec_audit_fail_closed_zero_tests_score_and_second_failure_reason():
+    from app.agents.spec_audit_agent import SpecAuditAgent
+
+    class _InfraErrorAdapter:
+        supports_server_side_cases = True
+
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "SandboxError",
+                "error_kind": "infra",
+                "error": "ValueError leaked in stderr",
+            }
+
+    files = [{"path": "mod.py", "content": "def calc(x):\n    return x\n"}]
+    specs = "EX-01 : calc([]) doit lever ValueError\n"
+
+    # 1. Erreur infra dont stderr contient "ValueError" -> JAMAIS verifiee, classee non_verifiee, score test=0/60
+    report, traces = SpecAuditAgent(_InfraErrorAdapter()).audit_project(files=files, specs_text=specs)
+    assert report["requirements"][0]["status"] == "non_verifiee"
+    assert report["coverage_counts"] == {"verifiee": 0, "en_echec": 0, "non_verifiee": 1}
+    assert report["tests_summary"]["total"] == 0
+    # Aucune faille statique -> 40.0 max (0/60 test points tant que 0 test execute !)
+    assert report["overall_score"] == 40.0
+    assert traces[-1].status == "error"
+
+    # 2. Premier test OK, deuxieme en echec -> reason_fr cite bien le 2e test echoue
+    class _PassThenFailAdapter:
+        supports_server_side_cases = True
+
+        def call_function(self, _repo_dir, _target_file, _func_name, args):
+            if args == [1]:
+                return {"ok": True, "value": "2", "exception": None}
+            return {"ok": True, "value": "999", "exception": None}
+
+    specs_two = "EX-01 : calc(1) == 2 et calc(2) == 4\n"
+    report2, _ = SpecAuditAgent(_PassThenFailAdapter()).audit_project(files=files, specs_text=specs_two)
+    req2 = report2["requirements"][0]
+    assert req2["status"] == "en_echec"
+    assert "999" in req2["reason_fr"]

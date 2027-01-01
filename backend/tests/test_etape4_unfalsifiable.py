@@ -221,3 +221,71 @@ def test_auto_missing_target_file_not_counted_as_passed(tmp_path: Path):
     assert res["passed"] == 0
     assert res["failed"] == 1
     assert res["case_results"][0]["outcome"] == "error"
+
+
+@pytest.mark.parametrize(
+    "probe_result,expected",
+    [
+        ({"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}, "SandboxError"),
+        ({"ok": False, "value": None, "exception": "ModuleLoadError", "error_kind": "infra"}, "ModuleLoadError"),
+        ({"ok": False, "value": None, "exception": "InvalidTargetPath", "error_kind": "infra"}, "InvalidTargetPath"),
+        ({"ok": False, "value": None, "exception": "InvalidProbeArgs", "error_kind": "infra"}, "InvalidProbeArgs"),
+        ({"ok": False, "value": None, "exception": "FileNotFoundError", "error_kind": "infra"}, "FileNotFoundError"),
+        ({"ok": False, "value": None, "exception": "TimeoutError", "error_kind": "timeout"}, "TimeoutError"),
+        # Retrocompatibilite sans error_kind : toujours refuse
+        ({"ok": False, "value": None, "exception": "SandboxError"}, "SandboxError"),
+        ({"ok": False, "value": None, "exception": "TimeoutError"}, "TimeoutError"),
+        # Fail-closed : noms reserves forces en infra et error_kind inconnu rejete
+        ({"ok": False, "value": None, "exception": "SandboxError", "error_kind": "student"}, "SandboxError"),
+        ({"ok": False, "value": None, "exception": "ModuleLoadError", "error_kind": "student"}, "ModuleLoadError"),
+        ({"ok": False, "value": None, "exception": "InvalidTargetPath", "error_kind": "student"}, "InvalidTargetPath"),
+        ({"ok": False, "value": None, "exception": "InvalidProbeArgs", "error_kind": "student"}, "InvalidProbeArgs"),
+        ({"ok": False, "value": None, "exception": "ResultTooLarge", "error_kind": "student"}, "ResultTooLarge"),
+        ({"ok": False, "value": None, "exception": "ValueError", "error_kind": "corrupted"}, "ValueError"),
+        ({"ok": "not_bool", "value": None, "exception": "ValueError", "error_kind": "student"}, "ValueError"),
+    ],
+)
+def test_infra_and_sandbox_timeout_never_count_as_passed(tmp_path: Path, probe_result: dict, expected: str):
+    (tmp_path / "stats.py").write_text("def f():\n    return 1\n", encoding="utf-8")
+
+    class _FakeAdapter:
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return dict(probe_result)
+
+    assert not values_match(probe_result, expected, is_exception=True)
+
+    res = evaluate_cases_server_side(
+        _FakeAdapter(),
+        tmp_path,
+        "stats.py",
+        [{"name": "cas_err", "function": "f", "args": [], "expected": expected, "is_exception": True}],
+    )
+    assert res["passed"] == 0
+    assert res["failed"] == 1
+    assert res["total"] == 1
+    if probe_result.get("exception") == "TimeoutError":
+        assert res["status"] == "timeout"
+    else:
+        assert res["status"] == "ok"
+
+
+def test_student_timeout_error_still_matches_expected_exception(tmp_path: Path):
+    (tmp_path / "stats.py").write_text("def f():\n    raise TimeoutError('metier')\n", encoding="utf-8")
+
+    student_probe = {"ok": False, "value": None, "exception": "TimeoutError", "error_kind": "student"}
+
+    class _StudentTimeoutAdapter:
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return dict(student_probe)
+
+    assert values_match(student_probe, "TimeoutError", is_exception=True)
+    res = evaluate_cases_server_side(
+        _StudentTimeoutAdapter(),
+        tmp_path,
+        "stats.py",
+        [{"name": "cas_timeout_metier", "function": "f", "args": [], "expected": "TimeoutError", "is_exception": True}],
+    )
+    assert res["status"] == "ok"
+    assert res["passed"] == 1
+    assert res["failed"] == 0
+    assert res["total"] == 1

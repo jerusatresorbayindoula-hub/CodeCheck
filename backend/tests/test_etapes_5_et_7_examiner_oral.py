@@ -140,3 +140,115 @@ def test_examiner_adapts_on_wrong_answer_and_varies_between_students():
         analytics = client.get("/api/analytics/class?assignment_id=tp1", headers=teacher_headers).json()
         assert analytics["total_submissions"] >= 2
         assert len(analytics["most_missed_cases"]) >= 1
+
+
+def test_examiner_handles_error_kind_student_timeout_and_technical_abort():
+    """Verifie : rejet infra/timeout, conservation TimeoutError metier et arret technique distinct."""
+
+    class _AlwaysInfraAdapter(MockPythonAdapter):
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return {"ok": False, "value": None, "exception": "TimeoutError", "error_kind": "timeout"}
+
+    class _StudentTimeoutAdapter(MockPythonAdapter):
+        def call_function(self, _repo_dir, _target_file, _func_name, _args):
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "TimeoutError",
+                "error_kind": "student",
+                "evidence": "moyenne([1]) -> TimeoutError",
+            }
+
+    class _FallbackOnlyLLM:
+        is_remote_llm = False
+
+        def decide_examiner_step(self, proofs=None, journal=None, **_kwargs):
+            if proofs and "p1" in proofs:
+                asked = any(
+                    isinstance(e.get("choix"), dict)
+                    and e["choix"].get("outil") == "interroger"
+                    and e["choix"].get("preuve") == "p1"
+                    for e in (journal or [])
+                )
+                if not asked:
+                    return {
+                        "outil": "interroger",
+                        "preuve": "p1",
+                        "question": "Que lève moyenne([1]) ?",
+                        "choices": ["TimeoutError", "0", "None", "1"],
+                        "free_text": False,
+                        "raison": "test",
+                    }
+            return {"outil": "executer", "fonction": "moyenne", "args": [[1]], "raison": "test"}
+
+    with TestClient(app) as client:
+        headers_a = make_student_headers("Exam Infra Abort")
+        sub_abort = client.post(
+            "/api/submissions",
+            headers=headers_a,
+            json={"assignment_id": "tp1", "repo_url": "local://bon", "student_name": "Exam Infra Abort"},
+        ).json()["submission_id"]
+
+        headers_b = make_student_headers("Exam Student Timeout")
+        sub_student = client.post(
+            "/api/submissions",
+            headers=headers_b,
+            json={"assignment_id": "tp1", "repo_url": "local://bon", "student_name": "Exam Student Timeout"},
+        ).json()["submission_id"]
+
+    import json as _json
+
+    with SessionLocal() as db:
+        s_a = db.get(Submission, sub_abort)
+        tp_a = db.get(Assignment, s_a.assignment_id)
+        st_abort = ExaminerAgent(adapter=_AlwaysInfraAdapter(), llm=_FallbackOnlyLLM()).advance_until_question_or_done(
+            db, s_a, tp_a
+        )
+        assert st_abort["status"] == "concluded"
+        assert st_abort.get("technical_failure") is True
+        assert st_abort["proofs"] == {}
+        assert "erreur technique" in st_abort["bilan"].lower()
+        traces = _json.loads(s_a.agent_trace_json or "[]")
+        assert traces[-1]["status"] == "error"
+
+        # TimeoutError metier (error_kind="student") accepte, error_kind persiste, note juste dans submit_answer
+        s_b = db.get(Submission, sub_student)
+        tp_b = db.get(Assignment, s_b.assignment_id)
+        ex_b = ExaminerAgent(adapter=_StudentTimeoutAdapter(), llm=_FallbackOnlyLLM())
+        st_b = ex_b.advance_until_question_or_done(db, s_b, tp_b)
+        assert st_b["pending_question"] is not None
+        pkey = st_b["pending_question"]["proof_key"]
+        assert st_b["proofs"][pkey]["error_kind"] == "student"
+
+        st_b2 = ex_b.submit_answer(db, s_b, tp_b, given_answer="TimeoutError")
+        assert st_b2["history"][0]["is_correct"] is True
+
+        # Fail-closed : si une preuve heitee contient SandboxError/infra, egalite brute ne valide PAS
+        st_b2["proofs"]["p_legacy"] = {
+            "function": "moyenne",
+            "file": "stats.py",
+            "args": [[1]],
+            "ok": False,
+            "error_kind": "infra",
+            "result": "SandboxError",
+            "evidence": "moyenne([1]) -> SandboxError",
+            "lineno": 1,
+        }
+        st_b2["status"] = "in_progress"
+        st_b2["pending_question"] = {
+            "id": "exam-legacy",
+            "proof_key": "p_legacy",
+            "function": "moyenne",
+            "file": "stats.py",
+            "lineno": 1,
+            "question": "Legacy?",
+            "choices": ["SandboxError", "0", "None", "1"],
+            "free_text": False,
+            "reason": "",
+            "code_snippet": "",
+            "start_lineno": 1,
+        }
+        s_b.examiner_state_json = _json.dumps(st_b2, ensure_ascii=False)
+        db.commit()
+        st_b3 = ex_b.submit_answer(db, s_b, tp_b, given_answer="SandboxError")
+        assert st_b3["history"][-1]["is_correct"] is False

@@ -1,5 +1,8 @@
 import json
 import logging
+import shutil
+import tempfile
+import time
 from pathlib import Path
 
 from app.agents.base import AgentStepTrace, record_agent_trace
@@ -22,6 +25,63 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "ready": set(),
     "failed": set(),
 }
+
+
+def _parse_requirements_json(raw: str | None) -> list[dict]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [r for r in parsed if isinstance(r, dict)]
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return []
+
+
+def _parse_requirement_map(raw_mapping: str | None) -> dict[str, str]:
+    if not raw_mapping:
+        return {}
+    try:
+        parsed = json.loads(raw_mapping)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    req_map: dict[str, str] = {}
+    if isinstance(parsed, list):
+        for entry in parsed:
+            if not isinstance(entry, dict):
+                continue
+            tname = str(entry.get("test_name") or entry.get("test") or "").strip()
+            rid = str(entry.get("requirement_id") or "").strip()
+            if tname and rid:
+                req_map[tname] = rid
+    elif isinstance(parsed, dict):
+        for k, v in parsed.items():
+            tname = str(k or "").strip()
+            rid = str(v or "").strip()
+            if tname and rid:
+                req_map[tname] = rid
+    return req_map
+
+
+def _apply_requirement_coverage(
+    test_res: dict,
+    requirements: list[dict],
+    suite_status: str,
+) -> None:
+    if not requirements:
+        return
+    case_results = test_res.get("case_results")
+    if not isinstance(case_results, list):
+        case_results = []
+    cov = build_requirement_coverage(
+        requirements=requirements,
+        test_results=case_results,
+        execution_status=test_res.get("status"),
+        test_suite_status=suite_status,
+    )
+    test_res["requirements_coverage"] = cov["requirements"]
+    test_res["coverage_summary"] = cov["summary"]
 
 
 def transition_status(
@@ -178,7 +238,7 @@ class OrchestratorAgent:
                     transition_status(
                         sub,
                         "failed",
-                        "Aucune fonction analysable trouvée dans le dépôt.",
+                        q_trace.summary or "Aucune fonction analysable trouvée dans le dépôt.",
                     )
                     db.commit()
                     return
