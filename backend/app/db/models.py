@@ -276,3 +276,14 @@ class SandboxUsage(Base):
     user_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     usage_date: Mapped[date] = mapped_column(Date, primary_key=True)
     executions: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class GitHubWebhookMapping(Base):
+    __tablename__ = "github_webhook_mappings"
+
+    repository_full_name: Mapped[str] = mapped_column(String(300), primary_key=True)
+    assignment_id: Mapped[str] = mapped_column(
+        ForeignKey("assignments.id", ondelete="CASCADE")
+    )
+    student_github_login: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
