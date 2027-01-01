@@ -1,6 +1,7 @@
 import hmac
 import logging
 import re
+import ssl
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
@@ -29,6 +30,8 @@ from app.db.models import ClassRoom, RevokedToken, User
 
 logger = logging.getLogger("codecheck.auth")
 router = APIRouter(prefix="/api/auth", tags=["Authentification"])
+# Utilise le magasin de certificats systeme (Windows/macOS/Linux) avec verification TLS stricte
+_SYSTEM_SSL_CONTEXT = ssl.create_default_context()
 
 
 class TeacherRegisterRequest(BaseModel):
@@ -198,6 +201,11 @@ def _is_github_oauth_configured() -> bool:
 @router.get("/github/status")
 def github_oauth_status():
     configured = _is_github_oauth_configured()
+    login_url = "/api/auth/github/login"
+    if configured and config.GITHUB_REDIRECT_URI:
+        parsed_cb = urllib.parse.urlparse(config.GITHUB_REDIRECT_URI)
+        if parsed_cb.scheme and parsed_cb.netloc:
+            login_url = f"{parsed_cb.scheme}://{parsed_cb.netloc}/api/auth/github/login"
     return {
         "configured": configured,
         "demo_auth_enabled": (
@@ -205,7 +213,7 @@ def github_oauth_status():
             and config.is_demo_environment()
             and not configured
         ),
-        "login_url": "/api/auth/github/login",
+        "login_url": login_url,
     }
 
 
@@ -276,7 +284,8 @@ def github_callback(
                 "code": code,
                 "redirect_uri": config.GITHUB_REDIRECT_URI,
             },
-            timeout=10.0,
+            verify=_SYSTEM_SSL_CONTEXT,
+            timeout=15.0,
         )
         token_data = token_resp.json()
         access_token = token_data.get("access_token")
@@ -289,7 +298,8 @@ def github_callback(
                 "Authorization": f"Bearer {access_token}",
                 "Accept": "application/vnd.github+json",
             },
-            timeout=10.0,
+            verify=_SYSTEM_SSL_CONTEXT,
+            timeout=15.0,
         )
         if user_resp.status_code != 200:
             raise HTTPException(status_code=400, detail="Impossible de lire le profil GitHub.")
@@ -375,7 +385,8 @@ def github_demo_login(request: Request, payload: GithubDemoLoginRequest, db: Ses
         gh_resp = httpx.get(
             f"https://api.github.com/users/{login_clean}",
             headers={"Accept": "application/vnd.github+json"},
-            timeout=6.0,
+            verify=_SYSTEM_SSL_CONTEXT,
+            timeout=10.0,
         )
     except Exception as exc:
         logger.warning("Verification GitHub impossible pour %s : %s", login_clean, exc)

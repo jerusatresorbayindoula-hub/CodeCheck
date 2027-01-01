@@ -372,11 +372,15 @@ const DEPENDENCY_CATALOG: {
   },
 ];
 
+type TestCaseKind = "normal" | "edge" | "exception" | "requirement";
+
 interface CaseRow {
   functionName: string;
   argsJson: string;
   expected: string;
   isException: boolean;
+  testType?: TestCaseKind;
+  requirementId?: string;
 }
 
 function parseDependenciesInput(raw: string): string[] {
@@ -422,12 +426,17 @@ function parseCaseRows(
       throw new Error(`${label} #${i + 1} : ${t("erreurArguments")}`);
     }
 
+    const kindPrefix = r.testType || (r.isException ? "exception" : "normal");
+    const isExc = r.isException || kindPrefix === "exception";
+    const reqTag = (r.requirementId || "").trim();
+
     result.push({
-      name: `${label.toLowerCase().replace(/\s+/g, "_")}_${i + 1}_${r.functionName.trim()}`,
+      name: `${kindPrefix}_${i + 1}_${r.functionName.trim()}`,
       function: r.functionName.trim(),
       args: parsedArgs,
       expected: r.expected.trim(),
-      is_exception: r.isException,
+      is_exception: isExc,
+      ...(reqTag ? { requirement_id: reqTag } : {}),
     });
   }
 
@@ -694,30 +703,87 @@ function CreerTpPage() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() =>
-              setRows([
-                ...rows,
-                { functionName: "", argsJson: "[]", expected: "", isException: false },
-              ])
-            }
-            style={{
-              padding: "6px 10px",
-              borderRadius: "8px",
-              border: "1px solid var(--bleu)",
-              background: "rgba(38, 132, 255, 0.14)",
-              color: "var(--bleu-clair)",
-              fontSize: "12px",
-              fontWeight: 600,
-              cursor: "pointer",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "4px",
-            }}
-          >
-            <Plus size={14} /> {t("ajouterCas")}
-          </button>
+          <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={() =>
+                setRows([
+                  ...rows,
+                  { functionName: "", argsJson: "[]", expected: "", isException: false, testType: "normal", requirementId: "" },
+                ])
+              }
+              style={{
+                padding: "6px 10px",
+                borderRadius: "8px",
+                border: "1px solid var(--bleu)",
+                background: "rgba(38, 132, 255, 0.14)",
+                color: "var(--bleu-clair)",
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "4px",
+              }}
+            >
+              <Plus size={14} /> + Cas normal
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setRows([
+                  ...rows,
+                  { functionName: "", argsJson: "[[]]", expected: "", isException: false, testType: "edge", requirementId: "" },
+                ])
+              }
+              style={{
+                padding: "6px 10px",
+                borderRadius: "8px",
+                border: "1px solid rgba(251, 191, 36, 0.45)",
+                background: "rgba(251, 191, 36, 0.12)",
+                color: "#fcd34d",
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "4px",
+              }}
+            >
+              <Plus size={14} /> + Cas limite
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                setRows([
+                  ...rows,
+                  {
+                    functionName: "",
+                    argsJson: "[[]]",
+                    expected: currentLangMeta.exampleException,
+                    isException: true,
+                    testType: "exception",
+                    requirementId: "",
+                  },
+                ])
+              }
+              style={{
+                padding: "6px 10px",
+                borderRadius: "8px",
+                border: "1px solid rgba(248, 113, 113, 0.45)",
+                background: "rgba(248, 113, 113, 0.12)",
+                color: "#fca5a5",
+                fontSize: "12px",
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "4px",
+              }}
+            >
+              <Plus size={14} /> + Exception
+            </button>
+          </div>
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
@@ -726,11 +792,39 @@ function CreerTpPage() {
               key={idx}
               style={{
                 display: "grid",
-                gridTemplateColumns: "1fr 1.2fr 1fr auto auto",
+                gridTemplateColumns: "110px 1fr 1.1fr 1fr 82px auto",
                 gap: "8px",
                 alignItems: "center",
               }}
             >
+              <select
+                aria-label="Type de test"
+                value={row.testType || (row.isException ? "exception" : "normal")}
+                onChange={(e) => {
+                  const nextType = e.target.value as TestCaseKind;
+                  const copy = [...rows];
+                  copy[idx] = {
+                    ...copy[idx],
+                    testType: nextType,
+                    isException: nextType === "exception",
+                  };
+                  setRows(copy);
+                }}
+                style={{
+                  padding: "8px 6px",
+                  borderRadius: "8px",
+                  border: "1px solid var(--bordure)",
+                  background: "var(--fond-secondaire)",
+                  color: "var(--texte)",
+                  fontSize: "12px",
+                }}
+              >
+                <option value="normal">Normal</option>
+                <option value="edge">Cas limite</option>
+                <option value="exception">Exception</option>
+                <option value="requirement">Exigence</option>
+              </select>
+
               <input
                 type="text"
                 placeholder={t("fonctionPlaceholder")}
@@ -768,27 +862,18 @@ function CreerTpPage() {
                 }}
               />
 
-              <label
-                style={{
-                  fontSize: "12px",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "4px",
-                  whiteSpace: "nowrap",
-                  color: "var(--texte-secondaire)",
+              <input
+                type="text"
+                placeholder="EX-01"
+                title="Identifiant d'exigence optionnel (ex. EX-01)"
+                value={row.requirementId || ""}
+                onChange={(e) => {
+                  const copy = [...rows];
+                  copy[idx] = { ...copy[idx], requirementId: e.target.value };
+                  setRows(copy);
                 }}
-              >
-                <input
-                  type="checkbox"
-                  checked={row.isException}
-                  onChange={(e) => {
-                    const copy = [...rows];
-                    copy[idx] = { ...copy[idx], isException: e.target.checked };
-                    setRows(copy);
-                  }}
-                />
-                {t("exception")}
-              </label>
+                style={{ fontSize: "12px" }}
+              />
 
               <button
                 type="button"
@@ -822,7 +907,21 @@ function CreerTpPage() {
         <h1>{t("titre")}</h1>
         <p className="creer-tp-introduction">{t("introduction")}</p>
 
-        {!isTeacher ? (
+        {user?.role === "student" ? (
+          <div className="creer-tp-indication">
+            <span className="creer-tp-indication-icone">
+              <Lock size={20} strokeWidth={1.8} />
+            </span>
+            <div>
+              <strong>Accès réservé aux enseignants</strong>
+              <p>
+                Vous êtes connecté avec un compte étudiant GitHub. La création de TP est
+                automatiquement bloquée pour les comptes étudiants.{" "}
+                <Link to="/">Retour à l&apos;accueil</Link>.
+              </p>
+            </div>
+          </div>
+        ) : !isTeacher ? (
           <div className="creer-tp-indication">
             <span className="creer-tp-indication-icone">
               <Lock size={20} strokeWidth={1.8} />

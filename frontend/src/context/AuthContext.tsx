@@ -132,7 +132,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const freshStatus = await getGithubStatus();
       setGithubStatus(freshStatus);
       if (freshStatus.configured) {
-        window.location.href = getGithubLoginUrl();
+        window.location.assign(freshStatus.login_url || getGithubLoginUrl());
         return;
       }
       if (freshStatus.demo_auth_enabled) {
@@ -145,7 +145,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       );
     } catch {
       if (githubStatus?.configured) {
-        window.location.href = getGithubLoginUrl();
+        window.location.assign(githubStatus.login_url || getGithubLoginUrl());
         return;
       }
       setAuthNotice(

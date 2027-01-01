@@ -139,7 +139,7 @@ export default function AgentGraphLive({
           <strong>{(snapshot.summary.total_duration_ms / 1000).toFixed(2)} s</strong>
         </span>
         <span>
-          Part déterministe (0 LLM) :{" "}
+          Étapes déterministes :{" "}
           <strong>
             {snapshot.summary.deterministic_steps} / {snapshot.summary.total_steps}{" "}
             étapes

@@ -247,15 +247,22 @@ def _run_alembic_migrations() -> None:
     from alembic.config import Config
 
     from app.config import DATABASE_URL
+    from app.db.models import Base
 
-    cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+    backend_dir = Path(__file__).resolve().parent.parent
+    cfg = Config(str(backend_dir / "alembic.ini"))
+    cfg.set_main_option("script_location", str(backend_dir / "migrations"))
     cfg.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
     tables = set(inspect(engine).get_table_names())
     if tables and "alembic_version" not in tables:
+        Base.metadata.create_all(bind=engine)
         _ensure_schema_columns()
         command.stamp(cfg, "head")
     else:
         command.upgrade(cfg, "head")
+        # Garantit la creation des tables ajoutees apres un stamp initial (ex. revoked_tokens, companion_sessions)
+        Base.metadata.create_all(bind=engine)
+        _ensure_schema_columns()
 
 
 # Initialise les tables MySQL et les donnees de depart au lancement du serveur

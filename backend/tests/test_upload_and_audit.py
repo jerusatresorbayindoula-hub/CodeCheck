@@ -44,14 +44,14 @@ def test_upload_security_blocks_zipslip_symlinks_and_zipbomb():
     except UploadSecurityError as exc:
         assert "symbolique" in str(exc).lower()
 
-    # 3. Anti-ZipBomb (> 50 fichiers)
-    too_many = {f"f_{i}.py": f"x = {i}\n" for i in range(55)}
+    # 3. Anti-ZipBomb (> 150 fichiers)
+    too_many = {f"f_{i}.py": f"x = {i}\n" for i in range(155)}
     zip_many = _make_zip(too_many)
     try:
         extract_safe_zip(zip_many)
         assert False, "Trop de fichiers aurait du etre bloque"
     except UploadSecurityError as exc:
-        assert "50" in str(exc) or "fichiers" in str(exc).lower()
+        assert "150" in str(exc) or "fichiers" in str(exc).lower()
 
 
 def test_submission_upload_zip_runs_full_tp_pipeline():

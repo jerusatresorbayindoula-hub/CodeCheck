@@ -708,7 +708,7 @@ function RapportPage() {
                 <AgentGraphLive submissionId={submissionId} replayMode />
 
                 <section className="rapport-conseils">
-                  <h2>Anomalies regroupées par cause racine (0 LLM)</h2>
+                  <h2>Anomalies regroupées par cause racine</h2>
                   {!fixData || fixData.anomalies_grouped.length === 0 ? (
                     <p style={{ color: "#4ade80", margin: 0 }}>
                       Aucune anomalie de test public détectée sur cette soumission.
@@ -920,7 +920,7 @@ function RapportPage() {
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap", marginBottom: "10px" }}>
                       <h2 style={{ margin: 0, display: "inline-flex", alignItems: "center", gap: "8px" }}>
                         <Shield size={19} style={{ color: "var(--bleu-clair)" }} />
-                        Télémétrie Salle d'Examen (Enseignant — 0 LLM)
+                        Télémétrie Salle d'Examen (Enseignant)
                       </h2>
                       <span
                         style={{
@@ -1006,7 +1006,7 @@ function RapportPage() {
                   <section className="rapport-conseils">
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap", marginBottom: "8px" }}>
                       <h2 style={{ margin: 0 }}>
-                        Signaux de corrélation Mode Audit (0 LLM)
+                        Signaux de corrélation Mode Audit
                       </h2>
                       <span
                         style={{
