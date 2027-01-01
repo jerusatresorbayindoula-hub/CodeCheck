@@ -3,5 +3,24 @@
   "soumettreTP": "Yónnee ab devoir",
   "enseignant": "Jàngalekat",
   "choisirLangue": "Làkk",
-  "outilsIA": "Jumtukaayi IA"
+  "outilsIA": "Jumtukaayi IA",
+  "applications": {
+    "title": "Jumtukaay yi ci CodeCheck",
+    "subtitle": "Yebbal application Desktop walla sampal extension VS Code Companion.",
+    "desktop": {
+      "title": "Desktop — Salle d'Examen & Cockpit",
+      "description": "Mode examen bu fees, seet Alt+Tab, toppatoo focus ak cockpit prof local.",
+      "download": "Yebbal Desktop",
+      "source": "Xool source Desktop",
+      "note": "Binary yi ñuy jëfandikoo dañu leen di tëral ci GitHub Releases. Su binary bennul, jëfandikoo source instructions."
+    },
+    "vscode": {
+      "title": "VS Code Companion",
+      "description": "Ràññeekaay bind, yónnee ci benn bëtt ak débriefing ci VS Code.",
+      "install": "Samp ci VS Code",
+      "vsix": "Versions / VSIX officiel",
+      "source": "Xool source extension",
+      "note": "Lien VS Code bi dafay ubbi install URI. Su extension bi sampul ci Marketplace, yebbal VSIX ci Releases walla sos ko ci source."
+    }
+  }
 }
