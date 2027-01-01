@@ -75,6 +75,7 @@ GITHUB_REDIRECT_URI = os.getenv(
     "GITHUB_REDIRECT_URI",
     "http://localhost:8000/api/auth/github/callback",
 )
+GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "").strip()
 ALLOW_DEMO_AUTH = os.getenv("ALLOW_DEMO_AUTH", "false").lower() in {"1", "true", "yes"}
 
 FRONTEND_ORIGIN = os.getenv("FRONTEND_ORIGIN", "http://localhost:5173")

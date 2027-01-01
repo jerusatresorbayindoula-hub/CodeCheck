@@ -21,6 +21,7 @@ from app.api.routes import router as api_router
 from app.api.skills_routes import router as skills_router
 from app.api.system_routes import router as system_router
 from app.api.trace_routes import router as trace_router
+from app.api.webhook_routes import router as webhook_router
 from app.auth.routes import router as auth_router
 from app.auth.rate_limit import limiter
 from app.auth.security import hash_password
@@ -328,6 +329,7 @@ app.include_router(fix_proof_router)
 app.include_router(skills_router)
 app.include_router(companion_router)
 app.include_router(desktop_router)
+app.include_router(webhook_router)
 
 
 # Route simple pour verifier que le serveur tourne bien

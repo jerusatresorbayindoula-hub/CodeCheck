@@ -25,10 +25,12 @@ import copy
 import json
 import shutil
 import tempfile
+import re
 from pathlib import Path
 from typing import Any
 
 from app.languages.base import LanguageAdapter
+from app.languages.registry import allowed_extensions_for_language, normalize_language
 from app.sandbox.case_evaluator import INFRA_EXCEPTIONS
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
@@ -47,6 +49,86 @@ _BINOP_SWAPS: dict[type[ast.operator], tuple[type[ast.operator], str, str]] = {
     ast.Add: (ast.Sub, "+", "-"),
     ast.Sub: (ast.Add, "-", "+"),
 }
+
+_TEXT_OPERATOR_SWAPS = (
+    ("=== ", "!== ", "==="),
+    ("!== ", "=== ", "!=="),
+    ("==", "!=", "=="),
+    ("!=", "==", "!="),
+    ("<= ", "< ", "<="),
+    (">= ", "> ", ">="),
+    ("&&", "||", "&&"),
+    ("||", "&&", "||"),
+)
+
+
+def _safe_relpath_for_language(raw: str, language: str) -> str | None:
+    try:
+        return normalize_safe_relpath(
+            raw,
+            require_py=False,
+            allowed_extensions=allowed_extensions_for_language(language),
+        )
+    except ValueError:
+        return None
+
+
+def _function_range(source_code: str, fn: dict[str, Any]) -> tuple[int, int] | None:
+    lines = source_code.splitlines(keepends=True)
+    start = max(0, int(fn.get("lineno") or 1) - 1)
+    length = max(1, int(fn.get("length") or 1))
+    if start >= len(lines):
+        return None
+    end = min(len(lines), start + length)
+    char_start = sum(len(line) for line in lines[:start])
+    char_end = sum(len(line) for line in lines[:end])
+    return char_start, char_end
+
+
+def _generate_text_mutations(
+    source_code: str,
+    fn: dict[str, Any],
+    language: str,
+) -> list[tuple[str, int, str, str]]:
+    range_pos = _function_range(source_code, fn)
+    if range_pos is None:
+        return []
+    range_start, range_end = range_pos
+    function_source = source_code[range_start:range_end]
+    mutations: list[tuple[str, int, str, str]] = []
+    patterns = [
+        (r"===|!==|==|!=|<=|>=|&&|\|\|", "comparison"),
+        (r"(?<![+])\+(?![+=])", "plus"),
+        (r"(?<![-])-(?![-=>])", "minus"),
+    ]
+    line_offset = int(fn.get("lineno") or 1)
+    for pattern, kind in patterns:
+        for match in re.finditer(pattern, function_source):
+            orig = match.group(0)
+            if kind == "comparison":
+                swap = {
+                    "===": "!==",
+                    "!==": "===",
+                    "==": "!=",
+                    "!=": "==",
+                    "<=": "<",
+                    ">=": ">",
+                    "&&": "||",
+                    "||": "&&",
+                }.get(orig)
+            elif kind == "plus":
+                swap = "-"
+            else:
+                swap = "+"
+            if not swap:
+                continue
+            mutated_range = function_source[: match.start()] + swap + function_source[match.end():]
+            mutated = source_code[:range_start] + mutated_range + source_code[range_end:]
+            if mutated == source_code:
+                continue
+            line = line_offset + function_source[: match.start()].count("\n")
+            mutations.append((mutated, line, orig, swap))
+    return mutations[:12]
 
 
 def _is_infra_failure(probe: dict[str, Any]) -> bool:
@@ -167,8 +249,7 @@ def generate_mutation_question(
     sources_by_file: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Famille (a) Mutation : prouve en sandbox qu'une mutation d'operateur ligne N change le resultat."""
-    if getattr(adapter, "language", "python") != "python":
-        return None
+    language = normalize_language(getattr(adapter, "language", "python"))
 
     snap_json = _snapshot_files_json(sources_by_file, target_file, source_code)
 
@@ -177,47 +258,53 @@ def generate_mutation_question(
         fn_src = (sources_by_file or {}).get(fn_file, source_code)
         if not fn_src.strip():
             continue
-        try:
-            safe_rel = normalize_safe_relpath(fn_file, require_py=True)
-            tree = ast.parse(fn_src)
-        except (ValueError, SyntaxError):
+        safe_rel = _safe_relpath_for_language(fn_file, language)
+        if safe_rel is None:
             continue
 
-        fn_node = next(
-            (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn["name"]),
-            None,
-        )
-        if fn_node is None:
-            continue
-
-        # Collecte les mutations possibles a l'interieur de cette fonction uniquement
-        mutations: list[tuple[str, int, str, str]] = []
-        cmps = [n for n in ast.walk(fn_node) if isinstance(n, ast.Compare) and len(n.ops) == 1]
-        for idx, cmp_node in enumerate(cmps):
-            swap = _CMP_SWAPS.get(type(cmp_node.ops[0]))
-            if not swap:
+        if language == "python":
+            try:
+                tree = ast.parse(fn_src)
+            except SyntaxError:
                 continue
-            new_cls, orig_op, mut_op = swap
-            cloned = copy.deepcopy(tree)
-            c_fn = next(n for n in cloned.body if isinstance(n, ast.FunctionDef) and n.name == fn["name"])
-            target_cmp = [n for n in ast.walk(c_fn) if isinstance(n, ast.Compare) and len(n.ops) == 1][idx]
-            target_cmp.ops[0] = new_cls()
-            ast.fix_missing_locations(cloned)
-            mut_code = ast.unparse(cloned)
-            if mut_code != fn_src:
-                mutations.append((mut_code, getattr(cmp_node, "lineno", fn["lineno"]), orig_op, mut_op))
+        else:
+            tree = None
 
-        binops = [n for n in ast.walk(fn_node) if isinstance(n, ast.BinOp) and type(n.op) in _BINOP_SWAPS]
-        for idx, bin_node in enumerate(binops):
-            new_cls, orig_op, mut_op = _BINOP_SWAPS[type(bin_node.op)]
-            cloned = copy.deepcopy(tree)
-            c_fn = next(n for n in cloned.body if isinstance(n, ast.FunctionDef) and n.name == fn["name"])
-            target_bin = [n for n in ast.walk(c_fn) if isinstance(n, ast.BinOp) and type(n.op) in _BINOP_SWAPS][idx]
-            target_bin.op = new_cls()
-            ast.fix_missing_locations(cloned)
-            mut_code = ast.unparse(cloned)
-            if mut_code != fn_src:
-                mutations.append((mut_code, getattr(bin_node, "lineno", fn["lineno"]), orig_op, mut_op))
+        mutations: list[tuple[str, int, str, str]] = []
+        if language == "python" and tree is not None:
+            fn_node = next(
+                (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == fn["name"]),
+                None,
+            )
+            if fn_node is None:
+                continue
+            cmps = [n for n in ast.walk(fn_node) if isinstance(n, ast.Compare) and len(n.ops) == 1]
+            for idx, cmp_node in enumerate(cmps):
+                swap = _CMP_SWAPS.get(type(cmp_node.ops[0]))
+                if not swap:
+                    continue
+                new_cls, orig_op, mut_op = swap
+                cloned = copy.deepcopy(tree)
+                c_fn = next(n for n in cloned.body if isinstance(n, ast.FunctionDef) and n.name == fn["name"])
+                target_cmp = [n for n in ast.walk(c_fn) if isinstance(n, ast.Compare) and len(n.ops) == 1][idx]
+                target_cmp.ops[0] = new_cls()
+                ast.fix_missing_locations(cloned)
+                mut_code = ast.unparse(cloned)
+                if mut_code != fn_src:
+                    mutations.append((mut_code, getattr(cmp_node, "lineno", fn["lineno"]), orig_op, mut_op))
+            binops = [n for n in ast.walk(fn_node) if isinstance(n, ast.BinOp) and type(n.op) in _BINOP_SWAPS]
+            for idx, bin_node in enumerate(binops):
+                new_cls, orig_op, mut_op = _BINOP_SWAPS[type(bin_node.op)]
+                cloned = copy.deepcopy(tree)
+                c_fn = next(n for n in cloned.body if isinstance(n, ast.FunctionDef) and n.name == fn["name"])
+                target_bin = [n for n in ast.walk(c_fn) if isinstance(n, ast.BinOp) and type(n.op) in _BINOP_SWAPS][idx]
+                target_bin.op = new_cls()
+                ast.fix_missing_locations(cloned)
+                mut_code = ast.unparse(cloned)
+                if mut_code != fn_src:
+                    mutations.append((mut_code, getattr(bin_node, "lineno", fn["lineno"]), orig_op, mut_op))
+        else:
+            mutations = _generate_text_mutations(fn_src, fn, language)
 
         if not mutations:
             continue
@@ -381,6 +468,173 @@ def _instrument_loop_counter_source(source_code: str, fn_name: str) -> tuple[str
     return ast.unparse(cloned), loop_lineno, wrapper_name
 
 
+def _instrument_multilang_loop_counter(
+    source_code: str,
+    fn: dict[str, Any],
+    language: str,
+) -> tuple[str, int, str] | None:
+    """Instrumente la première boucle for/while d'une fonction dans les 5 langages non-Python."""
+    range_pos = _function_range(source_code, fn)
+    if range_pos is None:
+        return None
+    range_start, range_end = range_pos
+    function_source = source_code[range_start:range_end]
+    loop_pattern = (
+        r"\bfor\s+[^{}]+|while\s*\("
+        if language == "rust"
+        else r"\b(for|while)\s*\("
+    )
+    loop_match = re.search(loop_pattern, function_source)
+    if loop_match is None:
+        return None
+    body_open = function_source.find("{", loop_match.end())
+    if body_open == -1:
+        return None
+    loop_lineno = int(fn.get("lineno") or 1) + function_source[: loop_match.start()].count("\n")
+    fn_name = str(fn.get("name") or "")
+    wrapper_name = f"__cc_count_iters_{fn_name}"
+    nargs = len(fn.get("args") or [])
+
+    if language == "javascript":
+        increment = "_cc_iter_box[0] += 1;"
+        counter = "let _cc_iter_box = [0];"
+        wrapper = (
+            f"function {wrapper_name}(...args) {{ "
+            f"_cc_iter_box[0] = 0; {fn_name}(...args); return _cc_iter_box[0]; }}"
+        )
+        export = (
+            f"export {{ {wrapper_name} }};"
+            if re.search(r"\b(?:import|export)\b", source_code)
+            else f"module.exports.{wrapper_name} = {wrapper_name};"
+        )
+        mutated = (
+            source_code[:range_start]
+            + function_source[: body_open + 1]
+            + " "
+            + increment
+            + function_source[body_open + 1:]
+            + source_code[range_end:]
+        )
+        return counter + "\n" + mutated + "\n" + wrapper + "\n" + export, loop_lineno, wrapper_name
+
+    if language == "php":
+        increment = "$_cc_iter_box += 1;"
+        counter = "$_cc_iter_box = 0;"
+        wrapper = (
+            f"function {wrapper_name}(...$args) {{ "
+            f"global $_cc_iter_box; $_cc_iter_box = 0; {fn_name}(...$args); return $_cc_iter_box; }}"
+        )
+        mutated = (
+            source_code[:range_start]
+            + function_source[: body_open + 1]
+            + " "
+            + increment
+            + function_source[body_open + 1:]
+            + source_code[range_end:]
+        )
+        return counter + "\n" + mutated + "\n" + wrapper, loop_lineno, wrapper_name
+
+    if language == "dart":
+        increment = "_cc_iter_box += 1;"
+        counter = "int _cc_iter_box = 0;"
+        call_args = ", ".join(f"args[{i}]" for i in range(nargs))
+        wrapper = (
+            f"int {wrapper_name}(List<dynamic> args) {{ "
+            f"_cc_iter_box = 0; {fn_name}({call_args}); return _cc_iter_box; }}"
+        )
+        mutated = (
+            source_code[:range_start]
+            + function_source[: body_open + 1]
+            + " "
+            + increment
+            + function_source[body_open + 1:]
+            + source_code[range_end:]
+        )
+        return counter + "\n" + mutated + "\n" + wrapper, loop_lineno, wrapper_name
+
+    if language == "java":
+        method_re = re.compile(
+            r"(?:public|protected|private)?\s*(?:static\s+)?(?:final\s+)?(?:synchronized\s+)?"
+            r"(?:<[^>]+>\s+)?(?:[A-Za-z_][A-Za-z0-9_<>\[\], ?]*?)\s+"
+            + re.escape(fn_name)
+            + r"\s*\(([^)]*)\)\s*(?:throws\s+[A-Za-z0-9_.,\s]+)?\{"
+        )
+        method_match = method_re.search(source_code)
+        if method_match is None:
+            return None
+        params = [p.strip() for p in method_match.group(1).split(",") if p.strip()]
+        typed_params: list[tuple[str, str]] = []
+        for idx, param in enumerate(params):
+            match = re.match(r"(.+?)\s+([A-Za-z_][A-Za-z0-9_]*)$", param)
+            if match is None:
+                return None
+            typed_params.append((match.group(1).strip(), f"arg{idx}"))
+        class_match = re.search(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)", source_code)
+        if class_match is None:
+            return None
+        class_name = class_match.group(1)
+        is_static = "static" in method_match.group(0)
+        call_target = f"{class_name}.{fn_name}" if is_static else f"new {class_name}().{fn_name}"
+        call_args = ", ".join(name for _, name in typed_params)
+        wrapper_params = ", ".join(f"{typ} {name}" for typ, name in typed_params)
+        wrapper = (
+            f"public static int {wrapper_name}({wrapper_params}) {{ "
+            f"_cc_iter_box = 0; {call_target}({call_args}); return _cc_iter_box; }}"
+        )
+        counter = "static int _cc_iter_box = 0;"
+        increment = "_cc_iter_box += 1;"
+        mutated = (
+            source_code[:range_start]
+            + function_source[: body_open + 1]
+            + " "
+            + increment
+            + function_source[body_open + 1:]
+            + source_code[range_end:]
+        )
+        last_brace = mutated.rfind("}")
+        if last_brace == -1:
+            return None
+        inserted = mutated[:last_brace] + "\n" + counter + "\n" + wrapper + "\n" + mutated[last_brace:]
+        return inserted, loop_lineno, wrapper_name
+
+    if language == "rust":
+        fn_re = re.compile(
+            r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+"
+            + re.escape(fn_name)
+            + r"\s*\(([^)]*)\)\s*(?:->\s*[^\\{]+)?\{"
+        )
+        fn_match = fn_re.search(source_code)
+        if fn_match is None:
+            return None
+        params = [p.strip() for p in fn_match.group(1).split(",") if p.strip()]
+        typed_params: list[tuple[str, str]] = []
+        for idx, param in enumerate(params):
+            match = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+)$", param)
+            if match is None:
+                return None
+            typed_params.append((match.group(2).strip(), f"arg{idx}"))
+        wrapper_params = ", ".join(f"{name}: {typ}" for typ, name in typed_params)
+        call_args = ", ".join(name for _, name in typed_params)
+        wrapper = (
+            f"pub fn {wrapper_name}({wrapper_params}) -> i32 {{ "
+            f"unsafe {{ _CC_ITER_BOX = 0; }} {fn_name}({call_args}); "
+            f"unsafe {{ _CC_ITER_BOX }} }}"
+        )
+        counter = "static mut _CC_ITER_BOX: i32 = 0;"
+        increment = "unsafe { _CC_ITER_BOX += 1; }"
+        mutated = (
+            source_code[:range_start]
+            + function_source[: body_open + 1]
+            + " "
+            + increment
+            + function_source[body_open + 1:]
+            + source_code[range_end:]
+        )
+        return counter + "\n" + mutated + "\n" + wrapper, loop_lineno, wrapper_name
+
+    return None
+
+
 def generate_iteration_count_question(
     *,
     repo_dir: Path,
@@ -392,8 +646,7 @@ def generate_iteration_count_question(
     sources_by_file: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     """Famille (c) Comptage d'iterations : compte reellement les tours de boucle en sandbox isolee."""
-    if getattr(adapter, "language", "python") != "python":
-        return None
+    language = normalize_language(getattr(adapter, "language", "python"))
 
     snap_json = _snapshot_files_json(sources_by_file, target_file, source_code)
 
@@ -402,12 +655,15 @@ def generate_iteration_count_question(
         fn_src = (sources_by_file or {}).get(fn_file, source_code)
         if not fn_src.strip():
             continue
-        try:
-            safe_rel = normalize_safe_relpath(fn_file, require_py=True)
-        except ValueError:
+        safe_rel = _safe_relpath_for_language(fn_file, language)
+        if safe_rel is None:
             continue
 
-        instrumented = _instrument_loop_counter_source(fn_src, fn["name"])
+        instrumented = (
+            _instrument_loop_counter_source(fn_src, fn["name"])
+            if language == "python"
+            else _instrument_multilang_loop_counter(fn_src, fn, language)
+        )
         if instrumented is None:
             continue
         inst_code, loop_lineno, wrapper_name = instrumented
