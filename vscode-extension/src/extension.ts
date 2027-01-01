@@ -1,11 +1,12 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { CodeCheckApiClient } from "./apiClient";
+import { CodeCheckApiClient, type UserProfile } from "./apiClient";
 import { DebriefViewProvider } from "./debriefViewProvider";
 import { CodeCheckDiagnostics } from "./diagnostics";
 import { TypingTracker } from "./typingTracker";
 
+// Alignement exact avec `backend/app/sandbox/upload_handler.py` (A09 / A82)
 const SKIP_DIRS = new Set([
   ".git",
   "__pycache__",
@@ -13,6 +14,7 @@ const SKIP_DIRS = new Set([
   "node_modules",
   ".venv",
   "venv",
+  "env",
   "dist",
   "build",
   "target",
@@ -21,20 +23,37 @@ const SKIP_DIRS = new Set([
   ".next",
   ".idea",
   ".vscode",
+  "__MACOSX",
 ]);
 
-const ALLOWED_EXTS = new Set([
+const SKIP_FILES = new Set([
+  "package-lock.json",
+  "yarn.lock",
+  "pnpm-lock.yaml",
+  "poetry.lock",
+  "cargo.lock",
+  "composer.lock",
+  "pubspec.lock",
+  ".ds_store",
+  "thumbs.db",
+]);
+
+const CODE_EXTS = new Set([
   ".py",
   ".js",
   ".mjs",
   ".cjs",
+  ".jsx",
   ".ts",
   ".tsx",
-  ".jsx",
   ".java",
   ".php",
   ".dart",
   ".rs",
+]);
+
+const ALLOWED_EXTS = new Set([
+  ...CODE_EXTS,
   ".json",
   ".txt",
   ".md",
@@ -43,48 +62,83 @@ const ALLOWED_EXTS = new Set([
   ".toml",
 ]);
 
-const MAX_FILES = 40;
-const MAX_FILE_BYTES = 200 * 1024;
+const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const MAX_FILES = 50;
+const MAX_FILE_BYTES = 256 * 1024;
+const MAX_TOTAL_BYTES = 5 * 1024 * 1024;
 const LAST_SUBMISSION_STATE_KEY = "codecheck.lastSubmissionId";
 
-function collectWorkspaceSourceFiles(rootDir: string): Array<{ path: string; content: string }> {
-  const results: Array<{ path: string; content: string }> = [];
+interface CollectedWorkspaceFiles {
+  files: Array<{ path: string; content: string }>;
+  skippedInvalidNames: string[];
+}
+
+function collectWorkspaceSourceFiles(rootDir: string): CollectedWorkspaceFiles {
+  const candidates: Array<{ rel: string; fullPath: string; isCode: boolean }> = [];
+  const skippedInvalidNames: string[] = [];
 
   function walk(dir: string): void {
-    if (results.length >= MAX_FILES) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch {
       return;
     }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
-      if (results.length >= MAX_FILES) break;
       if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dir, entry.name);
+      const rel = path.relative(rootDir, fullPath).replace(/\\/g, "/");
+      const validSegment = entry.name !== "." && entry.name !== ".." && SAFE_SEGMENT_RE.test(entry.name);
+
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
+        if (!validSegment) {
+          skippedInvalidNames.push(`${rel}/`);
+          continue;
+        }
         walk(fullPath);
         continue;
       }
       if (!entry.isFile()) continue;
+      if (SKIP_FILES.has(entry.name.toLowerCase())) continue;
       const ext = path.extname(entry.name).toLowerCase();
       if (!ALLOWED_EXTS.has(ext)) continue;
-      try {
-        const stat = fs.statSync(fullPath);
-        if (stat.size > MAX_FILE_BYTES) continue;
-        const content = fs.readFileSync(fullPath, "utf8");
-        if (content.includes("\u0000")) continue;
-        const rel = path.relative(rootDir, fullPath).replace(/\\/g, "/");
-        results.push({ path: rel, content });
-      } catch {
+      if (!validSegment) {
+        skippedInvalidNames.push(rel);
         continue;
       }
+      candidates.push({ rel, fullPath, isCode: CODE_EXTS.has(ext) });
     }
   }
 
   walk(rootDir);
-  return results;
+
+  // Priorise les fichiers de code source avant la doc/config, puis tri lexicographique deterministe (A82)
+  candidates.sort((a, b) => {
+    if (a.isCode !== b.isCode) return a.isCode ? -1 : 1;
+    return a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0;
+  });
+
+  const files: Array<{ path: string; content: string }> = [];
+  let totalBytes = 0;
+  for (const item of candidates) {
+    if (files.length >= MAX_FILES) break;
+    try {
+      const stat = fs.statSync(item.fullPath);
+      if (stat.size > MAX_FILE_BYTES) continue;
+      const raw = fs.readFileSync(item.fullPath);
+      if (raw.length > MAX_FILE_BYTES || raw.subarray(0, 1024).includes(0)) continue;
+      if (totalBytes + raw.length > MAX_TOTAL_BYTES) continue;
+      const content = raw.toString("utf8");
+      totalBytes += Buffer.byteLength(content, "utf8");
+      files.push({ path: item.rel, content });
+    } catch {
+      continue;
+    }
+  }
+
+  return { files, skippedInvalidNames };
 }
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
@@ -111,12 +165,53 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   let sidebar: DebriefViewProvider;
 
+  const applyAuthenticatedUser = async (nextUser: UserProfile): Promise<void> => {
+    const prevUser = sidebar.getState().user;
+    if (prevUser && prevUser.id !== nextUser.id) {
+      // A64 : changement de compte sans logout -> reinitialise session, diagnostics et soumission
+      tracker.clearSession();
+      diagnostics.clear();
+      await context.workspaceState.update(LAST_SUBMISSION_STATE_KEY, undefined);
+      sidebar.updateState({
+        user: nextUser,
+        lastSubmissionId: null,
+        debrief: null,
+        chatHistory: [],
+        errorMessage: null,
+        metrics: tracker.getLiveMetrics(),
+      });
+      updateStatusBar();
+    } else {
+      sidebar.updateState({ user: nextUser, errorMessage: null });
+    }
+  };
+
+  const authenticateWithJwtInput = async (promptText: string): Promise<boolean> => {
+    const token = await vscode.window.showInputBox({
+      prompt: promptText,
+      password: true,
+      ignoreFocusOut: true,
+    });
+    if (!token) return false;
+    await api.setToken(token);
+    try {
+      const user = await api.getMe();
+      await applyAuthenticatedUser(user);
+      vscode.window.showInformationMessage(`CodeCheck : connecté en tant que ${user.full_name}.`);
+      return true;
+    } catch (err) {
+      // A41 : ne jamais laisser un JWT invalide persiste dans SecretStorage
+      await api.clearToken();
+      throw err;
+    }
+  };
+
   const ensureLoggedIn = async (): Promise<boolean> => {
     const existing = await api.getToken();
     if (existing) {
       try {
         const user = await api.getMe();
-        sidebar.updateState({ user, errorMessage: null });
+        await applyAuthenticatedUser(user);
         return true;
       } catch {
         await api.clearToken();
@@ -129,43 +224,77 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const handleLogin = async (): Promise<void> => {
     const mode = await vscode.window.showQuickPick(
       [
-        { label: "Connexion par Email & Mot de passe", id: "email" },
-        { label: "Coller un jeton JWT existant (GitHub OAuth)", id: "jwt" },
+        {
+          label: "Connexion Étudiant GitHub (Démo / OAuth)",
+          description: "Recommandé pour les étudiants",
+          id: "github",
+        },
+        {
+          label: "Connexion Enseignant (Email / Mot de passe)",
+          description: "Réservé aux comptes enseignants",
+          id: "email",
+        },
+        {
+          label: "Coller un jeton JWT",
+          description: "Jeton copié depuis la salle web CodeCheck",
+          id: "jwt",
+        },
       ],
       { placeHolder: "Comment souhaitez-vous vous connecter à CodeCheck ?" }
     );
     if (!mode) return;
 
     try {
+      if (mode.id === "github") {
+        const ghStatus = await api.getGithubAuthStatus();
+        if (ghStatus.demo_auth_enabled) {
+          const githubLogin = await vscode.window.showInputBox({
+            prompt: "Identifiant GitHub (compte github.com existant — mode démo étudiant)",
+            placeHolder: "votre-pseudo-github",
+            ignoreFocusOut: true,
+          });
+          if (!githubLogin) return;
+          const fullName = await vscode.window.showInputBox({
+            prompt: "Nom complet (optionnel, appuyez sur Entrée pour utiliser votre nom GitHub)",
+            placeHolder: "Ex. : Fatou Ndiaye",
+            ignoreFocusOut: true,
+          });
+          if (fullName === undefined) return;
+          const res = await api.loginGithubDemo(githubLogin, fullName);
+          await applyAuthenticatedUser(res.user);
+          vscode.window.showInformationMessage(`CodeCheck : connecté en tant que ${res.user.full_name} (@${res.user.github_login || githubLogin}).`);
+          return;
+        }
+
+        const loginPath = ghStatus.login_url || "/api/auth/github/login";
+        const loginUrl = loginPath.startsWith("http") ? loginPath : `${api.getApiUrl()}${loginPath}`;
+        await vscode.env.openExternal(vscode.Uri.parse(loginUrl));
+        await authenticateWithJwtInput(
+          "Connectez-vous via GitHub dans le navigateur puis collez votre jeton JWT CodeCheck ici"
+        );
+        return;
+      }
+
       if (mode.id === "jwt") {
-        const token = await vscode.window.showInputBox({
-          prompt: "Collez votre jeton JWT CodeCheck",
-          password: true,
-          ignoreFocusOut: true,
-        });
-        if (!token) return;
-        await api.setToken(token);
-        const user = await api.getMe();
-        sidebar.updateState({ user, errorMessage: null });
-        vscode.window.showInformationMessage(`CodeCheck : connecté en tant que ${user.full_name}.`);
+        await authenticateWithJwtInput("Collez votre jeton JWT CodeCheck");
         return;
       }
 
       const email = await vscode.window.showInputBox({
-        prompt: "Adresse e-mail CodeCheck",
-        placeHolder: "etudiant@isi.sn",
+        prompt: "Adresse e-mail Enseignant CodeCheck",
+        placeHolder: "prof@isi.sn",
         ignoreFocusOut: true,
       });
       if (!email) return;
       const password = await vscode.window.showInputBox({
-        prompt: "Mot de passe",
+        prompt: "Mot de passe Enseignant",
         password: true,
         ignoreFocusOut: true,
       });
       if (!password) return;
 
       const res = await api.loginWithEmail(email, password);
-      sidebar.updateState({ user: res.user, errorMessage: null });
+      await applyAuthenticatedUser(res.user);
       vscode.window.showInformationMessage(`CodeCheck : connecté en tant que ${res.user.full_name}.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -214,33 +343,50 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       return;
     }
 
-    await vscode.workspace.saveAll(false);
-
-    let session = tracker.getSession();
-    let assignmentId = session?.assignment_id;
-    if (!assignmentId) {
-      const assignments = await api.listAssignments();
-      const picked = await vscode.window.showQuickPick(
-        assignments.map((a) => ({
-          label: `${a.title} [${a.language.toUpperCase()}]`,
-          description: `${a.class_code} · ${a.id}`,
-          assignment: a,
-        })),
-        { placeHolder: "Choisissez le TP à soumettre" }
-      );
-      if (!picked) return;
-      assignmentId = picked.assignment.id;
-    }
-
-    const files = collectWorkspaceSourceFiles(folders[0].uri.fsPath);
-    if (files.length === 0) {
-      vscode.window.showWarningMessage("Aucun fichier source analysable trouvé dans le workspace.");
-      return;
-    }
-
-    const signedProof = tracker.buildSignedProof(files);
-    sidebar.updateState({ busyMessage: "Envoi de votre TP vers CodeCheck...", errorMessage: null });
+    // A42 : suspend le suivi pendant saveAll (evite que Format-on-Save soit compte en gros collage)
+    tracker.pause();
     try {
+      await vscode.workspace.saveAll(false);
+    } finally {
+      tracker.resume();
+    }
+
+    try {
+      const session = tracker.getSession();
+      let assignmentId = session?.assignment_id;
+      if (!assignmentId) {
+        const assignments = await api.listAssignments();
+        if (assignments.length === 0) {
+          vscode.window.showWarningMessage("Aucun TP disponible sur le serveur CodeCheck.");
+          return;
+        }
+        const picked = await vscode.window.showQuickPick(
+          assignments.map((a) => ({
+            label: `${a.title} [${a.language.toUpperCase()}]`,
+            description: `${a.class_code} · ${a.id}`,
+            assignment: a,
+          })),
+          { placeHolder: "Choisissez le TP à soumettre" }
+        );
+        if (!picked) return;
+        assignmentId = picked.assignment.id;
+      }
+
+      const { files, skippedInvalidNames } = collectWorkspaceSourceFiles(folders[0].uri.fsPath);
+      if (skippedInvalidNames.length > 0) {
+        const preview = skippedInvalidNames.slice(0, 3).join(", ");
+        const suffix = skippedInvalidNames.length > 3 ? ` (+${skippedInvalidNames.length - 3})` : "";
+        vscode.window.showWarningMessage(
+          `CodeCheck : fichier(s)/dossier(s) ignoré(s) car le nom contient des espaces ou accents (${preview}${suffix}).`
+        );
+      }
+      if (files.length === 0) {
+        vscode.window.showWarningMessage("Aucun fichier source analysable trouvé dans le workspace.");
+        return;
+      }
+
+      const signedProof = tracker.buildSignedProof(files);
+      sidebar.updateState({ busyMessage: "Envoi de votre TP vers CodeCheck...", errorMessage: null });
       const res = await api.submitTp({
         assignment_id: assignmentId,
         files,
@@ -255,12 +401,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       });
       await handleRefreshDebrief();
 
+      const trackingUrl = `${api.getWebUrl()}/suivi/${encodeURIComponent(res.submission_id)}`;
       const action = await vscode.window.showInformationMessage(
         `${res.notice_fr} (${res.files_count} fichier(s) envoyé(s))`,
         "Ouvrir la salle web verrouillée"
       );
       if (action === "Ouvrir la salle web verrouillée") {
-        await vscode.env.openExternal(vscode.Uri.parse(res.tracking_url));
+        await vscode.env.openExternal(vscode.Uri.parse(trackingUrl));
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -281,7 +428,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     try {
       const debrief = await api.getDebrief(subId);
       if (!debrief.locked && debrief.diagnostics.length > 0) {
-        diagnostics.applyDiagnostics(debrief.diagnostics);
+        await diagnostics.applyDiagnostics(debrief.diagnostics);
       } else {
         diagnostics.clear();
       }
@@ -295,7 +442,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const handleOpenWebExam = async (): Promise<void> => {
     const debrief = sidebar.getState().debrief;
     const subId = sidebar.getState().lastSubmissionId;
-    const url = debrief?.web_exam_url || (subId ? `${api.getWebUrl()}/suivi/${subId}` : api.getWebUrl());
+    const webBase = api.getWebUrl();
+    let url = webBase;
+    if (subId) {
+      const safeSubId = encodeURIComponent(subId);
+      if (debrief && !debrief.locked && debrief.evaluation_complete) {
+        url = `${webBase}/rapport/${safeSubId}`;
+      } else if (debrief && debrief.status === "ready") {
+        url = `${webBase}/questions/${safeSubId}`;
+      } else {
+        // A71 : tant que la soumission n'est pas prete, ouvrir /suivi/{id} (evite HTTP 409)
+        url = `${webBase}/suivi/${safeSubId}`;
+      }
+    }
     await vscode.env.openExternal(vscode.Uri.parse(url));
   };
 
@@ -324,21 +483,48 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       .catch(() => {});
   }
 
+  // A40 : debounce 500ms des mises a jour KPI vers la WebView (sans reconstruire le DOM)
+  let metricsDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+  const metricsTimerDisposable: vscode.Disposable = {
+    dispose: () => {
+      if (metricsDebounceTimer !== undefined) {
+        clearTimeout(metricsDebounceTimer);
+        metricsDebounceTimer = undefined;
+      }
+    },
+  };
+
   context.subscriptions.push(
     tracker,
     diagnostics,
     statusBar,
-    tracker.onDidChange((metrics) => {
+    metricsTimerDisposable,
+    tracker.onDidChange(() => {
       updateStatusBar();
-      sidebar.updateState({ metrics });
+      if (metricsDebounceTimer !== undefined) {
+        clearTimeout(metricsDebounceTimer);
+      }
+      metricsDebounceTimer = setTimeout(() => {
+        metricsDebounceTimer = undefined;
+        sidebar.updateMetrics(tracker.getLiveMetrics());
+      }, 500);
     }),
     vscode.window.registerWebviewViewProvider(DebriefViewProvider.viewType, sidebar),
     vscode.commands.registerCommand("codecheck.login", handleLogin),
     vscode.commands.registerCommand("codecheck.logout", async () => {
       await api.clearToken();
+      await context.workspaceState.update(LAST_SUBMISSION_STATE_KEY, undefined);
       tracker.clearSession();
       diagnostics.clear();
-      sidebar.updateState({ user: null, debrief: null, chatHistory: [], errorMessage: null });
+      sidebar.updateState({
+        user: null,
+        lastSubmissionId: null,
+        debrief: null,
+        chatHistory: [],
+        busyMessage: null,
+        errorMessage: null,
+        metrics: tracker.getLiveMetrics(),
+      });
       updateStatusBar();
       vscode.window.showInformationMessage("CodeCheck : déconnecté.");
     }),

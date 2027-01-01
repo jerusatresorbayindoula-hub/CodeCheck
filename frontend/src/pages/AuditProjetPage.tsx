@@ -37,6 +37,11 @@ const AUDIT_SKIP_DIRS = new Set([
   ".idea",
   ".vscode",
   "__MACOSX",
+  "target",
+  ".dart_tool",
+  "vendor",
+  ".gradle",
+  "out",
 ]);
 
 export default function AuditProjetPage() {

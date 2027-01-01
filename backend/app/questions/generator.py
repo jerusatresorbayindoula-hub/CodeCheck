@@ -8,6 +8,7 @@ from app.config import ASSIGNMENTS_DIR
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
 from app.questions.qlc_nextgen import generate_nextgen_qlc_items
+from app.sandbox.case_evaluator import INFRA_EXCEPTIONS
 
 
 # Melange les choix de maniere deterministe pour que la bonne reponse ne soit pas toujours la 1re
@@ -61,14 +62,7 @@ def generate_qlc_questions(
     primary = by_name.get("moyenne", functions[0])
     fname = primary["name"]
     secondary = by_name.get("filtrer_valides", primary)
-    infra_errors = {
-        "SandboxError",
-        "ModuleLoadError",
-        "InvalidTargetPath",
-        "InvalidProbeArgs",
-        "TimeoutError",
-        "FileNotFoundError",
-    }
+    infra_errors = INFRA_EXCEPTIONS | frozenset({"TimeoutError"})
 
     configured_probes = _load_assignment_probes(assignment_id)
     raw_items: list[dict] = []

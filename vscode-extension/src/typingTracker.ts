@@ -61,6 +61,7 @@ const TRACKED_EXTENSIONS = new Set([
  */
 export class TypingTracker implements vscode.Disposable {
   private session: CompanionSessionInfo | null = null;
+  private paused = false;
   private keystrokes = 0;
   private typedChars = 0;
   private pastedChars = 0;
@@ -81,8 +82,22 @@ export class TypingTracker implements vscode.Disposable {
     );
   }
 
+  public pause(): void {
+    this.paused = true;
+  }
+
+  public resume(): void {
+    this.paused = false;
+  }
+
+  public isSessionExpired(): boolean {
+    if (!this.session) return false;
+    return Boolean(this.session.expires_at && Date.now() / 1000 >= this.session.expires_at);
+  }
+
   public startSession(session: CompanionSessionInfo): void {
     this.session = session;
+    this.paused = false;
     this.keystrokes = 0;
     this.typedChars = 0;
     this.pastedChars = 0;
@@ -97,20 +112,35 @@ export class TypingTracker implements vscode.Disposable {
 
   public clearSession(): void {
     this.session = null;
+    this.paused = false;
+    this.keystrokes = 0;
+    this.typedChars = 0;
+    this.pastedChars = 0;
+    this.pasteEvents = 0;
+    this.largePasteEvents = 0;
+    this.deletions = 0;
+    this.activeSeconds = 0;
+    this.lastEditTs = 0;
+    this.editedFiles.clear();
     this.onDidChangeEmitter.fire(this.getLiveMetrics());
   }
 
   public getSession(): CompanionSessionInfo | null {
+    if (this.isSessionExpired()) {
+      this.clearSession();
+      return null;
+    }
     return this.session;
   }
 
   public getLiveMetrics(): TypingLiveMetrics {
+    const active = this.session !== null && !this.isSessionExpired();
     const total = this.typedChars + this.pastedChars;
     const pasteRatioPercent = total > 0 ? Math.round((this.pastedChars / total) * 100) : 0;
     return {
-      active: this.session !== null,
-      assignmentId: this.session?.assignment_id ?? null,
-      assignmentTitle: this.session?.assignment_title ?? null,
+      active,
+      assignmentId: active ? (this.session?.assignment_id ?? null) : null,
+      assignmentTitle: active ? (this.session?.assignment_title ?? null) : null,
       keystrokes: this.keystrokes,
       typedChars: this.typedChars,
       pastedChars: this.pastedChars,
@@ -124,9 +154,25 @@ export class TypingTracker implements vscode.Disposable {
   }
 
   private handleDocumentChange(event: vscode.TextDocumentChangeEvent): void {
-    if (!this.session) return;
+    if (!this.session || this.paused) return;
+    if (this.isSessionExpired()) {
+      this.clearSession();
+      return;
+    }
     if (event.document.uri.scheme !== "file") return;
     if (event.contentChanges.length === 0) return;
+
+    // Ignore Undo / Redo pour ne pas fausser les compteurs de collage (A42)
+    if (
+      event.reason === vscode.TextDocumentChangeReason.Undo ||
+      event.reason === vscode.TextDocumentChangeReason.Redo
+    ) {
+      return;
+    }
+
+    // Ne suit que les fichiers appartenant au workspace ouvert (A42)
+    const wsFolder = vscode.workspace.getWorkspaceFolder(event.document.uri);
+    if (!wsFolder) return;
 
     const fsPath = event.document.uri.fsPath.toLowerCase();
     const dotIdx = fsPath.lastIndexOf(".");
@@ -177,7 +223,7 @@ export class TypingTracker implements vscode.Disposable {
     const hash = crypto.createHash("sha256");
     const normalized = files
       .map((f) => ({
-        path: f.path.replace(/\\/g, "/").replace(/^\.\//, ""),
+        path: f.path.replace(/\\/g, "/").replace(/^(\.\/)+/, ""),
         content: f.content.replace(/\r\n/g, "\n"),
       }))
       .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
@@ -192,9 +238,15 @@ export class TypingTracker implements vscode.Disposable {
   }
 
   public buildSignedProof(files: Array<{ path: string; content: string }>): SignedTypingProof | null {
-    if (!this.session) return null;
+    if (!this.session || this.isSessionExpired()) {
+      if (this.isSessionExpired()) {
+        this.clearSession();
+      }
+      return null;
+    }
     const contentSha256 = TypingTracker.computeContentSha256(files);
-    const activeSecInt = Math.max(0, Math.round(this.activeSeconds));
+    const elapsedMax = Math.max(0, Math.floor(Date.now() / 1000 - this.session.issued_at));
+    const activeSecInt = Math.min(elapsedMax + 1, Math.max(0, Math.round(this.activeSeconds)));
     const filesEditedCount = this.editedFiles.size;
     const canonical = [
       "v1",

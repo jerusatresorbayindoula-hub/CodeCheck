@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import AsyncGenerator
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
@@ -41,6 +42,7 @@ def get_submission_trace(
 @router.get("/submissions/{submission_id}/stream")
 async def stream_submission_trace(
     submission_id: str,
+    request: Request,
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
@@ -52,6 +54,8 @@ async def stream_submission_trace(
 
     include_sensitive = current_user.role == "teacher"
     initial_snapshot = build_submission_trace_snapshot(sub, include_sensitive=include_sensitive)
+    # A13 : libere immediatement la connexion du pool SQLAlchemy avant de maintenir le flux SSE ouvert
+    db.close()
 
     def _poll_snapshot() -> dict | None:
         with SessionLocal() as poll_db:
@@ -68,15 +72,22 @@ async def stream_submission_trace(
             return
 
         queue = TRACE_BUS.subscribe(submission_id)
+        deadline = time.monotonic() + 60.0
         try:
-            for _ in range(60):  # max ~60s par connexion SSE
+            while time.monotonic() < deadline:
+                if await request.is_disconnected():
+                    break
+                remaining = max(0.05, min(1.0, deadline - time.monotonic()))
                 try:
-                    evt = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    evt = await asyncio.wait_for(queue.get(), timeout=remaining)
                     safe_evt = redact_trace_event(evt, include_sensitive=include_sensitive)
-                    yield f"event: step\ndata: {json.dumps(safe_evt, ensure_ascii=False)}\n\n"
+                    if safe_evt is not None:
+                        yield f"event: step\ndata: {json.dumps(safe_evt, ensure_ascii=False)}\n\n"
                 except asyncio.TimeoutError:
                     pass
 
+                if await request.is_disconnected():
+                    break
                 snap = await asyncio.to_thread(_poll_snapshot)
                 if snap is None:
                     break
@@ -114,6 +125,7 @@ def get_audit_trace(
 @router.get("/audit/{audit_id}/stream")
 async def stream_audit_trace(
     audit_id: str,
+    request: Request,
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
@@ -124,8 +136,12 @@ async def stream_audit_trace(
         raise HTTPException(status_code=403, detail="Accès refusé à cet audit.")
 
     snap = build_audit_trace_snapshot(audit)
+    # A13 : libere la connexion DB avant de streamer la reponse SSE
+    db.close()
 
     async def gen() -> AsyncGenerator[str, None]:
+        if await request.is_disconnected():
+            return
         yield f"event: snapshot\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
         yield f"event: complete\ndata: {json.dumps({'status': 'ready'})}\n\n"
 

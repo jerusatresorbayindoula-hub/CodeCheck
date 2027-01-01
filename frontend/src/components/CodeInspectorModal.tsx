@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
@@ -132,6 +132,15 @@ export default function CodeInspectorModal({
   const [error, setError] = useState("");
   const [activeTab, setActiveTab] = useState<string>("");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== undefined) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!submissionId) {
@@ -204,7 +213,10 @@ export default function CodeInspectorModal({
     if (!displayedCode) return;
     navigator.clipboard?.writeText(displayedCode).catch(() => {});
     setCopied(true);
-    window.setTimeout(() => setCopied(false), 2000);
+    if (copyTimerRef.current !== undefined) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 2000);
   }
 
   return (

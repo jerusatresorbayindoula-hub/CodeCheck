@@ -80,8 +80,10 @@ def extract_project_functions(files: list[dict]) -> list[dict]:
     """Recense les fonctions Python publiques disponibles dans le projet uploade."""
     funcs: list[dict] = []
     for entry in files:
-        path = str(entry.get("path") or "")
-        if not path.endswith(".py"):
+        raw_path = str(entry.get("path") or "")
+        try:
+            safe_path = normalize_safe_relpath(raw_path, require_py=True)
+        except ValueError:
             continue
         content = str(entry.get("content") or "")
         try:
@@ -93,7 +95,7 @@ def extract_project_functions(files: list[dict]) -> list[dict]:
                 args = [a.arg for a in node.args.args]
                 funcs.append(
                     {
-                        "file": path,
+                        "file": safe_path,
                         "name": node.name,
                         "args": args,
                         "lineno": node.lineno,
@@ -382,13 +384,40 @@ class SpecAuditAgent:
                 "error": "Exécution hors Docker désactivée par sécurité (activez LANGUAGE_ADAPTER=docker).",
             }
 
-        target_path = (tmp_dir / rel_file).resolve()
+        try:
+            safe_rel = normalize_safe_relpath(rel_file, require_py=True)
+        except ValueError:
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "InvalidTargetPath",
+                "error": "Chemin cible invalide.",
+            }
+
+        tmp_root = tmp_dir.resolve()
+        raw_target = tmp_dir / safe_rel
+        if raw_target.is_symlink():
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "InvalidTargetPath",
+                "error": "Lien symbolique interdit.",
+            }
+        target_path = raw_target.resolve()
+        if not target_path.is_relative_to(tmp_root):
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "InvalidTargetPath",
+                "error": "Chemin hors workspace interdit.",
+            }
         if not target_path.exists() or not _PROBE_SCRIPT.exists():
-            return self.adapter.call_function(tmp_dir, rel_file, func_name, args)
+            return self.adapter.call_function(tmp_dir, safe_rel, func_name, args)
         try:
             marker = f"___CC_SPEC_PROBE_{secrets.token_hex(12)}___"
             env = os.environ.copy()
             env["CODECHECK_PROBE_MARKER"] = marker
+            env["CODECHECK_WORKSPACE_ROOT"] = str(tmp_root)
             proc = subprocess.run(
                 [sys.executable, str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
                 cwd=str(tmp_dir),

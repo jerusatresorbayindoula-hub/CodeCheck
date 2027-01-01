@@ -6,6 +6,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ApiError,
   getGithubLoginUrl,
   getGithubStatus,
   getMe,
@@ -107,9 +108,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         try {
           const me = await getMe();
           if (active) setUser(me);
-        } catch {
-          setStoredToken(null);
-          if (active) setUser(null);
+        } catch (err) {
+          // A61 : ne deconnecte definitivement l'utilisateur que sur rejet d'auth (401/403)
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            setStoredToken(null);
+            if (active) setUser(null);
+          }
         }
       }
 

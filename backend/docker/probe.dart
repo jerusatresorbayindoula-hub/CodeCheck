@@ -1,12 +1,14 @@
 // Sonde isolee CodeCheck pour Dart 3 SDK (executee dans Docker --network none)
+// A02 : le nonce CODECHECK_PROBE_MARKER n'est JAMAIS injecte dans harness.dart ni transmis au processus enfant.
+// A03 : echappement strict de `$` dans _dartLiteral.
+// A27 : suppression des commentaires + ancrage sur declaration de fonction + normalisation NaN/Infinity.
 import 'dart:convert';
 import 'dart:io';
 
-final String _marker =
-    Platform.environment['CODECHECK_PROBE_MARKER'] ?? '___CODECHECK_PROBE_JSON___';
+const String _defaultMarker = '___CODECHECK_PROBE_JSON___';
 
-void _emit(Map<String, dynamic> payload) {
-  stdout.write('\n$_marker\n${jsonEncode(payload)}\n');
+void _emit(String marker, Map<String, dynamic> payload) {
+  stdout.write('\n$marker\n${jsonEncode(payload)}\n');
 }
 
 String _safeResolve(String workspaceRoot, String rawTarget) {
@@ -25,7 +27,7 @@ String _safeResolve(String workspaceRoot, String rawTarget) {
   final candidatePath = '$workspaceRoot$sep${cleaned.replaceAll('/', sep)}';
   final type = FileSystemEntity.typeSync(candidatePath, followLinks: false);
   if (type == FileSystemEntityType.notFound) {
-    throw const FileSystemException('FileNotFoundError');
+    throw const FileSystemException('TargetFileNotFoundError');
   }
   if (type == FileSystemEntityType.link) {
     throw const FormatException('InvalidTargetPath');
@@ -43,10 +45,20 @@ String _safeResolve(String workspaceRoot, String rawTarget) {
   return resolved;
 }
 
+String _dartStringLiteral(String s) {
+  // A03 : neutralise l'interpolation Dart ($var, ${expr}) dans les litteraux de chaine
+  return jsonEncode(s).replaceAll(r'$', r'\$');
+}
+
 String _dartLiteral(dynamic val, {String? typeHint}) {
   if (val == null) return 'null';
-  if (val is bool || val is int || val is double) return '$val';
-  if (val is String) return jsonEncode(val);
+  if (val is bool || val is int) return '$val';
+  if (val is double) {
+    if (val.isNaN) return 'double.nan';
+    if (val.isInfinite) return val.isNegative ? 'double.negativeInfinity' : 'double.infinity';
+    return '$val';
+  }
+  if (val is String) return _dartStringLiteral(val);
   if (val is List) {
     final hint = (typeHint ?? '').replaceAll(' ', '');
     final items = val.map((e) {
@@ -61,16 +73,77 @@ String _dartLiteral(dynamic val, {String? typeHint}) {
   }
   if (val is Map) {
     final entries = val.entries
-        .map((e) => '${jsonEncode(e.key.toString())}: ${_dartLiteral(e.value)}')
+        .map((e) => '${_dartStringLiteral(e.key.toString())}: ${_dartLiteral(e.value)}')
         .join(', ');
     return '{$entries}';
   }
-  return jsonEncode(val.toString());
+  return _dartStringLiteral(val.toString());
+}
+
+String _stripDartCommentsAndStrings(String source) {
+  final out = StringBuffer();
+  var i = 0;
+  final n = source.length;
+  String? quote;
+  while (i < n) {
+    final ch = source[i];
+    final nxt = i + 1 < n ? source[i + 1] : '';
+    if (quote != null) {
+      if (ch == '\\' && i + 1 < n) {
+        out.write('  ');
+        i += 2;
+        continue;
+      }
+      if (ch == quote) {
+        quote = null;
+      }
+      out.write(ch == '\n' ? '\n' : ' ');
+      i++;
+      continue;
+    }
+    if (ch == '"' || ch == "'") {
+      quote = ch;
+      out.write(' ');
+      i++;
+      continue;
+    }
+    if (ch == '/' && nxt == '/') {
+      while (i < n && source[i] != '\n') {
+        out.write(' ');
+        i++;
+      }
+      continue;
+    }
+    if (ch == '/' && nxt == '*') {
+      out.write('  ');
+      i += 2;
+      while (i < n) {
+        if (source[i] == '*' && i + 1 < n && source[i + 1] == '/') {
+          out.write('  ');
+          i += 2;
+          break;
+        }
+        out.write(source[i] == '\n' ? '\n' : ' ');
+        i++;
+      }
+      continue;
+    }
+    out.write(ch);
+    i++;
+  }
+  return out.toString();
 }
 
 List<String> _extractParamTypes(String source, String funcName) {
-  final re = RegExp(r'\b' + RegExp.escape(funcName) + r'\s*\(([^)]*)\)');
-  final m = re.firstMatch(source);
+  // A27 : supprime commentaires/chaines et ancre sur une declaration de fonction ({ ou =>)
+  final cleaned = _stripDartCommentsAndStrings(source);
+  final re = RegExp(
+    r'(?:^|[\n;{}])[ \t]*(?:external\s+)?(?:static\s+)?(?:[A-Za-z_][A-Za-z0-9_<>,\s?]*\s+)?' +
+        RegExp.escape(funcName) +
+        r'\s*(?:<[^>]*>)?\s*\(([^)]*)\)\s*(?:async\*?|sync\*)?\s*(?:\{|=>)',
+    multiLine: true,
+  );
+  final m = re.firstMatch(cleaned);
   if (m == null) return [];
   final raw = (m.group(1) ?? '').trim();
   if (raw.isEmpty) return [];
@@ -90,21 +163,25 @@ List<String> _extractParamTypes(String source, String funcName) {
   }
   if (buf.isNotEmpty) types.add(buf.toString().trim());
   return types.map((p) {
-    final cleaned = p.replaceAll(RegExp(r'^[\[\{]|[\]\}]$'), '').trim().split('=')[0].trim();
-    final parts = cleaned.split(RegExp(r'\s+'));
+    final cleanedParam = p.replaceAll(RegExp(r'^[\[\{]|[\]\}]$'), '').trim().split('=')[0].trim();
+    final parts = cleanedParam.split(RegExp(r'\s+'));
     return parts.length >= 2 ? parts.sublist(0, parts.length - 1).join(' ') : '';
   }).toList();
 }
 
 Future<void> main(List<String> args) async {
+  final marker = (Platform.environment['CODECHECK_PROBE_MARKER'] ?? '').isNotEmpty
+      ? Platform.environment['CODECHECK_PROBE_MARKER']!
+      : _defaultMarker;
+
   if (args.length < 3) {
-    _emit({'ok': false, 'value': null, 'exception': 'InvalidProbeArgs'});
+    _emit(marker, {'ok': false, 'value': null, 'exception': 'InvalidProbeArgs'});
     return;
   }
   final rawTarget = args[0];
   final funcName = args[1].trim();
   if (!RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$').hasMatch(funcName)) {
-    _emit({'ok': false, 'value': null, 'exception': 'InvalidProbeArgs'});
+    _emit(marker, {'ok': false, 'value': null, 'exception': 'InvalidProbeArgs'});
     return;
   }
 
@@ -112,12 +189,12 @@ Future<void> main(List<String> args) async {
   try {
     final decoded = jsonDecode(args[2]);
     if (decoded is! List) {
-      _emit({'ok': false, 'value': null, 'exception': 'InvalidProbeArgs'});
+      _emit(marker, {'ok': false, 'value': null, 'exception': 'InvalidProbeArgs'});
       return;
     }
     parsedArgs = decoded;
   } catch (_) {
-    _emit({'ok': false, 'value': null, 'exception': 'InvalidProbeArgs'});
+    _emit(marker, {'ok': false, 'value': null, 'exception': 'InvalidProbeArgs'});
     return;
   }
 
@@ -126,10 +203,10 @@ Future<void> main(List<String> args) async {
   try {
     resolvedFile = _safeResolve(workspaceRoot, rawTarget);
   } on FileSystemException {
-    _emit({'ok': false, 'value': null, 'exception': 'FileNotFoundError'});
+    _emit(marker, {'ok': false, 'value': null, 'exception': 'TargetFileNotFoundError'});
     return;
   } catch (_) {
-    _emit({'ok': false, 'value': null, 'exception': 'InvalidTargetPath'});
+    _emit(marker, {'ok': false, 'value': null, 'exception': 'InvalidTargetPath'});
     return;
   }
 
@@ -144,41 +221,71 @@ Future<void> main(List<String> args) async {
   final tmpBase = Directory('/tmp').existsSync() ? Directory('/tmp') : Directory.systemTemp;
   final tmpDir = tmpBase.createTempSync('cc_dart_');
   final harness = File('${tmpDir.path}${Platform.pathSeparator}harness.dart');
+  final resultFile = File('${tmpDir.path}${Platform.pathSeparator}result.json');
   final importUri = Uri.file(resolvedFile).toString();
-  final markerEsc = jsonEncode(_marker);
+  final resultPathLit = _dartStringLiteral(resultFile.path);
 
+  // A02 : aucun marqueur nonce dans harness.dart ; ecriture JSON dans un fichier dedie lu par le parent
   harness.writeAsStringSync('''
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import '$importUri' as student;
 
+dynamic _ccSanitize(dynamic v) {
+  if (v is double) {
+    if (v.isNaN) return 'NaN';
+    if (v.isInfinite) return v.isNegative ? '-Infinity' : 'Infinity';
+    return v;
+  }
+  if (v is List) return v.map(_ccSanitize).toList();
+  if (v is Map) return v.map((k, val) => MapEntry(k.toString(), _ccSanitize(val)));
+  return v;
+}
+
+void _ccWriteResult(Map<String, dynamic> payload) {
+  File($resultPathLit).writeAsStringSync(jsonEncode(payload));
+}
+
 Future<void> main() async {
-  final marker = $markerEsc;
   await runZonedGuarded(() async {
     try {
       final dynamic res = await Future.sync(() => student.$funcName(${callArgs.join(', ')}));
-      stdout.write('\\n\$marker\\n\${jsonEncode({'ok': true, 'value': res, 'exception': null})}\\n');
+      _ccWriteResult({'ok': true, 'value': _ccSanitize(res), 'exception': null});
     } catch (e) {
-      stdout.write('\\n\$marker\\n\${jsonEncode({'ok': false, 'value': null, 'exception': e.runtimeType.toString()})}\\n');
+      _ccWriteResult({'ok': false, 'value': null, 'exception': e.runtimeType.toString()});
     }
   }, (e, _) {
-    stdout.write('\\n\$marker\\n\${jsonEncode({'ok': false, 'value': null, 'exception': e.runtimeType.toString()})}\\n');
+    _ccWriteResult({'ok': false, 'value': null, 'exception': e.runtimeType.toString()});
   }, zoneSpecification: ZoneSpecification(print: (_, __, ___, ____) {}));
 }
 ''');
 
+  final childEnv = Map<String, String>.from(Platform.environment)
+    ..remove('CODECHECK_PROBE_MARKER');
+
   try {
-    final proc = await Process.run('dart', ['run', harness.path]);
-    final out = proc.stdout.toString();
-    if (out.contains(_marker)) {
-      final idx = out.lastIndexOf(_marker);
-      stdout.write('\n${out.substring(idx)}');
+    final proc = await Process.run(
+      'dart',
+      ['run', harness.path],
+      environment: childEnv,
+      includeParentEnvironment: false,
+    );
+    if (resultFile.existsSync()) {
+      final raw = resultFile.readAsStringSync().trim();
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic> && decoded.containsKey('ok')) {
+        _emit(marker, decoded);
+      } else {
+        _emit(marker, {'ok': false, 'value': null, 'exception': 'ExecutionError'});
+      }
+    } else if (proc.exitCode != 0) {
+      _emit(marker, {'ok': false, 'value': null, 'exception': 'CompileError'});
     } else {
-      _emit({'ok': false, 'value': null, 'exception': 'CompileError'});
+      _emit(marker, {'ok': false, 'value': null, 'exception': 'ExecutionError'});
     }
   } catch (_) {
-    _emit({'ok': false, 'value': null, 'exception': 'SandboxError'});
+    _emit(marker, {'ok': false, 'value': null, 'exception': 'SandboxError'});
   } finally {
     try {
       tmpDir.deleteSync(recursive: true);

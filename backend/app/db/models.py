@@ -246,3 +246,17 @@ class FixProof(Base):
     is_proven_green: Mapped[bool] = mapped_column(Boolean, default=False)
     execution_ms: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# Sessions VS Code Compagnon persistees pour garantie d'usage unique (anti-rejeu HMAC — A11)
+class CompanionSession(Base):
+    __tablename__ = "companion_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    assignment_id: Mapped[str] = mapped_column(String(50))
+    issued_at: Mapped[int] = mapped_column(Integer)
+    expires_at: Mapped[int] = mapped_column(Integer)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submission_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

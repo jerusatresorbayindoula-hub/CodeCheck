@@ -13,6 +13,7 @@ Exemples d'utilisation :
 from __future__ import annotations
 
 import argparse
+import html
 import os
 import sys
 from pathlib import Path
@@ -30,14 +31,19 @@ DEFAULT_WEB_URL = os.getenv("CODECHECK_WEB_URL", "http://localhost:5173").rstrip
 
 
 def build_launcher_html(api_url: str, web_url: str, docker_status: dict) -> str:
+    safe_api_url = html.escape(str(api_url), quote=True)
+    safe_web_url = html.escape(str(web_url), quote=True)
     docker_ok = bool(docker_status.get("docker_available"))
+    safe_version = html.escape(str(docker_status.get("docker_version") or ""), quote=True)
+    safe_error = html.escape(str(docker_status.get("error") or "non démarré"), quote=True)
     docker_badge = (
-        f"Docker actif (v{docker_status.get('docker_version')})"
+        f"Docker actif (v{safe_version})"
         if docker_ok
-        else f"Docker inactif ({docker_status.get('error') or 'non démarré'})"
+        else f"Docker inactif ({safe_error})"
     )
     images_html = "".join(
-        f"<span class='pill {'ok' if meta.get('installed') else 'off'}'>{lang.upper()}</span>"
+        f"<span class='pill {'ok' if isinstance(meta, dict) and meta.get('installed') else 'off'}'>"
+        f"{html.escape(str(lang).upper(), quote=True)}</span>"
         for lang, meta in (docker_status.get("images") or {}).items()
     )
     return f"""<!DOCTYPE html>
@@ -89,8 +95,8 @@ def build_launcher_html(api_url: str, web_url: str, docker_status: dict) -> str:
     <div class="eyebrow">CODECHECK DESKTOP · 100 % PYTHON (PYWEBVIEW)</div>
     <h1>Salle d'Examen Verrouillée & Cockpit Prof Local</h1>
     <p class="sub">
-      Encapsule directement le frontend React CodeCheck ({web_url}) avec protection plein écran native,
-      détection Alt+Tab et outils locaux enseignant (API : {api_url}).
+      Encapsule directement le frontend React CodeCheck ({safe_web_url}) avec protection plein écran native,
+      détection Alt+Tab et outils locaux enseignant (API : {safe_api_url}).
     </p>
 
     <div class="grid">
@@ -135,29 +141,87 @@ def build_launcher_html(api_url: str, web_url: str, docker_status: dict) -> str:
 
 
 def _inject_exam_proctoring_js(window: object) -> None:
-    """Injecte les ecouteurs visibilitychange / blur / paste > 80 car. dans la page embarquee."""
+    """Injecte les ecouteurs visibilitychange / blur / paste > 80 car. / fullscreenchange et auto-sync session."""
     js = r"""
     (function() {
       if (window.__ccDesktopProctoringInjected) return;
       window.__ccDesktopProctoringInjected = true;
+
+      function getPhase() {
+        var p = window.location.pathname || '';
+        if (p.indexOf('/questions/') === 0) return 'questions';
+        if (p.indexOf('/defi/') === 0) return 'challenge';
+        return 'general';
+      }
+
+      var lastSyncedKey = '';
+      function syncExamLockFromRoute() {
+        if (!window.pywebview || !window.pywebview.api) return;
+        var p = window.location.pathname || '';
+        var match = p.match(/^\/(?:questions|defi)\/([^/?#]+)/);
+        if (!match) return;
+        var subId = decodeURIComponent(match[1]);
+        var token = '';
+        try {
+          token = localStorage.getItem('codecheck_auth_token') || '';
+        } catch (e) {
+          token = '';
+        }
+        if (!subId || !token) return;
+        var syncKey = subId + '|' + token;
+        if (syncKey === lastSyncedKey) return;
+        lastSyncedKey = syncKey;
+        try {
+          window.pywebview.api.enter_exam_lock(subId, token);
+        } catch (e) {}
+      }
+
+      syncExamLockFromRoute();
+      window.addEventListener('popstate', syncExamLockFromRoute);
+      if (window.history && typeof window.history.pushState === 'function') {
+        var origPushState = window.history.pushState;
+        window.history.pushState = function() {
+          var ret = origPushState.apply(this, arguments);
+          syncExamLockFromRoute();
+          return ret;
+        };
+      }
+      if (window.history && typeof window.history.replaceState === 'function') {
+        var origReplaceState = window.history.replaceState;
+        window.history.replaceState = function() {
+          var ret = origReplaceState.apply(this, arguments);
+          syncExamLockFromRoute();
+          return ret;
+        };
+      }
+      window.setInterval(syncExamLockFromRoute, 1500);
+
       document.addEventListener('visibilitychange', function() {
         if (!window.pywebview || !window.pywebview.api) return;
         if (document.hidden) {
-          window.pywebview.api.report_exam_event('visibility_hidden', 'challenge', 0, 'Onglet ou fenêtre masqué');
+          window.pywebview.api.report_exam_event('visibility_hidden', getPhase(), 0, 'Onglet ou fenêtre masqué');
         } else {
-          window.pywebview.api.report_exam_event('focus_restored', 'challenge', 0, 'Fenêtre visible');
+          window.pywebview.api.report_exam_event('focus_restored', getPhase(), 0, 'Fenêtre visible');
         }
       });
       window.addEventListener('blur', function() {
         if (window.pywebview && window.pywebview.api) {
-          window.pywebview.api.report_exam_event('window_blur', 'challenge', 0, 'Perte de focus fenêtre');
+          window.pywebview.api.report_exam_event('window_blur', getPhase(), 0, 'Perte de focus fenêtre');
         }
       });
+      function handleFullscreenChange() {
+        if (!window.pywebview || !window.pywebview.api) return;
+        if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+          window.pywebview.api.report_exam_event('fullscreen_exit', getPhase(), 0, 'Sortie du mode plein écran détectée');
+        }
+      }
+      document.addEventListener('fullscreenchange', handleFullscreenChange);
+      document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
       document.addEventListener('paste', function(e) {
         if (!window.pywebview || !window.pywebview.api) return;
         var text = (e.clipboardData && e.clipboardData.getData('text')) || '';
         if (text.length >= 80) {
-          window.pywebview.api.report_exam_event('large_paste', 'challenge', text.length, 'Copier-coller massif détecté');
+          window.pywebview.api.report_exam_event('large_paste', getPhase(), text.length, 'Copier-coller massif détecté');
         }
       });
     })();
@@ -213,6 +277,7 @@ def main(argv: list[str] | None = None) -> int:
         api_base_url=args.api,
         web_base_url=args.url,
         proctoring=proctoring,
+        is_fullscreen=(args.mode == "exam" and not args.no_fullscreen),
     )
 
     if args.mode == "exam":

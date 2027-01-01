@@ -8,7 +8,9 @@ import {
   generateNextGenQuestions,
   getLastSubmissionId,
   getQuestions,
+  getStoredToken,
   getSubmission,
+  sendExamTelemetryEvents,
   setLastSubmissionId,
   startExaminer,
   submitAnswers,
@@ -247,7 +249,7 @@ function renderCodeBlock(
       >
         <span>{labelExtrait} — {file}</span>
         <span>
-          def {funcName}() · {labelLigne} {lineno}
+          {funcName}() · {labelLigne} {lineno}
         </span>
       </div>
 
@@ -392,7 +394,11 @@ function QuestionsPage() {
 
         if (exam) {
           setExaminerState(exam);
-          setMode("examiner");
+          if (exam.status === "concluded" || exam.pending_question) {
+            setMode("examiner");
+          } else {
+            setMode("classic");
+          }
         } else {
           setMode("classic");
         }
@@ -418,6 +424,105 @@ function QuestionsPage() {
       cancelled = true;
     };
   }, [submissionId]);
+
+  // A34 : Mode Examen Desktop & telemetrie discrete pendant la phase /questions (phase="questions")
+  useEffect(() => {
+    if (!submissionId) return;
+    const pyApi = (
+      window as unknown as {
+        pywebview?: {
+          api?: {
+            enter_exam_lock?: (s: string, t: string) => void;
+            exit_exam_lock?: () => void;
+          };
+        };
+      }
+    ).pywebview?.api;
+
+    if (verrouille) {
+      try {
+        pyApi?.exit_exam_lock?.();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    const isDesktop =
+      typeof window !== "undefined" &&
+      Boolean((window as unknown as { pywebview?: unknown }).pywebview);
+    const source: "desktop_pywebview" | "web_browser" = isDesktop
+      ? "desktop_pywebview"
+      : "web_browser";
+    const storedToken = getStoredToken() || "";
+    if (pyApi?.enter_exam_lock && storedToken) {
+      try {
+        pyApi.enter_exam_lock(submissionId, storedToken);
+      } catch {
+        // ignore
+      }
+    }
+
+    let hiddenSince = 0;
+    const isDesktopInjected = () =>
+      Boolean(
+        (window as unknown as { __ccDesktopProctoringInjected?: boolean })
+          .__ccDesktopProctoringInjected
+      );
+
+    const onVisibility = () => {
+      if (isDesktopInjected()) return;
+      if (document.hidden) {
+        hiddenSince = Date.now();
+        void sendExamTelemetryEvents(submissionId, [
+          {
+            event_type: "visibility_hidden",
+            source,
+            phase: "questions",
+            detail: "Changement d'onglet pendant les questions",
+          },
+        ]).catch(() => {});
+      } else if (hiddenSince > 0) {
+        const dur = Math.min(3_600_000, Math.max(0, Date.now() - hiddenSince));
+        hiddenSince = 0;
+        void sendExamTelemetryEvents(submissionId, [
+          {
+            event_type: "focus_restored",
+            source,
+            phase: "questions",
+            duration_ms: dur,
+            detail: "Retour sur les questions",
+          },
+        ]).catch(() => {});
+      }
+    };
+
+    const onBlur = () => {
+      if (isDesktopInjected()) return;
+      if (!document.hidden) {
+        void sendExamTelemetryEvents(submissionId, [
+          {
+            event_type: "window_blur",
+            source,
+            phase: "questions",
+            detail: "Perte de focus fenêtre pendant les questions",
+          },
+        ]).catch(() => {});
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
+      try {
+        pyApi?.exit_exam_lock?.();
+      } catch {
+        // ignore
+      }
+    };
+  }, [submissionId, verrouille]);
 
   const questionActuelle = questions[indexQuestion];
   const pendingExamQ = examinerState?.pending_question || null;
@@ -533,8 +638,8 @@ function QuestionsPage() {
         <p className="questions-introduction">{t("introduction")}</p>
 
         {!verrouille &&
-          examinerState &&
-          examinerState.status !== "concluded" && (
+          (examinerState || questions.length > 0) &&
+          examinerState?.status !== "concluded" && (
             <div
               style={{
                 display: "flex",
@@ -543,38 +648,40 @@ function QuestionsPage() {
                 flexWrap: "wrap",
               }}
             >
-              <button
-                type="button"
-                onClick={() => {
-                  setMode("examiner");
-                  setErreur("");
-                }}
-                style={{
-                  padding: "8px 14px",
-                  borderRadius: "8px",
-                  border:
-                    mode === "examiner"
-                      ? "1px solid var(--bleu)"
-                      : "1px solid var(--bordure)",
-                  background:
-                    mode === "examiner"
-                      ? "rgba(38, 132, 255, 0.16)"
-                      : "var(--fond-secondaire)",
-                  color:
-                    mode === "examiner"
-                      ? "var(--bleu-clair)"
-                      : "var(--texte)",
-                  fontSize: "13px",
-                  fontWeight: 600,
-                  cursor: "pointer",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "6px",
-                }}
-              >
-                <Cpu size={15} />
-                {t("entretien")}
-              </button>
+              {examinerState?.pending_question && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode("examiner");
+                    setErreur("");
+                  }}
+                  style={{
+                    padding: "8px 14px",
+                    borderRadius: "8px",
+                    border:
+                      mode === "examiner"
+                        ? "1px solid var(--bleu)"
+                        : "1px solid var(--bordure)",
+                    background:
+                      mode === "examiner"
+                        ? "rgba(38, 132, 255, 0.16)"
+                        : "var(--fond-secondaire)",
+                    color:
+                      mode === "examiner"
+                        ? "var(--bleu-clair)"
+                        : "var(--texte)",
+                    fontSize: "13px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "6px",
+                  }}
+                >
+                  <Cpu size={15} />
+                  {t("entretien")}
+                </button>
+              )}
 
               <button
                 type="button"
@@ -712,9 +819,17 @@ function QuestionsPage() {
             submissionId={submissionId}
             language={langue}
             gradedComplete={verrouille || examinerState?.status === "concluded"}
-            onReturnToGraded={() => setMode(examinerState ? "examiner" : "classic")}
+            onReturnToGraded={() =>
+              setMode(
+                examinerState && (examinerState.pending_question || examinerState.status === "concluded")
+                  ? "examiner"
+                  : "classic"
+              )
+            }
           />
-        ) : mode === "examiner" && examinerState ? (
+        ) : mode === "examiner" &&
+          examinerState &&
+          (examinerState.status === "concluded" || verrouille || pendingExamQ) ? (
           examinerState.status === "concluded" || verrouille ? (
             <section className="questions-carte questions-fin">
               <div className="questions-succes">
@@ -869,6 +984,7 @@ function QuestionsPage() {
                 pendingExamQ.choices.length === 0 ? (
                   <textarea
                     rows={4}
+                    maxLength={1000}
                     placeholder={t("explication")}
                     value={examAnswer}
                     onChange={(e) => setExamAnswer(e.target.value)}
@@ -948,6 +1064,7 @@ function QuestionsPage() {
                   <input
                     id="exam-note"
                     type="text"
+                    maxLength={1000}
                     placeholder={t("exempleNote")}
                     value={examNote}
                     onChange={(e) => setExamNote(e.target.value)}

@@ -43,7 +43,16 @@ def handle_jsonrpc_message(
     msg_id = message.get("id")
     method = message.get("method")
     raw_params = message.get("params")
-    params = raw_params if isinstance(raw_params, dict) else {}
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {
+                "code": -32602,
+                "message": "Le champ `params` doit être un objet JSON.",
+            },
+        }
+    params = raw_params or {}
 
     if method == "notifications/initialized":
         return None

@@ -102,6 +102,8 @@ export interface SubmissionStateResponse {
   tests_passed: number;
   tests_total: number;
   answers_locked?: boolean;
+  challenge_started_at?: string | null;
+  bug_hunt_active?: boolean;
   error?: string | null;
   created_at: string;
 }
@@ -292,6 +294,86 @@ export interface ClassAnalyticsResponse {
   most_missed_cases: ClassMissedCase[];
 }
 
+export interface RequirementTestResultOut {
+  test: string;
+  outcome: string;
+  error?: string | null;
+}
+
+export interface RequirementCoverageCountsOut {
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  unknown: number;
+}
+
+export interface RequirementCoverageItemOut {
+  id: string;
+  title: string;
+  verifiable?: boolean;
+  status: "verified" | "failed" | "unverified";
+  label: string;
+  reason?: string;
+  tests?: RequirementTestResultOut[];
+  missing_tests?: string[];
+  counts?: RequirementCoverageCountsOut;
+}
+
+export interface CoverageSummaryOut {
+  total: number;
+  verified: number;
+  failed: number;
+  unverified: number;
+}
+
+export interface VscodeTypingProofOut {
+  source?: string;
+  session_id?: string;
+  signature_valid: boolean;
+  content_hash_match: boolean;
+  keystrokes?: number;
+  typed_chars?: number;
+  pasted_chars?: number;
+  paste_events?: number;
+  large_paste_events?: number;
+  deletions?: number;
+  active_seconds?: number;
+  files_edited?: number;
+  paste_ratio?: number;
+  verdict_code:
+    | "authentic_progressive"
+    | "mixed_editing"
+    | "high_paste_ratio"
+    | "unverified_signature"
+    | string;
+  summary_fr: string;
+  verified_at?: number;
+}
+
+export interface ExamTelemetryEventRecord {
+  event_type: string;
+  source?: string;
+  phase?: string;
+  duration_ms?: number;
+  pasted_chars?: number;
+  detail?: string;
+  timestamp?: string;
+}
+
+export interface ExamTelemetryOut {
+  desktop_exam_mode: boolean;
+  blur_count: number;
+  alt_tab_count: number;
+  fullscreen_exit_count: number;
+  large_paste_count: number;
+  total_pasted_chars?: number;
+  total_unfocused_ms: number;
+  events?: ExamTelemetryEventRecord[];
+  summary_fr: string;
+  updated_at?: string;
+}
+
 export interface ReportResponse {
   report_id: string;
   submission_id: string;
@@ -308,6 +390,10 @@ export interface ReportResponse {
   teacher_note?: string | null;
   agent_trace?: AgentTraceItem[];
   oral_sheet?: OralSheetOut | null;
+  requirements_coverage?: RequirementCoverageItemOut[];
+  coverage_summary?: CoverageSummaryOut | null;
+  vscode_typing_proof?: VscodeTypingProofOut | null;
+  exam_telemetry?: ExamTelemetryOut | null;
 }
 
 export interface CodeFileItem {

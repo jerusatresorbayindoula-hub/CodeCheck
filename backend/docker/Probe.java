@@ -5,21 +5,30 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
+import java.util.regex.*;
 
 /**
  * Sonde isolee CodeCheck pour Java (JDK 21).
- * Compile le fichier cible dans /tmp, appelle la methode par reflexion, et renvoie le JSON
- * apres le marqueur CODECHECK_PROBE_MARKER en capturant System.out.
+ * A02 : le processus parent compile le code etudiant puis execute l'appel par reflexion
+ * dans une JVM enfant sans CODECHECK_PROBE_MARKER ; seul le parent emet le marqueur final.
+ * A25 : drainage du pipe javac avant waitFor, exclusion *Test.java, resolution deterministe
+ * des surcharges, setAccessible(true) sur le constructeur et extraction regex de `package`.
  */
 public class Probe {
-    private static final String MARKER =
-            System.getenv("CODECHECK_PROBE_MARKER") != null && !System.getenv("CODECHECK_PROBE_MARKER").isEmpty()
-                    ? System.getenv("CODECHECK_PROBE_MARKER")
-                    : "___CODECHECK_PROBE_JSON___";
+    private static final String DEFAULT_MARKER = "___CODECHECK_PROBE_JSON___";
+    private static final Set<String> SKIP_DIR_NAMES = Set.of(
+            "test", "tests", "tests_publics", "tests_caches", ".git", "target", "build"
+    );
 
-    private static void emit(PrintStream realOut, boolean ok, String valueJson, String exception) {
+    private static void emit(PrintStream realOut, String marker, boolean ok, String valueJson, String exception) {
         String excJson = exception == null ? "null" : quoteJson(exception);
-        realOut.print("\n" + MARKER + "\n{\"ok\":" + ok + ",\"value\":" + valueJson + ",\"exception\":" + excJson + "}\n");
+        realOut.print("\n" + marker + "\n{\"ok\":" + ok + ",\"value\":" + valueJson + ",\"exception\":" + excJson + "}\n");
+        realOut.flush();
+    }
+
+    private static void emitRawLine(PrintStream realOut, boolean ok, String valueJson, String exception) {
+        String excJson = exception == null ? "null" : quoteJson(exception);
+        realOut.print("{\"ok\":" + ok + ",\"value\":" + valueJson + ",\"exception\":" + excJson + "}\n");
         realOut.flush();
     }
 
@@ -232,10 +241,173 @@ public class Probe {
         return raw;
     }
 
-    public static void main(String[] args) {
+    private static int scoreParamMatch(Object arg, Class<?> targetType) {
+        if (arg == null) return targetType.isPrimitive() ? -100 : 1;
+        if (arg instanceof Boolean) {
+            return (targetType == boolean.class || targetType == Boolean.class) ? 10 : (targetType == Object.class ? 2 : -50);
+        }
+        if (arg instanceof Integer || arg instanceof Long) {
+            if (targetType == int.class || targetType == Integer.class) return 10;
+            if (targetType == long.class || targetType == Long.class) return 9;
+            if (targetType == double.class || targetType == Double.class) return 6;
+            if (targetType == float.class || targetType == Float.class) return 5;
+            if (targetType == Number.class || targetType == Object.class) return 2;
+            return -50;
+        }
+        if (arg instanceof Double || arg instanceof Float) {
+            if (targetType == double.class || targetType == Double.class) return 10;
+            if (targetType == float.class || targetType == Float.class) return 8;
+            if (targetType == Number.class || targetType == Object.class) return 2;
+            return -50;
+        }
+        if (arg instanceof String) {
+            if (targetType == String.class) return 10;
+            if (CharSequence.class.isAssignableFrom(targetType) || targetType == Object.class) return 3;
+            return -50;
+        }
+        if (arg instanceof List<?>) {
+            List<?> list = (List<?>) arg;
+            boolean hasDouble = list.stream().anyMatch(x -> x instanceof Double || x instanceof Float);
+            boolean hasString = list.stream().anyMatch(x -> x instanceof String);
+            if (hasString && targetType == String[].class) return 10;
+            if (hasDouble && targetType == double[].class) return 10;
+            if (!hasDouble && !hasString && targetType == int[].class) return 10;
+            if (targetType == double[].class || targetType == long[].class || targetType == int[].class) return 7;
+            if (List.class.isAssignableFrom(targetType) || Collection.class.isAssignableFrom(targetType)) return 8;
+            if (targetType == Object.class) return 2;
+            return -50;
+        }
+        if (arg instanceof Map<?, ?>) {
+            return Map.class.isAssignableFrom(targetType) ? 10 : (targetType == Object.class ? 2 : -50);
+        }
+        return targetType.isInstance(arg) ? 5 : 0;
+    }
+
+    private static int scoreMethod(Method m, List<Object> args) {
+        Class<?>[] params = m.getParameterTypes();
+        int score = 0;
+        for (int i = 0; i < params.length; i++) {
+            score += scoreParamMatch(args.get(i), params[i]);
+        }
+        if (Modifier.isPublic(m.getModifiers())) score += 2;
+        if (Modifier.isStatic(m.getModifiers())) score += 1;
+        return score;
+    }
+
+    private static String extractPackageName(String src) {
+        // A25 : supprime les commentaires bloc/ligne avant d'extraire `package ...;` par regex
+        String noBlock = src.replaceAll("/\\*[\\s\\S]*?\\*/", " ");
+        String noLine = noBlock.replaceAll("//[^\\r\\n]*", "");
+        Matcher m = Pattern.compile("^\\s*package\\s+([A-Za-z_][A-Za-z0-9_.]*)\\s*;", Pattern.MULTILINE).matcher(noLine);
+        return m.find() ? m.group(1).trim() : "";
+    }
+
+    private static boolean shouldSkipSourceFile(Path workspaceRoot, Path candidate, Path targetPath) {
+        if (candidate.equals(targetPath)) return false;
+        String fname = candidate.getFileName().toString().toLowerCase(Locale.ROOT);
+        if (fname.endsWith("test.java") || fname.startsWith("test_")) return true;
+        Path rel = workspaceRoot.relativize(candidate);
+        for (int i = 0; i < rel.getNameCount() - 1; i++) {
+            String dir = rel.getName(i).toString().toLowerCase(Locale.ROOT);
+            if (SKIP_DIR_NAMES.contains(dir)) return true;
+        }
+        return false;
+    }
+
+    private static void deleteRecursive(Path dir) {
+        if (dir == null || !Files.exists(dir)) return;
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
+    }
+
+    private static void runWorker(String[] args) {
         PrintStream realOut = System.out;
+        if (args.length < 5) {
+            emitRawLine(realOut, false, "null", "InvalidProbeArgs");
+            return;
+        }
+        Path buildDir = Path.of(args[1]);
+        String fqcn = args[2];
+        String funcName = args[3];
+        String argsJson = args[4];
+
+        List<Object> parsedArgs;
+        try {
+            Object parsed = new MiniJson(argsJson).parse();
+            if (!(parsed instanceof List<?>)) {
+                emitRawLine(realOut, false, "null", "InvalidProbeArgs");
+                return;
+            }
+            @SuppressWarnings("unchecked")
+            List<Object> cast = (List<Object>) parsed;
+            parsedArgs = cast;
+        } catch (Exception e) {
+            emitRawLine(realOut, false, "null", "InvalidProbeArgs");
+            return;
+        }
+
+        System.setOut(new PrintStream(OutputStream.nullOutputStream()));
+        try (URLClassLoader loader = new URLClassLoader(new URL[]{buildDir.toUri().toURL()})) {
+            Class<?> cls = loader.loadClass(fqcn);
+            List<Method> candidates = new ArrayList<>();
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!m.isSynthetic() && !m.isBridge() && m.getName().equals(funcName) && m.getParameterCount() == parsedArgs.size()) {
+                    candidates.add(m);
+                }
+            }
+            if (candidates.isEmpty()) {
+                emitRawLine(realOut, false, "null", "NoSuchMethodError");
+                return;
+            }
+            // A25 : tri deterministe par score de compatibilite de types puis signature canonique
+            candidates.sort((a, b) -> {
+                int cmp = Integer.compare(scoreMethod(b, parsedArgs), scoreMethod(a, parsedArgs));
+                if (cmp != 0) return cmp;
+                return Arrays.toString(a.getParameterTypes()).compareTo(Arrays.toString(b.getParameterTypes()));
+            });
+            Method chosen = candidates.get(0);
+            chosen.setAccessible(true);
+
+            Class<?>[] paramTypes = chosen.getParameterTypes();
+            Type[] genericParamTypes = chosen.getGenericParameterTypes();
+            Object[] invokeArgs = new Object[paramTypes.length];
+            for (int i = 0; i < paramTypes.length; i++) {
+                Type gType = i < genericParamTypes.length ? genericParamTypes[i] : paramTypes[i];
+                invokeArgs[i] = coerceArg(parsedArgs.get(i), paramTypes[i], gType);
+            }
+            Object instance = null;
+            if (!Modifier.isStatic(chosen.getModifiers())) {
+                Constructor<?> ctor = cls.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                instance = ctor.newInstance();
+            }
+            Object result = chosen.invoke(instance, invokeArgs);
+            emitRawLine(realOut, true, toJson(result), null);
+        } catch (InvocationTargetException ite) {
+            Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
+            emitRawLine(realOut, false, "null", cause.getClass().getSimpleName());
+        } catch (Throwable t) {
+            emitRawLine(realOut, false, "null", t.getClass().getSimpleName());
+        } finally {
+            System.setOut(realOut);
+        }
+    }
+
+    public static void main(String[] args) {
+        if (args.length > 0 && "--worker".equals(args[0])) {
+            runWorker(args);
+            return;
+        }
+
+        PrintStream realOut = System.out;
+        String envMarker = System.getenv("CODECHECK_PROBE_MARKER");
+        String marker = (envMarker != null && !envMarker.isEmpty()) ? envMarker : DEFAULT_MARKER;
+
         if (args.length < 3) {
-            emit(realOut, false, "null", "InvalidProbeArgs");
+            emit(realOut, marker, false, "null", "InvalidProbeArgs");
             return;
         }
         String rawTarget = args[0].trim().replace("\\", "/");
@@ -243,18 +415,14 @@ public class Probe {
         String funcName = args[1].trim();
         String argsJson = args[2];
 
-        List<Object> parsedArgs;
         try {
             Object parsed = new MiniJson(argsJson).parse();
             if (!(parsed instanceof List<?>)) {
-                emit(realOut, false, "null", "InvalidProbeArgs");
+                emit(realOut, marker, false, "null", "InvalidProbeArgs");
                 return;
             }
-            @SuppressWarnings("unchecked")
-            List<Object> cast = (List<Object>) parsed;
-            parsedArgs = cast;
         } catch (Exception e) {
-            emit(realOut, false, "null", "InvalidProbeArgs");
+            emit(realOut, marker, false, "null", "InvalidProbeArgs");
             return;
         }
 
@@ -262,98 +430,92 @@ public class Probe {
         Path targetPath;
         try {
             if (rawTarget.isEmpty() || rawTarget.startsWith("/") || rawTarget.contains(":") || rawTarget.contains("..")) {
-                emit(realOut, false, "null", "InvalidTargetPath");
+                emit(realOut, marker, false, "null", "InvalidTargetPath");
                 return;
             }
             targetPath = workspaceRoot.resolve(rawTarget);
             if (!Files.exists(targetPath)) {
-                emit(realOut, false, "null", "FileNotFoundError");
+                emit(realOut, marker, false, "null", "TargetFileNotFoundError");
                 return;
             }
             Path curCheck = targetPath;
             while (curCheck != null && !curCheck.equals(workspaceRoot) && curCheck.startsWith(workspaceRoot)) {
                 if (Files.isSymbolicLink(curCheck)) {
-                    emit(realOut, false, "null", "InvalidTargetPath");
+                    emit(realOut, marker, false, "null", "InvalidTargetPath");
                     return;
                 }
                 curCheck = curCheck.getParent();
             }
             if (!targetPath.toRealPath().startsWith(workspaceRoot.toRealPath())) {
-                emit(realOut, false, "null", "InvalidTargetPath");
+                emit(realOut, marker, false, "null", "InvalidTargetPath");
                 return;
             }
         } catch (Exception e) {
-            emit(realOut, false, "null", "InvalidTargetPath");
+            emit(realOut, marker, false, "null", "InvalidTargetPath");
             return;
         }
 
         Path buildDir = null;
         try {
-            buildDir = Files.createTempDirectory(Path.of("/tmp"), "cc_java_");
+            Path tmpParent = Files.exists(Path.of("/tmp")) ? Path.of("/tmp") : Path.of(System.getProperty("java.io.tmpdir"));
+            buildDir = Files.createTempDirectory(tmpParent, "cc_java_");
             List<String> javacCmd = new ArrayList<>();
             javacCmd.add("javac");
             javacCmd.add("-d");
             javacCmd.add(buildDir.toString());
             try (var stream = Files.walk(workspaceRoot)) {
                 stream.filter(p -> Files.isRegularFile(p) && !Files.isSymbolicLink(p) && p.toString().endsWith(".java"))
+                      .filter(p -> !shouldSkipSourceFile(workspaceRoot, p, targetPath))
+                      .sorted()
                       .forEach(p -> javacCmd.add(p.toString()));
             }
-            Process p = new ProcessBuilder(javacCmd).redirectErrorStream(true).start();
+            ProcessBuilder javacPb = new ProcessBuilder(javacCmd).redirectErrorStream(true);
+            javacPb.environment().remove("CODECHECK_PROBE_MARKER");
+            Process p = javacPb.start();
+            // A25 : draine integralement le flux avant waitFor() pour eviter tout deadlock > 64 Ko
+            p.getInputStream().readAllBytes();
             p.waitFor();
             if (p.exitValue() != 0) {
-                emit(realOut, false, "null", "CompileError");
+                emit(realOut, marker, false, "null", "CompileError");
                 return;
             }
 
-            // Detecte package + nom de classe depuis le fichier cible
             String src = Files.readString(targetPath, StandardCharsets.UTF_8);
-            String pkgName = "";
-            for (String line : src.split("\\R")) {
-                String trimmed = line.trim();
-                if (trimmed.startsWith("package ") && trimmed.endsWith(";")) {
-                    pkgName = trimmed.substring(8, trimmed.length() - 1).trim();
-                    break;
-                }
-            }
+            String pkgName = extractPackageName(src);
             String simpleClass = targetPath.getFileName().toString().replaceFirst("\\.java$", "");
             String fqcn = pkgName.isEmpty() ? simpleClass : pkgName + "." + simpleClass;
 
-            System.setOut(new PrintStream(OutputStream.nullOutputStream()));
-            try (URLClassLoader loader = new URLClassLoader(new URL[]{buildDir.toUri().toURL()})) {
-                Class<?> cls = loader.loadClass(fqcn);
-                Method chosen = null;
-                for (Method m : cls.getDeclaredMethods()) {
-                    if (m.getName().equals(funcName) && m.getParameterCount() == parsedArgs.size()) {
-                        chosen = m;
-                        break;
-                    }
-                }
-                if (chosen == null) {
-                    emit(realOut, false, "null", "NoSuchMethodError");
-                    return;
-                }
-                chosen.setAccessible(true);
-                Class<?>[] paramTypes = chosen.getParameterTypes();
-                Type[] genericParamTypes = chosen.getGenericParameterTypes();
-                Object[] invokeArgs = new Object[paramTypes.length];
-                for (int i = 0; i < paramTypes.length; i++) {
-                    Type gType = i < genericParamTypes.length ? genericParamTypes[i] : paramTypes[i];
-                    invokeArgs[i] = coerceArg(parsedArgs.get(i), paramTypes[i], gType);
-                }
-                Object instance = Modifier.isStatic(chosen.getModifiers()) ? null : cls.getDeclaredConstructor().newInstance();
-                Object result = chosen.invoke(instance, invokeArgs);
-                emit(realOut, true, toJson(result), null);
-            } catch (InvocationTargetException ite) {
-                Throwable cause = ite.getCause() != null ? ite.getCause() : ite;
-                emit(realOut, false, "null", cause.getClass().getSimpleName());
-            } catch (Throwable t) {
-                emit(realOut, false, "null", t.getClass().getSimpleName());
-            } finally {
-                System.setOut(realOut);
+            String cp = System.getProperty("java.class.path", "/opt/codecheck");
+            ProcessBuilder workerPb = new ProcessBuilder(
+                    "java", "-cp", cp, "Probe", "--worker", buildDir.toString(), fqcn, funcName, argsJson
+            );
+            // A02 : supprime strictement CODECHECK_PROBE_MARKER de l'environnement de la JVM enfant
+            workerPb.environment().remove("CODECHECK_PROBE_MARKER");
+            workerPb.redirectError(ProcessBuilder.Redirect.DISCARD);
+            Process worker = workerPb.start();
+            byte[] workerOutBytes = worker.getInputStream().readAllBytes();
+            int exitCode = worker.waitFor();
+
+            if (exitCode != 0) {
+                emit(realOut, marker, false, "null", "ExecutionError");
+                return;
+            }
+            String workerOut = new String(workerOutBytes, StandardCharsets.UTF_8);
+            String lastLine = "";
+            for (String ln : workerOut.split("\\R")) {
+                String t = ln.trim();
+                if (!t.isEmpty()) lastLine = t;
+            }
+            if (lastLine.startsWith("{") && lastLine.endsWith("}")) {
+                realOut.print("\n" + marker + "\n" + lastLine + "\n");
+                realOut.flush();
+            } else {
+                emit(realOut, marker, false, "null", "ExecutionError");
             }
         } catch (Throwable t) {
-            System.setOut(realOut);
-            emit(realOut, false, "null", t.getClass().getSimpleName());
+            emit(realOut, marker, false, "null", t.getClass().getSimpleName());
+        } finally {
+            deleteRecursive(buildDir);
         }
     }
 }

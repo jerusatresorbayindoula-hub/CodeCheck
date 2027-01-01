@@ -5,9 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-_EXCEPTION_RE = re.compile(
-    r"\b(ZeroDivisionError|ValueError|TypeError|IndexError|KeyError|AttributeError|NameError|SyntaxError|AssertionError|RecursionError|TimeoutError)\b"
-)
+_EXCEPTION_RE = re.compile(r"\b([A-Z][A-Za-z0-9]*(?:Error|Exception))\b")
 
 _HINTS_BY_EXCEPTION: dict[str, tuple[str, str]] = {
     "ZeroDivisionError": (
@@ -35,8 +33,8 @@ _HINTS_BY_EXCEPTION: dict[str, tuple[str, str]] = {
         "Comparez pas à pas le résultat retourné et la valeur attendue (arrondi, bornes `<=` vs `<`, ordre).",
     ),
     "SyntaxError": (
-        "Erreur de syntaxe Python empêchant l'importation du module.",
-        "Vérifiez les deux-points `:`, parenthèses et indentations autour de la ligne indiquée.",
+        "Erreur de syntaxe empêchant la compilation ou le chargement du module.",
+        "Vérifiez les délimiteurs (parenthèses, accolades, deux-points, points-virgules ou indentation) autour de la ligne indiquée.",
     ),
 }
 
@@ -68,7 +66,12 @@ def group_test_anomalies(test_errors: list[dict[str, Any]]) -> list[dict[str, An
             continue
         test_name = str(err.get("test") or "test_public").strip()
         file_path = str(err.get("file") or "module.py").strip() or "module.py"
-        line_no = err.get("line") if isinstance(err.get("line"), int) else None
+        raw_line = err.get("line")
+        line_no = (
+            raw_line
+            if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line > 0
+            else None
+        )
         raw_msg = str(err.get("error") or "Échec d'exécution").strip()
         exc_type = _extract_exception_type(raw_msg)
 

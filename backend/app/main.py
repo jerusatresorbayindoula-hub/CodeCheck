@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import inspect, select, text
+from sqlalchemy.exc import IntegrityError
 
 from app.api.audit_routes import router as audit_router
 from app.api.companion_routes import router as companion_router
@@ -42,18 +43,24 @@ DEMO_TEACHER_PASSWORD = CONFIG_DEMO_PASSWORD
 # Charge le compte prof de demo, la classe par defaut et les TP du dossier assignments/
 def seed_default_assignments() -> None:
     with SessionLocal() as db:
-        # 1. Enseignant de demonstration par defaut (email + mot de passe)
+        # 1. Enseignant de demonstration par defaut (email + mot de passe, tolerant au multi-worker — A74)
         demo_teacher = db.scalar(select(User).where(User.email == DEMO_TEACHER_EMAIL))
         if demo_teacher is None:
-            demo_teacher = User(
-                id=str(uuid.uuid4()),
-                role="teacher",
-                full_name="Prof. Diop (Démo)",
-                email=DEMO_TEACHER_EMAIL,
-                password_hash=hash_password(DEMO_TEACHER_PASSWORD),
-            )
-            db.add(demo_teacher)
-            db.flush()
+            try:
+                with db.begin_nested():
+                    demo_teacher = User(
+                        id=str(uuid.uuid4()),
+                        role="teacher",
+                        full_name="Prof. Diop (Démo)",
+                        email=DEMO_TEACHER_EMAIL,
+                        password_hash=hash_password(DEMO_TEACHER_PASSWORD),
+                    )
+                    db.add(demo_teacher)
+                    db.flush()
+            except IntegrityError:
+                demo_teacher = db.scalar(select(User).where(User.email == DEMO_TEACHER_EMAIL))
+        if demo_teacher is None:
+            return
 
         # 2. Chargement des TP depuis assignments/ (ex: tp1)
         if ASSIGNMENTS_DIR.exists():
@@ -66,14 +73,20 @@ def seed_default_assignments() -> None:
                 class_code = cfg["class_code"]
                 classroom = db.scalar(select(ClassRoom).where(ClassRoom.code == class_code))
                 if classroom is None:
-                    classroom = ClassRoom(
-                        id=str(uuid.uuid4()),
-                        code=class_code,
-                        name=f"Classe {class_code} — ISI",
-                        teacher_id=demo_teacher.id,
-                    )
-                    db.add(classroom)
-                    db.flush()
+                    try:
+                        with db.begin_nested():
+                            classroom = ClassRoom(
+                                id=str(uuid.uuid4()),
+                                code=class_code,
+                                name=f"Classe {class_code} — ISI",
+                                teacher_id=demo_teacher.id,
+                            )
+                            db.add(classroom)
+                            db.flush()
+                    except IntegrityError:
+                        classroom = db.scalar(select(ClassRoom).where(ClassRoom.code == class_code))
+                if classroom is None:
+                    continue
 
                 enonce_file = tp_dir / "enonce.md"
                 enonce_text = enonce_file.read_text(encoding="utf-8") if enonce_file.exists() else ""
@@ -82,26 +95,31 @@ def seed_default_assignments() -> None:
                 pub_cases_json = json.dumps(cfg.get("public_test_cases", []), ensure_ascii=False)
                 hid_cases_json = json.dumps(cfg.get("hidden_test_cases", []), ensure_ascii=False)
                 if existing_tp is None:
-                    db.add(
-                        Assignment(
-                            id=cfg["id"],
-                            class_id=classroom.id,
-                            teacher_id=demo_teacher.id,
-                            class_code=class_code,
-                            teacher_name=cfg["teacher_name"],
-                            title=cfg["title"],
-                            description=cfg.get("description") or cfg["title"],
-                            instructions=enonce_text or cfg["challenge_prompt"],
-                            language=cfg.get("language", "python"),
-                            public_tests_path=str((tp_dir / "tests_publics").resolve()),
-                            hidden_tests_path=str((tp_dir / "tests_caches").resolve()),
-                            challenge_prompt=cfg["challenge_prompt"],
-                            challenge_target_file=cfg["challenge_target_file"],
-                            public_test_cases_json=pub_cases_json,
-                            hidden_test_cases_json=hid_cases_json,
-                        )
-                    )
-                else:
+                    try:
+                        with db.begin_nested():
+                            db.add(
+                                Assignment(
+                                    id=cfg["id"],
+                                    class_id=classroom.id,
+                                    teacher_id=demo_teacher.id,
+                                    class_code=class_code,
+                                    teacher_name=cfg["teacher_name"],
+                                    title=cfg["title"],
+                                    description=cfg.get("description") or cfg["title"],
+                                    instructions=enonce_text or cfg["challenge_prompt"],
+                                    language=cfg.get("language", "python"),
+                                    public_tests_path=str((tp_dir / "tests_publics").resolve()),
+                                    hidden_tests_path=str((tp_dir / "tests_caches").resolve()),
+                                    challenge_prompt=cfg["challenge_prompt"],
+                                    challenge_target_file=cfg["challenge_target_file"],
+                                    public_test_cases_json=pub_cases_json,
+                                    hidden_test_cases_json=hid_cases_json,
+                                )
+                            )
+                            db.flush()
+                    except IntegrityError:
+                        existing_tp = db.get(Assignment, cfg["id"])
+                if existing_tp is not None:
                     if existing_tp.teacher_id is None:
                         existing_tp.teacher_id = demo_teacher.id
                         existing_tp.class_id = classroom.id
@@ -109,7 +127,10 @@ def seed_default_assignments() -> None:
                         existing_tp.public_test_cases_json = pub_cases_json
                     if (not existing_tp.hidden_test_cases_json or existing_tp.hidden_test_cases_json == "[]") and cfg.get("hidden_test_cases"):
                         existing_tp.hidden_test_cases_json = hid_cases_json
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
 
 
 def _ensure_schema_columns() -> None:

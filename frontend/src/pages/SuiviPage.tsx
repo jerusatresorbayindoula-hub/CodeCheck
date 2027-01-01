@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -199,6 +199,8 @@ function SuiviPage() {
     useState<SubmissionStateResponse | null>(null);
   const [erreur, setErreur] = useState("");
   const [chargement, setChargement] = useState(Boolean(submissionId));
+  const retourErreurRef = useRef<string>(t.retourErreur);
+  retourErreurRef.current = t.retourErreur;
 
   useEffect(() => {
     if (!submissionId) {
@@ -243,7 +245,7 @@ function SuiviPage() {
         setErreur(
           err instanceof Error && err.message
             ? err.message
-            : t.retourErreur
+            : retourErreurRef.current
         );
         setChargement(false);
 
@@ -263,7 +265,7 @@ function SuiviPage() {
         window.clearTimeout(timer);
       }
     };
-  }, [submissionId, t.retourErreur]);
+  }, [submissionId]);
 
   const status = submission?.status;
 
@@ -277,7 +279,7 @@ function SuiviPage() {
           : status === "queued"
             ? 25
             : status === "failed"
-              ? 50
+              ? 25
               : 0;
 
   const stepsDoneCount =
@@ -287,7 +289,7 @@ function SuiviPage() {
         ? 3
         : status === "testing"
           ? 2
-          : status === "queued"
+          : status === "queued" || status === "failed"
             ? 1
             : 0;
 
@@ -315,9 +317,11 @@ function SuiviPage() {
       statut:
         status === "analyzing" || status === "ready"
           ? "termine"
-          : status === "testing" || status === "queued"
-            ? "en_cours"
-            : "en_attente",
+          : status === "failed"
+            ? "echec"
+            : status === "testing" || status === "queued"
+              ? "en_cours"
+              : "en_attente",
     },
     {
       numero: 3,
@@ -438,7 +442,12 @@ function SuiviPage() {
               >
                 <div
                   className="suivi-barre-remplie"
-                  style={{ width: `${progressPct}%` }}
+                  style={{
+                    width: `${progressPct}%`,
+                    ...(status === "failed"
+                      ? { background: "linear-gradient(90deg, #dc2626, #f87171)" }
+                      : {}),
+                  }}
                 />
               </div>
             </section>
@@ -450,16 +459,29 @@ function SuiviPage() {
                 <div className="suivi-etape" key={etape.numero}>
                   <div
                     className={`suivi-numero ${etape.statut}`}
+                    style={
+                      etape.statut === "echec"
+                        ? {
+                            borderColor: "rgba(239, 68, 68, 0.45)",
+                            background: "rgba(239, 68, 68, 0.14)",
+                            color: "#f87171",
+                          }
+                        : undefined
+                    }
                     aria-label={
                       etape.statut === "termine"
                         ? t.etapeTerminee
-                        : etape.statut === "en_cours"
-                          ? t.etapeEnCours
-                          : t.etapeEnAttente
+                        : etape.statut === "echec"
+                          ? t.echec
+                          : etape.statut === "en_cours"
+                            ? t.etapeEnCours
+                            : t.etapeEnAttente
                     }
                   >
                     {etape.statut === "termine" ? (
                       <Check size={16} strokeWidth={2.5} />
+                    ) : etape.statut === "echec" ? (
+                      <AlertTriangle size={16} strokeWidth={2.2} />
                     ) : (
                       etape.numero
                     )}
@@ -470,12 +492,25 @@ function SuiviPage() {
                     <p>{etape.description}</p>
                   </div>
 
-                  <span className={`suivi-etape-badge ${etape.statut}`}>
+                  <span
+                    className={`suivi-etape-badge ${etape.statut}`}
+                    style={
+                      etape.statut === "echec"
+                        ? {
+                            borderColor: "rgba(239, 68, 68, 0.4)",
+                            background: "rgba(239, 68, 68, 0.14)",
+                            color: "#f87171",
+                          }
+                        : undefined
+                    }
+                  >
                     {etape.statut === "termine"
                       ? t.termine
-                      : etape.statut === "en_cours"
-                        ? t.enCours
-                        : t.etapeEnAttente}
+                      : etape.statut === "echec"
+                        ? t.echec
+                        : etape.statut === "en_cours"
+                          ? t.enCours
+                          : t.etapeEnAttente}
                   </span>
                 </div>
               ))}

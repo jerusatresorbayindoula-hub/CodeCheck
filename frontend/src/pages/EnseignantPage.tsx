@@ -1,5 +1,5 @@
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -18,6 +18,7 @@ import {
   LogOut,
   Package,
   Plus,
+  RefreshCw,
   Share2,
 } from "lucide-react";
 
@@ -26,6 +27,7 @@ import {
   getClassAnalytics,
   listAssignments,
   listSubmissions,
+  rebuildAssignmentImage,
 } from "../api/client";
 import CodeInspectorModal from "../components/CodeInspectorModal";
 import LLMStatusBadge from "../components/LLMStatusBadge";
@@ -339,13 +341,48 @@ function EnseignantPage() {
   const [inspectSubmissionId, setInspectSubmissionId] = useState<string | null>(
     null
   );
+  const [rebuildingImage, setRebuildingImage] = useState(false);
+  const copyTimerRef = useRef<number | undefined>(undefined);
+  const erreurSoumissionsRef = useRef<string>(t.erreurSoumissions);
+  erreurSoumissionsRef.current = t.erreurSoumissions;
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== undefined) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   function copyStudentLink(tpId: string) {
     const url = `${window.location.origin}/?tp=${encodeURIComponent(tpId)}#soumission`;
 
     navigator.clipboard?.writeText(url).catch(() => {});
     setCopiedTpLink(url);
-    window.setTimeout(() => setCopiedTpLink(""), 4000);
+    if (copyTimerRef.current !== undefined) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => setCopiedTpLink(""), 4000);
+  }
+
+  async function handleRebuildImage(tpId: string) {
+    if (rebuildingImage) return;
+    setRebuildingImage(true);
+    setDataError("");
+    try {
+      const updated = await rebuildAssignmentImage(tpId);
+      setAssignments((prev) =>
+        prev.map((tp) => (tp.id === updated.id ? updated : tp))
+      );
+    } catch (err) {
+      setDataError(
+        err instanceof Error
+          ? err.message
+          : "Impossible de relancer la construction de l'image Docker."
+      );
+    } finally {
+      setRebuildingImage(false);
+    }
   }
 
   async function handleExportCsv() {
@@ -393,7 +430,7 @@ function EnseignantPage() {
       .catch((err) => {
         if (cancelled) return;
         setDataError(
-          err instanceof Error ? err.message : t.erreurSoumissions
+          err instanceof Error ? err.message : erreurSoumissionsRef.current
         );
       })
       .finally(() => {
@@ -403,7 +440,7 @@ function EnseignantPage() {
     return () => {
       cancelled = true;
     };
-  }, [isTeacher, user?.id, selectedTp, t.erreurSoumissions]);
+  }, [isTeacher, user?.id, selectedTp]);
 
   async function handleAuthSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -731,7 +768,7 @@ function EnseignantPage() {
                     </option>
                     {assignments.map((tp) => (
                       <option key={tp.id} value={tp.id}>
-                        {tp.id} ({tp.class_code})
+                        {tp.id} [{(tp.language || "python").toUpperCase()}] ({tp.class_code})
                       </option>
                     ))}
                   </select>
@@ -807,40 +844,63 @@ function EnseignantPage() {
                 </div>
               </div>
 
-              {activeAssignment &&
-                activeAssignment.dependencies &&
-                activeAssignment.dependencies.length > 0 && (
+              {activeAssignment && (
+                <div
+                  style={{
+                    marginBottom: "14px",
+                    padding: "10px 14px",
+                    borderRadius: "10px",
+                    border: "1px solid var(--bordure)",
+                    background: "var(--fond-secondaire)",
+                    fontSize: "13px",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "10px",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "8px",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <Package
+                      size={15}
+                      style={{ color: "var(--bleu-clair)" }}
+                    />
+                    <span
+                      style={{
+                        fontSize: "11px",
+                        fontWeight: 700,
+                        padding: "2px 7px",
+                        borderRadius: "6px",
+                        background: "rgba(38, 132, 255, 0.16)",
+                        color: "var(--bleu-clair)",
+                        border: "1px solid rgba(38, 132, 255, 0.35)",
+                      }}
+                    >
+                      {(activeAssignment.language || "python").toUpperCase()}
+                    </span>
+                    <strong>{t.imageDocker}</strong>{" "}
+                    <code>{activeAssignment.docker_image || "codecheck-runner:latest"}</code>
+                    {activeAssignment.dependencies &&
+                      activeAssignment.dependencies.length > 0 && (
+                        <span>({activeAssignment.dependencies.join(", ")})</span>
+                      )}
+                  </span>
+
                   <div
                     style={{
-                      marginBottom: "14px",
-                      padding: "10px 14px",
-                      borderRadius: "10px",
-                      border: "1px solid var(--bordure)",
-                      background: "var(--fond-secondaire)",
-                      fontSize: "13px",
-                      display: "flex",
+                      display: "inline-flex",
                       alignItems: "center",
-                      justifyContent: "space-between",
                       gap: "10px",
                       flexWrap: "wrap",
                     }}
                   >
-                    <span
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: "8px",
-                      }}
-                    >
-                      <Package
-                        size={15}
-                        style={{ color: "var(--bleu-clair)" }}
-                      />
-                      <strong>{t.imageDocker}</strong>{" "}
-                      <code>{activeAssignment.docker_image}</code> (
-                      {activeAssignment.dependencies.join(", ")})
-                    </span>
-
                     <span
                       style={{
                         display: "inline-flex",
@@ -871,8 +931,41 @@ function EnseignantPage() {
                         </>
                       )}
                     </span>
+
+                    {activeAssignment.image_status === "failed" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void handleRebuildImage(activeAssignment.id);
+                        }}
+                        disabled={rebuildingImage}
+                        style={{
+                          padding: "5px 10px",
+                          borderRadius: "7px",
+                          border: "1px solid rgba(239, 68, 68, 0.5)",
+                          background: "rgba(239, 68, 68, 0.14)",
+                          color: "#fca5a5",
+                          fontSize: "12px",
+                          fontWeight: 600,
+                          cursor: rebuildingImage ? "wait" : "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: "5px",
+                        }}
+                      >
+                        <RefreshCw size={13} />
+                        {rebuildingImage
+                          ? langue === "en"
+                            ? "Rebuilding..."
+                            : "Reconstruction..."
+                          : langue === "en"
+                            ? "Rebuild image"
+                            : "Reconstruire l'image"}
+                      </button>
+                    )}
                   </div>
-                )}
+                </div>
+              )}
 
               {classAnalytics &&
                 classAnalytics.most_missed_cases.length > 0 && (
@@ -993,6 +1086,27 @@ function EnseignantPage() {
 
                           <td style={{ padding: "14px" }}>
                             {sub.assignment_id}
+                            {(() => {
+                              const tpLang = assignments.find(
+                                (a) => a.id === sub.assignment_id
+                              )?.language;
+                              return tpLang ? (
+                                <span
+                                  style={{
+                                    marginLeft: "6px",
+                                    fontSize: "11px",
+                                    fontWeight: 700,
+                                    padding: "1px 6px",
+                                    borderRadius: "5px",
+                                    background: "rgba(38, 132, 255, 0.14)",
+                                    color: "var(--bleu-clair)",
+                                    border: "1px solid rgba(38, 132, 255, 0.3)",
+                                  }}
+                                >
+                                  {tpLang.toUpperCase()}
+                                </span>
+                              ) : null;
+                            })()}
                             {sub.class_code ? ` (${sub.class_code})` : ""}
                           </td>
 
@@ -1024,36 +1138,70 @@ function EnseignantPage() {
                           </td>
 
                           <td style={{ padding: "14px" }}>
-                            <span
-                              className="enseignant-badge"
-                              style={
-                                sub.status === "failed" ||
-                                sub.flags.includes(
-                                  "tests_ok_but_low_understanding"
-                                )
-                                  ? {
-                                      background: "rgba(239, 68, 68, 0.16)",
-                                      color: "#f87171",
-                                    }
-                                  : sub.status === "ready"
-                                    ? {
-                                        background:
-                                          "rgba(34, 197, 94, 0.16)",
-                                        color: "#4ade80",
-                                      }
-                                    : undefined
-                              }
+                            <div
+                              style={{
+                                display: "flex",
+                                flexWrap: "wrap",
+                                gap: "6px",
+                                alignItems: "center",
+                              }}
                             >
-                              {sub.status === "failed"
-                                ? t.echecExecution
-                                : sub.flags.includes(
-                                      "tests_ok_but_low_understanding"
-                                    )
-                                  ? t.ecartComprehension
-                                  : sub.teacher_validation
-                                    ? traduireValidation(sub.teacher_validation)
-                                    : traduireStatut(sub.status)}
-                            </span>
+                              <span
+                                className="enseignant-badge"
+                                style={
+                                  sub.status === "failed" ||
+                                  sub.flags.includes(
+                                    "tests_ok_but_low_understanding"
+                                  )
+                                    ? {
+                                        background: "rgba(239, 68, 68, 0.16)",
+                                        color: "#f87171",
+                                      }
+                                    : sub.status === "ready"
+                                      ? {
+                                          background:
+                                            "rgba(34, 197, 94, 0.16)",
+                                          color: "#4ade80",
+                                        }
+                                      : undefined
+                                }
+                              >
+                                {sub.status === "failed"
+                                  ? t.echecExecution
+                                  : sub.flags.includes(
+                                        "tests_ok_but_low_understanding"
+                                      )
+                                    ? t.ecartComprehension
+                                    : sub.teacher_validation
+                                      ? traduireValidation(sub.teacher_validation)
+                                      : traduireStatut(sub.status)}
+                              </span>
+                              {sub.flags.includes("audit_correlation_signal") && (
+                                <span
+                                  className="enseignant-badge"
+                                  title={
+                                    langue === "en"
+                                      ? "Autonomous Audit Mode correlation signal (review orally)"
+                                      : "Signal contextuel Mode Audit préalable (à contextualiser à l'oral)"
+                                  }
+                                  style={{
+                                    background: "rgba(251, 146, 60, 0.18)",
+                                    color: "#fb923c",
+                                    border: "1px solid rgba(251, 146, 60, 0.45)",
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    gap: "4px",
+                                  }}
+                                >
+                                  <AlertTriangle size={12} />
+                                  {langue === "en"
+                                    ? "Audit signal"
+                                    : langue === "wo"
+                                      ? "Màndarga Audit"
+                                      : "Signal Audit"}
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           <td style={{ padding: "14px" }}>

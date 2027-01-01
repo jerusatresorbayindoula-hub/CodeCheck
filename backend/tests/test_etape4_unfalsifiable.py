@@ -122,7 +122,16 @@ def test_real_docker_cheating_repo_gets_zero_and_good_repo_gets_full_score():
 
 @pytest.mark.parametrize(
     "infra_exc",
-    ["SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs", "FileNotFoundError"],
+    [
+        "SandboxError",
+        "SandboxRequiredError",
+        "ExecutionError",
+        "CompileError",
+        "ModuleLoadError",
+        "InvalidTargetPath",
+        "InvalidProbeArgs",
+        "TargetFileNotFoundError",
+    ],
 )
 def test_infra_errors_never_count_as_passed_even_when_expected(tmp_path: Path, infra_exc: str):
     (tmp_path / "stats.py").write_text("def f():\n    return 1\n", encoding="utf-8")

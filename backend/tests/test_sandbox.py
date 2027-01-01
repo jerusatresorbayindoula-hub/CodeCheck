@@ -14,9 +14,13 @@ from app.sandbox.repo_fetcher import RepoFetcher, RepoFetchError
 
 def _mock_docker_with_marker(payload_str: str, *, prefix: str = "", stderr: str = ""):
     def _runner(cmd, *args, **kwargs):
-        shell_cmd = cmd[-1] if isinstance(cmd, (list, tuple)) and cmd else ""
-        match = re.search(r"echo '(___CC_[A-Z]+_[0-9a-f]+___)'", str(shell_cmd))
-        marker = match.group(1) if match else PYTEST_MARKER
+        stdin_val = str(kwargs.get("input") or "").strip()
+        if stdin_val.startswith("___CC_"):
+            marker = stdin_val
+        else:
+            shell_cmd = cmd[-1] if isinstance(cmd, (list, tuple)) and cmd else ""
+            match = re.search(r"echo '(___CC_[A-Z]+_[0-9a-f]+___)'", str(shell_cmd))
+            marker = match.group(1) if match else PYTEST_MARKER
         return MagicMock(stdout=f"{prefix}{marker}\n{payload_str}", stderr=stderr)
 
     return _runner
@@ -278,7 +282,7 @@ def test_base_docker_cmd_keeps_all_hardening_protections(tmp_path):
         assert ("--security-opt", "no-new-privileges") in pairs
         assert ("--user", "1000:1000") in pairs
         assert "--read-only" in cmd
-        assert ("--tmpfs", "/tmp:rw,nosuid,size=64m") in pairs
+        assert ("--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=64m") in pairs
         assert ("--memory", "256m") in pairs
         assert ("--memory-swap", "256m") in pairs
         assert ("--cpus", "1.0") in pairs

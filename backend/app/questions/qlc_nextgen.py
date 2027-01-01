@@ -29,20 +29,10 @@ from pathlib import Path
 from typing import Any
 
 from app.languages.base import LanguageAdapter
+from app.sandbox.case_evaluator import INFRA_EXCEPTIONS
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
-_INFRA_ERRORS = frozenset(
-    {
-        "SandboxError",
-        "SandboxRequiredError",
-        "ModuleLoadError",
-        "InvalidTargetPath",
-        "InvalidProbeArgs",
-        "TimeoutError",
-        "FileNotFoundError",
-        "ExecutionError",
-    }
-)
+_INFRA_ERRORS = INFRA_EXCEPTIONS | frozenset({"TimeoutError"})
 
 _CMP_SWAPS: dict[type[ast.cmpop], tuple[type[ast.cmpop], str, str]] = {
     ast.LtE: (ast.Lt, "<=", "<"),
@@ -360,18 +350,32 @@ def _instrument_loop_counter_source(source_code: str, fn_name: str) -> tuple[str
 
     wrapper_name = f"__cc_count_iters_{fn_name}"
     box_init = ast.parse("_cc_iter_box = [0]").body[0]
+    # A21 : ne jamais avaler les exceptions runtime (un crash au 1er tour ne doit pas compter comme 1 iteration valide)
     wrapper_code = (
         f"def {wrapper_name}(*args, **kwargs):\n"
         f"    _cc_iter_box[0] = 0\n"
-        f"    try:\n"
-        f"        {fn_name}(*args, **kwargs)\n"
-        f"    except Exception:\n"
-        f"        pass\n"
+        f"    {fn_name}(*args, **kwargs)\n"
         f"    return _cc_iter_box[0]\n"
     )
     wrapper_ast = ast.parse(wrapper_code).body[0]
 
-    cloned.body.insert(0, box_init)
+    # A21 : insere `_cc_iter_box = [0]` apres la docstring module et les `from __future__ import ...`
+    insert_at = 0
+    if (
+        cloned.body
+        and isinstance(cloned.body[0], ast.Expr)
+        and isinstance(cloned.body[0].value, ast.Constant)
+        and isinstance(cloned.body[0].value.value, str)
+    ):
+        insert_at = 1
+    while (
+        insert_at < len(cloned.body)
+        and isinstance(cloned.body[insert_at], ast.ImportFrom)
+        and cloned.body[insert_at].module == "__future__"
+    ):
+        insert_at += 1
+
+    cloned.body.insert(insert_at, box_init)
     cloned.body.append(wrapper_ast)
     ast.fix_missing_locations(cloned)
     return ast.unparse(cloned), loop_lineno, wrapper_name

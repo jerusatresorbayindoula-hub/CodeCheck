@@ -38,6 +38,7 @@ def update_llm_mode(
     router_inst = get_shared_router()
     try:
         active_mode = router_inst.set_mode(payload.mode)
+        router_inst.mode_overridden_at_runtime = True
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
