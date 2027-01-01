@@ -97,6 +97,19 @@ def build_oral_sheet(submission: Submission) -> dict:
         for h in exam_state.get("history", [])
         if h.get("free_text") or h.get("free_text_note")
     ]
+    intention = exam_state.get("intention")
+    if isinstance(intention, dict) and str(intention.get("answer") or "").strip():
+        free_text_answers.insert(
+            0,
+            {
+                "function": "Question d'intention",
+                "lineno": 1,
+                "question": intention.get("question", ""),
+                "answer": intention["answer"],
+                "note": "Réponse libre, non notée automatiquement.",
+                "evidence": None,
+            },
+        )
 
     oral_defense = exam_state.get("oral_defense")
     if isinstance(oral_defense, dict):

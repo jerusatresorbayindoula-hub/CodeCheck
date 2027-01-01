@@ -3,7 +3,7 @@
 from fastapi.testclient import TestClient
 
 from app import config
-from app.agents.examiner_agent import ExaminerAgent, load_examiner_state
+from app.agents.examiner_agent import INTENTION_QUESTION, ExaminerAgent, load_examiner_state
 from app.db.database import SessionLocal
 from app.db.models import Assignment, Submission
 from app.languages.mock_python import MockPythonAdapter
@@ -55,6 +55,10 @@ def test_examiner_guardrails_block_unknown_tool_missing_function_missing_proof_a
         tp = db.get(Assignment, sub.assignment_id)
         examiner = ExaminerAgent(adapter=MockPythonAdapter(), llm=MisbehavingLLM())
         state = examiner.advance_until_question_or_done(db, sub, tp)
+        assert state["intention"]["answer"] is None
+        state = examiner.submit_answer(
+            db, sub, tp, given_answer="J'ai séparé les calculs pour mieux traiter les cas limites."
+        )
 
         # Les 4 mauvaises decisions ont ete refusees, puis le fallback a repris proprement !
         results = [entry["resultat"] for entry in state["journal"]]
@@ -78,6 +82,12 @@ def test_examiner_adapts_on_wrong_answer_and_varies_between_students():
             headers=headers_a,
             json={"assignment_id": "tp1", "repo_url": "local://bon", "student_name": "Etudiant A"},
         ).json()["submission_id"]
+        not_started_answer = client.post(
+            f"/api/submissions/{s1}/examiner/answer",
+            headers=headers_a,
+            json={"answer": "Réponse envoyée trop tôt."},
+        )
+        assert not_started_answer.status_code == 409
         s2 = client.post(
             "/api/submissions",
             headers=headers_b,
@@ -87,7 +97,38 @@ def test_examiner_adapts_on_wrong_answer_and_varies_between_students():
         st1 = client.post(f"/api/submissions/{s1}/examiner/start", headers=headers_a).json()
         st2 = client.post(f"/api/submissions/{s2}/examiner/start", headers=headers_b).json()
         assert st1["status"] == "in_progress"
+        assert st1["intention_question"]
+        assert st1["intention_question"] == INTENTION_QUESTION
+        assert st1["pending_question"] is None
+        assert st1["questions_answered"] == 0
+        assert st1["intention_answered"] is False
+        assert st2["intention_question"] == st1["intention_question"]
+
+        blank_intention = client.post(
+            f"/api/submissions/{s1}/examiner/answer",
+            headers=headers_a,
+            json={"answer": "   "},
+        )
+        assert blank_intention.status_code == 400
+
+        intention_answer = "J'ai choisi de traiter les cas limites avant de calculer le résultat."
+        st1 = client.post(
+            f"/api/submissions/{s1}/examiner/answer",
+            headers=headers_a,
+            json={"answer": intention_answer},
+        ).json()
+        assert st1["intention_question"] is None
+        assert st1["intention_answered"] is True
+        assert st1["questions_answered"] == 0
+        assert st1["history"] == []
         assert st1["pending_question"] is not None
+        assert st1["pending_question"]["served_at"] is not None
+
+        st2 = client.post(
+            f"/api/submissions/{s2}/examiner/answer",
+            headers=headers_b,
+            json={"answer": "J'ai découpé le problème en étapes pour rendre le code lisible."},
+        ).json()
         assert st2["pending_question"] is not None
 
         first_fn_s1 = st1["pending_question"]["function"]
@@ -133,7 +174,9 @@ def test_examiner_adapts_on_wrong_answer_and_varies_between_students():
         assert prof_rep["oral_sheet"]["duration_minutes"] == 2
         assert len(prof_rep["oral_sheet"]["points"]) >= 1
         assert len(prof_rep["oral_sheet"]["free_text_answers"]) >= 1
-        assert "toujours 0" in prof_rep["oral_sheet"]["free_text_answers"][0]["note"]
+        free_text_answers = prof_rep["oral_sheet"]["free_text_answers"]
+        assert any(item["answer"] == intention_answer for item in free_text_answers)
+        assert any("toujours 0" in item["note"] for item in free_text_answers)
 
         # Vue classe enseignant (401 sans JWT, 200 avec JWT + cas les plus rates)
         assert client.get("/api/analytics/class").status_code == 401

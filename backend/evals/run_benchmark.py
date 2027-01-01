@@ -85,6 +85,31 @@ def _get_teacher_headers(client: TestClient) -> dict[str, str]:
     return {"Authorization": f"Bearer {res.json()['access_token']}"}
 
 
+def _answer_examiner_intention(
+    client: TestClient,
+    submission_id: str,
+    student_headers: dict[str, str],
+) -> None:
+    started = client.post(
+        f"/api/submissions/{submission_id}/examiner/start",
+        headers=student_headers,
+    )
+    if started.status_code != 200:
+        raise AssertionError(f"Examinateur start: HTTP {started.status_code}: {started.text}")
+    if not started.json().get("intention_question"):
+        raise AssertionError("La question d'intention n'a pas été présentée.")
+
+    answered = client.post(
+        f"/api/submissions/{submission_id}/examiner/answer",
+        headers=student_headers,
+        json={"answer": "Je commencerais par repérer les cas limites puis vérifier le comportement attendu."},
+    )
+    if answered.status_code != 200:
+        raise AssertionError(f"Réponse d'intention: HTTP {answered.status_code}: {answered.text}")
+    if not answered.json().get("intention_answered"):
+        raise AssertionError("La réponse d'intention n'a pas été enregistrée.")
+
+
 def _run_scenario(client: TestClient, teacher_headers: dict[str, str], sc: dict) -> dict:
     t0 = time.perf_counter()
     kind = sc["kind"]
@@ -102,15 +127,20 @@ def _run_scenario(client: TestClient, teacher_headers: dict[str, str], sc: dict)
                 json={"assignment_id": "tp1", "student_name": sc["student_name"], "repo_url": sc["repo_url"]},
             )
             sub_id = r.json()["submission_id"]
+            _answer_examiner_intention(client, sub_id, h)
             qs = client.get(f"/api/submissions/{sub_id}/questions", headers=h).json()
             # Repond correctement via rapport prof (simule bon etudiant)
             rep_prof = client.get(f"/api/submissions/{sub_id}/report", headers=teacher_headers).json()
             expected_by_id = {d["question_id"]: d["expected"] for d in rep_prof["details"]}
-            client.post(
+            answers_response = client.post(
                 f"/api/submissions/{sub_id}/answers",
                 headers=h,
                 json={"answers": [{"question_id": q["question_id"], "answer": expected_by_id[q["question_id"]]} for q in qs]},
             )
+            if answers_response.status_code != 200:
+                raise AssertionError(
+                    f"Soumission QCM: HTTP {answers_response.status_code}: {answers_response.text}"
+                )
             ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=h).json()
             good_defi = (
                 ch["starter_code"]
@@ -145,12 +175,19 @@ def _run_scenario(client: TestClient, teacher_headers: dict[str, str], sc: dict)
                 headers=h,
                 json={"assignment_id": "tp1", "student_name": "Bench Tutor PostTP", "repo_url": "local://bon"},
             ).json()["submission_id"]
+            _answer_examiner_intention(client, sub_id, h)
             qs = client.get(f"/api/submissions/{sub_id}/questions", headers=h).json()
-            client.post(
+            rep_prof = client.get(f"/api/submissions/{sub_id}/report", headers=teacher_headers).json()
+            expected_by_id = {d["question_id"]: d["expected"] for d in rep_prof["details"]}
+            answers_response = client.post(
                 f"/api/submissions/{sub_id}/answers",
                 headers=h,
-                json={"answers": [{"question_id": q["question_id"], "answer": q["choices"][0]} for q in qs]},
+                json={"answers": [{"question_id": q["question_id"], "answer": expected_by_id[q["question_id"]]} for q in qs]},
             )
+            if answers_response.status_code != 200:
+                raise AssertionError(
+                    f"Soumission QCM: HTTP {answers_response.status_code}: {answers_response.text}"
+                )
             ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=h).json()
             passing_defi = (
                 ch["starter_code"]

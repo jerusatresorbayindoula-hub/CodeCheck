@@ -2,9 +2,11 @@
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
-import { Check, Cpu, ListChecks, Loader2, Mic, X } from "lucide-react";
+import { Check, Clock, Cpu, ListChecks, Loader2, Mic, X } from "lucide-react";
 import OralDefensePanel from "../components/OralDefensePanel";
 import {
+  getAssignment,
+  getExaminerState,
   getLastSubmissionId,
   getQuestions,
   getSubmission,
@@ -14,6 +16,7 @@ import {
   submitExaminerAnswer,
 } from "../api/client";
 import type {
+  AssignmentOut,
   AnswersSubmittedResponse,
   ExaminerStateResponse,
   QuestionPublic,
@@ -29,6 +32,13 @@ const traductions = {
     introduction:
       "L'Agent Examinateur choisit des cas réels sur votre code, les exécute dans la sandbox et adapte chaque question suivante selon vos réponses.",
     entretien: "Entretien adaptatif (Examinateur)",
+    questionIntention: "Question d’intention",
+    intentionInfo:
+      "Votre réponse est obligatoire et ne reçoit aucune note automatique.",
+    enonceExercice: "Énoncé de l'exercice",
+    lireEnonceAvant: "Lisez l'énoncé avant de répondre à la question d'intention.",
+    continuerApresEnonce: "J'ai lu l'énoncé — continuer",
+    enonceIndisponible: "L'énoncé de cet exercice n'est pas disponible.",
     qcm: "QCM classique (secours)",
     aucuneSoumission: "Aucune soumission active",
     aucuneSoumissionTexte:
@@ -79,6 +89,8 @@ const traductions = {
       "Impossible de charger les questions pour cette soumission.",
     erreurExaminateur:
       "Impossible d'envoyer votre réponse à l'examinateur.",
+    erreurDemarrageExaminateur:
+      "Impossible de démarrer la question obligatoire. Veuillez réessayer.",
     erreurReponse:
       "Veuillez sélectionner ou saisir votre réponse avant de valider.",
     erreurChoix:
@@ -86,6 +98,9 @@ const traductions = {
     erreurEnregistrement:
       "Erreur lors de l'enregistrement de vos réponses.",
     erreurInconnue: "Une erreur inattendue est survenue.",
+    tempsRestant: "Temps restant",
+    tempsDepasse:
+      "Temps dépassé — vous pouvez toujours valider votre réponse.",
   },
   en: {
     etiquette: "CODECHECK · UNDERSTANDING",
@@ -93,6 +108,13 @@ const traductions = {
     introduction:
       "The Examiner Agent selects real cases from your code, runs them in the sandbox, and adapts each next question to your answers.",
     entretien: "Adaptive interview (Examiner)",
+    questionIntention: "Reasoning question",
+    intentionInfo:
+      "Your answer is required and will not receive an automatic grade.",
+    enonceExercice: "Assignment instructions",
+    lireEnonceAvant: "Read the instructions before answering the reasoning question.",
+    continuerApresEnonce: "I have read the instructions — continue",
+    enonceIndisponible: "The instructions for this assignment are unavailable.",
     qcm: "Classic multiple-choice quiz (fallback)",
     aucuneSoumission: "No active submission",
     aucuneSoumissionTexte:
@@ -142,11 +164,15 @@ const traductions = {
       "Unable to load the questions for this submission.",
     erreurExaminateur:
       "Unable to send your answer to the examiner.",
+    erreurDemarrageExaminateur:
+      "Unable to start the required reasoning question. Please try again.",
     erreurReponse:
       "Please select or enter your answer before submitting.",
     erreurChoix: "Please select an answer before continuing.",
     erreurEnregistrement: "Error while saving your answers.",
     erreurInconnue: "An unexpected error occurred.",
+    tempsRestant: "Time remaining",
+    tempsDepasse: "Time is up — you can still submit your answer.",
   },
   wo: {
     etiquette: "CODECHECK · XAM-XAM",
@@ -154,6 +180,13 @@ const traductions = {
     introduction:
       "Agent Examinateur bi dafay tann ay misaal ci sa code, doxal leen ci sandbox, te soppi laaj yi ci sa tontu yi.",
     entretien: "Waxtaan bu soppeeku (Examinateur)",
+    questionIntention: "Laaj ci sa xalaat",
+    intentionInfo:
+      "War nga tontu; duñu la natt ci boppam.",
+    enonceExercice: "Ndigal yi ci devoir bi",
+    lireEnonceAvant: "Jàngal ndigal yi bala ngay tontu laaj bi.",
+    continuerApresEnonce: "Jàng naa ndigal yi — demal kanam",
+    enonceIndisponible: "Ndigal yi ci devoir bii amuñu.",
     qcm: "Laaj yu tann tontu (secoors)",
     aucuneSoumission: "Amul liggéey bu ñu tàmbali",
     aucuneSoumissionTexte:
@@ -201,10 +234,15 @@ const traductions = {
     ligne: "rënk",
     erreurChargement: "Mënuñu yeb laaj yi.",
     erreurExaminateur: "Mënuñu yónnee sa tontu ci examinateur bi.",
+    erreurDemarrageExaminateur:
+      "Mënuñu tàmbali laaj bi. Jéemaatal.",
     erreurReponse: "Tànnal walla bindal sa tontu bala ngay wóotal.",
     erreurChoix: "Tànnal tontu bala ngay jàll.",
     erreurEnregistrement: "Njumte ci denc tontu yi.",
     erreurInconnue: "Am na njumte bu kenn xamul.",
+    tempsRestant: "Waxtu wi des",
+    tempsDepasse:
+      "Waxtu wi jeex na — mën nga wóotal sa tontu ba tey.",
   },
 } as const;
 
@@ -309,6 +347,13 @@ function renderCodeBlock(
   );
 }
 
+function formatTimer(totalSeconds: number): string {
+  const safe = Math.max(0, totalSeconds);
+  const minutes = Math.floor(safe / 60);
+  const seconds = safe % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
 function QuestionsPage() {
   const { i18n } = useTranslation();
   const { submissionId: paramId } = useParams();
@@ -325,9 +370,12 @@ function QuestionsPage() {
 
   const [examinerState, setExaminerState] =
     useState<ExaminerStateResponse | null>(null);
+  const [assignment, setAssignment] = useState<AssignmentOut | null>(null);
+  const [assignmentRead, setAssignmentRead] = useState(false);
   const [examAnswer, setExamAnswer] = useState("");
   const [examNote, setExamNote] = useState("");
   const [examSending, setExamSending] = useState(false);
+  const [examRemainingSeconds, setExamRemainingSeconds] = useState<number | null>(null);
 
   const [questions, setQuestions] = useState<QuestionPublic[]>([]);
   const [indexQuestion, setIndexQuestion] = useState(0);
@@ -353,29 +401,45 @@ function QuestionsPage() {
     // B32 : reinitialise tout l'etat local sur changement de soumission
     setVerrouille(false);
     setExaminerState(null);
+    setAssignment(null);
+    setAssignmentRead(false);
     setQuestions([]);
     setIndexQuestion(0);
     setReponses({});
     setResultat(null);
     setExamAnswer("");
     setExamNote("");
+    setExamRemainingSeconds(null);
 
     Promise.all([
       getSubmission(submissionId),
       getQuestions(submissionId),
       startExaminer(submissionId).catch(() => null),
     ])
-      .then(([subState, classicQs, exam]) => {
+      .then(async ([subState, classicQs, exam]) => {
+        const assignmentDetails = await getAssignment(subState.assignment_id);
         if (cancelled) return;
 
+        setAssignment(assignmentDetails);
+        setAssignmentRead(
+          Boolean(
+            subState.answers_locked ||
+              exam?.status === "concluded" ||
+              exam?.intention_answered ||
+              (exam?.questions_answered ?? 0) > 0
+          )
+        );
         setQuestions(classicQs);
         setIndexQuestion(0);
 
         if (exam) {
           setExaminerState(exam);
           setMode("examiner");
-        } else {
+        } else if (subState.answers_locked) {
           setMode("classic");
+        } else {
+          setMode("examiner");
+          setErreur("EXAMINER_START_ERROR");
         }
 
         if (subState.answers_locked || exam?.status === "concluded") {
@@ -402,10 +466,76 @@ function QuestionsPage() {
 
   const questionActuelle = questions[indexQuestion];
   const pendingExamQ = examinerState?.pending_question || null;
+  const examinerStarted = (examinerState?.questions_answered ?? 0) > 0;
+  const canChooseEvaluation =
+    examinerState?.intention_answered === true || examinerStarted;
+  const assignmentStatement =
+    assignment?.instructions?.trim() || assignment?.description?.trim() || "";
+
+  useEffect(() => {
+    if (mode !== "examiner" || !pendingExamQ) {
+      setExamRemainingSeconds(null);
+      return;
+    }
+    setExamRemainingSeconds(
+      typeof pendingExamQ.remaining_seconds === "number"
+        ? pendingExamQ.remaining_seconds
+        : (pendingExamQ.time_limit_seconds ?? 90)
+    );
+  }, [
+    mode,
+    pendingExamQ?.id,
+    pendingExamQ?.remaining_seconds,
+    pendingExamQ?.time_limit_seconds,
+  ]);
+
+  useEffect(() => {
+    if (
+      mode !== "examiner" ||
+      !pendingExamQ ||
+      examRemainingSeconds === null ||
+      examRemainingSeconds <= 0
+    ) {
+      return;
+    }
+    const interval = window.setInterval(() => {
+      setExamRemainingSeconds((prev) =>
+        prev === null || prev <= 1 ? 0 : prev - 1
+      );
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [
+    mode,
+    pendingExamQ?.id,
+    examRemainingSeconds !== null && examRemainingSeconds > 0,
+  ]);
+
+  useEffect(() => {
+    if (mode !== "examiner" || !submissionId || !pendingExamQ) return;
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      getExaminerState(submissionId)
+        .then((fresh) => {
+          const freshQ = fresh.pending_question;
+          if (freshQ && freshQ.id === pendingExamQ.id) {
+            setExamRemainingSeconds(
+              typeof freshQ.remaining_seconds === "number"
+                ? freshQ.remaining_seconds
+                : (freshQ.time_limit_seconds ?? 90)
+            );
+          }
+        })
+        .catch(() => {});
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () =>
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [mode, submissionId, pendingExamQ?.id]);
 
   function afficherErreur(message: string): string {
     const erreursTraduites: Record<string, CleTraduction> = {
       LOAD_QUESTIONS_ERROR: "erreurChargement",
+      EXAMINER_START_ERROR: "erreurDemarrageExaminateur",
       EXAMINER_SUBMIT_ERROR: "erreurExaminateur",
       ANSWER_REQUIRED: "erreurReponse",
       CHOICE_REQUIRED: "erreurChoix",
@@ -418,7 +548,10 @@ function QuestionsPage() {
   }
 
   async function handleExaminerSubmit() {
-    if (!examinerState?.pending_question || !examAnswer.trim()) {
+    if (
+      (!examinerState?.pending_question && !examinerState?.intention_question) ||
+      !examAnswer.trim()
+    ) {
       setErreur("ANSWER_REQUIRED");
       return;
     }
@@ -513,7 +646,8 @@ function QuestionsPage() {
 
         <p className="questions-introduction">{t("introduction")}</p>
 
-        {!verrouille &&
+        {canChooseEvaluation &&
+          !verrouille &&
           examinerState &&
           examinerState.status !== "concluded" && (
             <div
@@ -592,14 +726,14 @@ function QuestionsPage() {
 
               <button
                 type="button"
-                disabled={(examinerState?.questions_answered ?? 0) > 0}
+                disabled={examinerStarted}
                 title={
-                  (examinerState?.questions_answered ?? 0) > 0
+                  examinerStarted
                     ? "L'entretien Examinateur est déjà engagé : terminez-le directement."
                     : undefined
                 }
                 onClick={() => {
-                  if ((examinerState?.questions_answered ?? 0) > 0) return;
+                  if (examinerStarted) return;
                   setMode("classic");
                   setErreur("");
                 }}
@@ -620,12 +754,8 @@ function QuestionsPage() {
                       : "var(--texte)",
                   fontSize: "13px",
                   fontWeight: 600,
-                  cursor:
-                    (examinerState?.questions_answered ?? 0) > 0
-                      ? "not-allowed"
-                      : "pointer",
-                  opacity:
-                    (examinerState?.questions_answered ?? 0) > 0 ? 0.5 : 1,
+                  cursor: examinerStarted ? "not-allowed" : "pointer",
+                  opacity: examinerStarted ? 0.5 : 1,
                   display: "inline-flex",
                   alignItems: "center",
                   gap: "6px",
@@ -654,7 +784,7 @@ function QuestionsPage() {
             <h2>{t("preparation")}</h2>
             <p className="questions-aide">{t("preparationTexte")}</p>
           </section>
-        ) : erreur && !pendingExamQ && questions.length === 0 ? (
+        ) : erreur && !examinerState ? (
           <section className="questions-carte">
             <h2>{t("indisponibles")}</h2>
             <p className="questions-aide" style={{ color: "#f87171" }}>
@@ -752,6 +882,80 @@ function QuestionsPage() {
                 {t("defi")}
               </Link>
             </section>
+          ) : examinerState.intention_question && !assignmentRead ? (
+            <section className="questions-carte">
+              <span className="questions-numero">{t("enonceExercice")}</span>
+              <h2>{assignment?.title}</h2>
+              {assignment?.description?.trim() &&
+                assignment.description.trim() !== assignment.instructions?.trim() && (
+                  <p>{assignment.description}</p>
+                )}
+              <div style={{ whiteSpace: "pre-wrap", marginBottom: "18px" }}>
+                {assignmentStatement || t("enonceIndisponible")}
+              </div>
+              <p>{t("lireEnonceAvant")}</p>
+              <button
+                type="button"
+                className="questions-bouton-principal"
+                disabled={!assignmentStatement}
+                onClick={() => setAssignmentRead(true)}
+              >
+                {t("continuerApresEnonce")}
+              </button>
+            </section>
+          ) : examinerState.intention_question ? (
+            <section className="questions-carte">
+              <span className="questions-numero">{t("questionIntention")}</span>
+              <p>{t("intentionInfo")}</p>
+              <h2>{examinerState.intention_question}</h2>
+              <textarea
+                rows={5}
+                required
+                maxLength={1000}
+                aria-label={t("questionIntention")}
+                placeholder={t("explication")}
+                value={examAnswer}
+                onChange={(e) => setExamAnswer(e.target.value)}
+                style={{
+                  width: "100%",
+                  padding: "12px",
+                  borderRadius: "10px",
+                  border: "1px solid var(--bordure)",
+                  background: "var(--fond-secondaire)",
+                  color: "var(--texte)",
+                  marginBottom: "14px",
+                  fontFamily: "inherit",
+                }}
+              />
+
+              {erreur && (
+                <p style={{ color: "#f87171", fontSize: "14px" }}>
+                  {afficherErreur(erreur)}
+                </p>
+              )}
+
+              <div className="questions-actions">
+                <button
+                  type="button"
+                  className="questions-bouton-principal"
+                  onClick={handleExaminerSubmit}
+                  disabled={examSending || !examAnswer.trim()}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "8px",
+                  }}
+                >
+                  {examSending ? (
+                    <>
+                      <Loader2 size={15} /> {t("analyseExaminateur")}
+                    </>
+                  ) : (
+                    t("validerContinuer")
+                  )}
+                </button>
+              </div>
+            </section>
           ) : pendingExamQ ? (
             <>
               <div className="questions-progression">
@@ -792,18 +996,96 @@ function QuestionsPage() {
               </div>
 
               <section className="questions-carte">
-                <span className="questions-numero">
-                  Examinateur · {pendingExamQ.file} →{" "}
-                  {pendingExamQ.function}() ({t("ligne")}{" "}
-                  {pendingExamQ.lineno})
-                </span>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "12px",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span
+                    className="questions-numero"
+                    onCopy={(e) => e.preventDefault()}
+                    onCut={(e) => e.preventDefault()}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onDragStart={(e) => e.preventDefault()}
+                    style={{
+                      userSelect: "none",
+                      WebkitUserSelect: "none",
+                    }}
+                  >
+                    Examinateur · {pendingExamQ.file} →{" "}
+                    {pendingExamQ.function}() ({t("ligne")}{" "}
+                    {pendingExamQ.lineno})
+                  </span>
+
+                  {examRemainingSeconds !== null && (
+                    <span
+                      role="timer"
+                      aria-live="off"
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "6px",
+                        padding: "6px 12px",
+                        borderRadius: "999px",
+                        fontSize: "13px",
+                        fontWeight: 700,
+                        fontVariantNumeric: "tabular-nums",
+                        border:
+                          examRemainingSeconds <= 0
+                            ? "1px solid rgba(248, 113, 113, 0.5)"
+                            : examRemainingSeconds <= 15
+                              ? "1px solid rgba(251, 146, 60, 0.5)"
+                              : "1px solid var(--bordure)",
+                        background:
+                          examRemainingSeconds <= 0
+                            ? "rgba(239, 68, 68, 0.14)"
+                            : examRemainingSeconds <= 15
+                              ? "rgba(251, 146, 60, 0.14)"
+                              : "var(--fond-secondaire)",
+                        color:
+                          examRemainingSeconds <= 0
+                            ? "#f87171"
+                            : examRemainingSeconds <= 15
+                              ? "#fb923c"
+                              : "var(--texte)",
+                      }}
+                    >
+                      <Clock size={14} />
+                      {t("tempsRestant")} : {formatTimer(examRemainingSeconds)}
+                    </span>
+                  )}
+                </div>
+
+                {examRemainingSeconds === 0 && (
+                  <p
+                    style={{
+                      marginTop: "10px",
+                      marginBottom: 0,
+                      fontSize: "13px",
+                      color: "#fb923c",
+                      fontWeight: 500,
+                    }}
+                  >
+                    {t("tempsDepasse")}
+                  </p>
+                )}
 
                 {pendingExamQ.reason && (
                   <p
+                    onCopy={(e) => e.preventDefault()}
+                    onCut={(e) => e.preventDefault()}
+                    onContextMenu={(e) => e.preventDefault()}
+                    onDragStart={(e) => e.preventDefault()}
                     style={{
                       marginTop: "10px",
                       fontSize: "13px",
                       color: "var(--bleu-clair)",
+                      userSelect: "none",
+                      WebkitUserSelect: "none",
                     }}
                   >
                     <strong>{t("adaptation")}</strong> {pendingExamQ.reason}
@@ -1040,7 +1322,17 @@ function QuestionsPage() {
             </div>
 
             <section className="questions-carte">
-              <span className="questions-numero">
+              <span
+                className="questions-numero"
+                onCopy={(e) => e.preventDefault()}
+                onCut={(e) => e.preventDefault()}
+                onContextMenu={(e) => e.preventDefault()}
+                onDragStart={(e) => e.preventDefault()}
+                style={{
+                  userSelect: "none",
+                  WebkitUserSelect: "none",
+                }}
+              >
                 {t("question")} {indexQuestion + 1} ·{" "}
                 {questionActuelle.target.file} →{" "}
                 {questionActuelle.target.function}() ({t("ligne")}{" "}

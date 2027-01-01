@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+
 from fastapi.testclient import TestClient
 
 from app import config
+from app.agents.examiner_agent import load_examiner_state, save_examiner_state
+from app.api import oral_bughunt_routes
+from app.db.database import SessionLocal
+from app.db.models import Submission
 from app.agents.bug_hunt_agent import BugHuntAgent
 from app.languages.mock_python import MockPythonAdapter
 from app.main import app
@@ -37,6 +45,56 @@ def _create_ready_submission(client: TestClient, headers: dict[str, str]) -> str
     return sub_id
 
 
+def _login_teacher(client: TestClient) -> dict[str, str]:
+    res = client.post(
+        "/api/auth/login",
+        json={"email": "prof@isi.sn", "password": config.DEMO_TEACHER_PASSWORD},
+    )
+    assert res.status_code == 200
+    return {"Authorization": f"Bearer {res.json()['access_token']}"}
+
+
+def test_examiner_history_hides_expected_from_student_but_shows_it_to_owner():
+    with TestClient(app) as client:
+        student_headers = make_student_headers("Examiner Expected Privacy")
+        teacher_headers = _login_teacher(client)
+        sub_id = _create_ready_submission(client, student_headers)
+
+        with SessionLocal() as db:
+            sub = db.get(Submission, sub_id)
+            assert sub is not None
+            sub.examiner_state_json = json.dumps(
+                {
+                    "status": "in_progress",
+                    "step_count": 1,
+                    "journal": [],
+                    "history": [
+                        {
+                            "id": "question-1",
+                            "function": "moyenne",
+                            "file": "stats.py",
+                            "question": "Quelle valeur retourne la fonction ?",
+                            "given": "10",
+                            "expected": "15",
+                        }
+                    ],
+                }
+            )
+            db.commit()
+
+        student_state = client.get(
+            f"/api/submissions/{sub_id}/examiner", headers=student_headers
+        )
+        teacher_state = client.get(
+            f"/api/submissions/{sub_id}/examiner", headers=teacher_headers
+        )
+
+        assert student_state.status_code == 200, student_state.text
+        assert student_state.json()["history"][0]["expected"] == ""
+        assert teacher_state.status_code == 200, teacher_state.text
+        assert teacher_state.json()["history"][0]["expected"] == "15"
+
+
 def test_bughunt_agent_injects_verified_ast_bug_and_evaluates_repair():
     agent = BugHuntAgent(MockPythonAdapter())
     hunt, trace = agent.generate_bug_hunt(
@@ -66,6 +124,52 @@ def test_bughunt_agent_injects_verified_ast_bug_and_evaluates_repair():
     assert good_eval["fixed"] is True
     assert good_eval["tests_passed"] == good_eval["tests_total"] > 0
     assert "bugge/stats.py" in good_eval["diff"]
+
+
+def test_concurrent_bughunt_submissions_cannot_exceed_attempt_limit(monkeypatch):
+    from app.config import MAX_CHALLENGE_ATTEMPTS
+
+    with TestClient(app) as client:
+        headers = make_student_headers("BugHunt Concurrent Attempts")
+        sub_id = _create_ready_submission(client, headers)
+        started = client.post(f"/api/submissions/{sub_id}/bug-hunt/start", headers=headers)
+        assert started.status_code == 200, started.text
+        buggy_code = started.json()["buggy_code"]
+
+        with SessionLocal() as db:
+            sub = db.get(Submission, sub_id)
+            assert sub is not None
+            sub.challenge_attempts = MAX_CHALLENGE_ATTEMPTS - 1
+            state = load_examiner_state(sub)
+            state["bug_hunt"]["attempts_used"] = MAX_CHALLENGE_ATTEMPTS - 1
+            save_examiner_state(sub, state)
+            db.commit()
+
+        # Simule deux workers : ils ne partagent pas le verrou local au processus.
+        monkeypatch.setattr(
+            oral_bughunt_routes,
+            "_get_submission_lock",
+            lambda _submission_id: nullcontext(),
+        )
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            futures = [
+                workers.submit(
+                    client.post,
+                    f"/api/submissions/{sub_id}/bug-hunt/submit",
+                    headers=headers,
+                    json={"code": buggy_code},
+                )
+                for _ in range(2)
+            ]
+            responses = [future.result() for future in futures]
+
+        assert sorted(response.status_code for response in responses) == [200, 409]
+        accepted = next(response for response in responses if response.status_code == 200)
+        assert accepted.json()["attempts_used"] == MAX_CHALLENGE_ATTEMPTS
+        with SessionLocal() as db:
+            sub = db.get(Submission, sub_id)
+            assert sub is not None
+            assert sub.challenge_attempts == MAX_CHALLENGE_ATTEMPTS
 
 
 def test_bughunt_api_end_to_end():

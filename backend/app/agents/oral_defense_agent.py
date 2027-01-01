@@ -21,7 +21,12 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.agents.base import AgentStepTrace, record_agent_trace
-from app.agents.examiner_agent import load_examiner_state, save_examiner_state
+from app.agents.examiner_agent import (
+    load_examiner_state,
+    lock_submission_state,
+    refresh_locked_submission_state,
+    save_examiner_state_section,
+)
 from app.agents.question_agent import analyze_repo_python_files
 from app.db.models import Submission
 from app.llm.base import LLMClient
@@ -224,7 +229,23 @@ class OralDefenseAgent:
         language: str = "fr",
         programming_language: str | None = None,
     ) -> dict:
-        state = load_examiner_state(submission)
+        with lock_submission_state(submission.id):
+            return self._start_or_resume_locked(
+                db,
+                submission,
+                language=language,
+                programming_language=programming_language,
+            )
+
+    def _start_or_resume_locked(
+        self,
+        db: Session,
+        submission: Submission,
+        *,
+        language: str,
+        programming_language: str | None,
+    ) -> dict:
+        state = refresh_locked_submission_state(db, submission)
         oral = state.get("oral_defense")
         if isinstance(oral, dict) and oral.get("questions"):
             return self._public_view(submission.id, oral)
@@ -253,7 +274,7 @@ class OralDefenseAgent:
             "summary_fr": "",
         }
         state["oral_defense"] = oral
-        save_examiner_state(submission, state)
+        save_examiner_state_section(db, submission, oral_defense=oral)
         record_agent_trace(
             submission,
             AgentStepTrace(
@@ -278,12 +299,30 @@ class OralDefenseAgent:
         input_mode: str = "voice",
         duration_seconds: int = 0,
     ) -> dict:
+        with lock_submission_state(submission.id):
+            return self._submit_answer_locked(
+                db,
+                submission,
+                transcript=transcript,
+                input_mode=input_mode,
+                duration_seconds=duration_seconds,
+            )
+
+    def _submit_answer_locked(
+        self,
+        db: Session,
+        submission: Submission,
+        *,
+        transcript: str,
+        input_mode: str,
+        duration_seconds: int,
+    ) -> dict:
         t0 = time.perf_counter()
-        state = load_examiner_state(submission)
+        state = refresh_locked_submission_state(db, submission)
         oral = state.get("oral_defense")
         if not isinstance(oral, dict) or not oral.get("questions"):
             oral = self.start_or_resume(db, submission)
-            state = load_examiner_state(submission)
+            state = refresh_locked_submission_state(db, submission)
             oral = state["oral_defense"]
 
         if oral.get("status") == "completed":
@@ -298,7 +337,7 @@ class OralDefenseAgent:
         if idx < 0 or idx >= len(questions):
             oral["status"] = "completed"
             state["oral_defense"] = oral
-            save_examiner_state(submission, state)
+            save_examiner_state_section(db, submission, oral_defense=oral)
             db.commit()
             return self._public_view(submission.id, oral)
         q = questions[idx]
@@ -324,7 +363,7 @@ class OralDefenseAgent:
             )
             oral["awaiting_followup"] = True
             state["oral_defense"] = oral
-            save_examiner_state(submission, state)
+            save_examiner_state_section(db, submission, oral_defense=oral)
             db.commit()
             return self._public_view(submission.id, oral, last_feedback=followup_text, needs_followup=True)
 
@@ -372,7 +411,7 @@ class OralDefenseAgent:
             )
 
         state["oral_defense"] = oral
-        save_examiner_state(submission, state)
+        save_examiner_state_section(db, submission, oral_defense=oral)
         db.commit()
         return self._public_view(
             submission.id,

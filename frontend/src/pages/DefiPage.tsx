@@ -1,11 +1,12 @@
 
 import { useEffect, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { Bug, Clock } from "lucide-react";
+import { Bug, Clock, Code2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import {
   getChallenge,
   getLastSubmissionId,
+  getSubmission,
   getStoredToken,
   sendExamTelemetryEvents,
   setLastSubmissionId,
@@ -15,6 +16,7 @@ import {
   type BugHuntStartResponse,
   type BugHuntSubmitResponse,
 } from "../api/client";
+import { useAuth } from "../context/AuthContext";
 import type { ChallengeResponse, ChallengeResult } from "../types/api";
 import "./DefiPage.css";
 
@@ -59,6 +61,14 @@ const traductions = {
     erreurCode: "Veuillez écrire du code avant de vérifier.",
     erreurTests: "Erreur lors de l'exécution des tests du défi.",
     editeur: "Éditeur de code Python",
+    choixMode: "Choix du mode de défi",
+    choixModeIntro: "Choisissez votre épreuve pratique avant de lancer le chronomètre.",
+    classiqueExplication: "Adaptez votre code selon la consigne et les tests cachés.",
+    bugHuntExplication: "Diagnostiquez et réparez le bug injecté dans votre propre code.",
+    lancerClassique: "Lancer le défi classique →",
+    lancerBugHunt: "Lancer le mode Bug Hunt →",
+    essais: "Essais",
+    essaisEpuises: "Essais épuisés",
   },
   en: {
     etiquette: "CODECHECK · CODE MODIFICATION CHALLENGE",
@@ -98,6 +108,14 @@ const traductions = {
     erreurCode: "Please write some code before checking it.",
     erreurTests: "An error occurred while running the challenge tests.",
     editeur: "Python code editor",
+    choixMode: "Choose a challenge mode",
+    choixModeIntro: "Choose your practical challenge before starting the timer.",
+    classiqueExplication: "Adapt your code to the prompt and hidden tests.",
+    bugHuntExplication: "Diagnose and repair the bug injected into your own code.",
+    lancerClassique: "Start the classic challenge →",
+    lancerBugHunt: "Start Bug Hunt →",
+    essais: "Attempts",
+    essaisEpuises: "No attempts left",
   },
   wo: {
     etiquette: "CODECHECK · JËFE JU SOPPI KOD BI",
@@ -137,6 +155,14 @@ const traductions = {
     erreurCode: "Bindal kod bala ngay seet ko.",
     erreurTests: "Njuumte am na bi test yi di dox.",
     editeur: "Béréb bu ñuy bind kod Python",
+    choixMode: "Tànn xeetu défi bi",
+    choixModeIntro: "Tànnal sa défi bala waxtu wi di tàmbali.",
+    classiqueExplication: "Soppi sa kod ni li ñu la sant, seetal ko ak test yi nëbbu.",
+    bugHuntExplication: "Seetal te jubale bug bi ñu dugal ci sa kod.",
+    lancerClassique: "Tàmbali défi bu jëf →",
+    lancerBugHunt: "Tàmbali Bug Hunt →",
+    essais: "Jéem",
+    essaisEpuises: "Jéem yi jeex nañu",
   },
 } as const;
 
@@ -148,9 +174,21 @@ function formatTimer(totalSeconds: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
+function isDesktopProctoringInjected(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(
+      (window as unknown as { __ccDesktopProctoringInjected?: boolean })
+        .__ccDesktopProctoringInjected
+    )
+  );
+}
+
 function DefiPage() {
   const { i18n } = useTranslation();
   const { submissionId: paramId } = useParams();
+  const { user, loading: authLoading } = useAuth();
+  const isTeacher = user?.role === "teacher";
 
   const langueBrute = i18n.resolvedLanguage?.split("-")[0];
   const langue: Langue =
@@ -161,9 +199,13 @@ function DefiPage() {
 
   const [challenge, setChallenge] = useState<ChallengeResponse | null>(null);
   const [defiMode, setDefiMode] = useState<"classic" | "bughunt">("classic");
+  const [modeChoiceRequired, setModeChoiceRequired] = useState(false);
+  const [classicLoading, setClassicLoading] = useState(false);
   const [bugHunt, setBugHunt] = useState<BugHuntStartResponse | null>(null);
   const [bugHuntResult, setBugHuntResult] = useState<BugHuntSubmitResponse | null>(null);
   const [bugHuntLoading, setBugHuntLoading] = useState(false);
+  const [attemptsUsed, setAttemptsUsed] = useState(0);
+  const [maxAttempts, setMaxAttempts] = useState(3);
   const [code, setCode] = useState("");
   const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
   const [chargement, setChargement] = useState(Boolean(submissionId));
@@ -176,6 +218,7 @@ function DefiPage() {
       setChargement(false);
       return;
     }
+    if (authLoading) return;
 
     let cancelled = false;
     setLastSubmissionId(submissionId);
@@ -184,34 +227,79 @@ function DefiPage() {
     // B32 : reinitialise l'etat complet du defi sur changement de soumission
     setChallenge(null);
     setDefiMode("classic");
+    setModeChoiceRequired(false);
+    setAttemptsUsed(0);
+    setMaxAttempts(3);
     setBugHunt(null);
     setBugHuntResult(null);
     setResultat(null);
     setCode("");
     setRemainingSeconds(null);
 
-    getChallenge(submissionId)
-      .then((data) => {
+    const loadClassic = async () => {
+      const data = await getChallenge(submissionId);
+      if (cancelled) return;
+      setChallenge(data);
+      setAttemptsUsed(data.attempts_used ?? 0);
+      setMaxAttempts(data.max_attempts ?? 3);
+      setCode(data.starter_code || "");
+      setRemainingSeconds(
+        typeof data.remaining_seconds === "number"
+          ? data.remaining_seconds
+          : data.time_limit_seconds ?? 60
+      );
+      setModeChoiceRequired(false);
+      if (data.bug_hunt_active) {
+        setDefiMode("bughunt");
+        try {
+          const bugHuntData = await startBugHunt(submissionId);
+          if (cancelled) return;
+          setBugHunt(bugHuntData);
+          setCode(bugHuntData.buggy_code);
+          setRemainingSeconds(bugHuntData.remaining_seconds);
+          setAttemptsUsed(bugHuntData.attempts_used ?? 0);
+          setMaxAttempts(bugHuntData.max_attempts ?? 3);
+        } catch (err) {
+          if (!cancelled) {
+            setErreur(err instanceof Error ? err.message : t.erreurChargement);
+          }
+        }
+      } else {
+        setDefiMode("classic");
+      }
+    };
+
+    const loadBugHunt = async () => {
+      const bugHuntData = await startBugHunt(submissionId);
+      if (cancelled) return;
+      setBugHunt(bugHuntData);
+      setDefiMode("bughunt");
+      setCode(bugHuntData.buggy_code);
+      setRemainingSeconds(bugHuntData.remaining_seconds);
+      setAttemptsUsed(bugHuntData.attempts_used ?? 0);
+      setMaxAttempts(bugHuntData.max_attempts ?? 3);
+      setModeChoiceRequired(false);
+    };
+
+    getSubmission(submissionId)
+      .then(async (sub) => {
         if (cancelled) return;
-        setChallenge(data);
-        setCode(data.starter_code || "");
-        setRemainingSeconds(
-          typeof data.remaining_seconds === "number"
-            ? data.remaining_seconds
-            : data.time_limit_seconds ?? 60
-        );
-        if (data.bug_hunt_active) {
-          setDefiMode("bughunt");
-          startBugHunt(submissionId)
-            .then((bh) => {
-              if (cancelled) return;
-              setBugHunt(bh);
-              setCode(bh.buggy_code);
-              setRemainingSeconds(bh.remaining_seconds);
-            })
-            .catch(() => {
-              // starter_code deja verrouille sur buggy_code par le backend
-            });
+        if (sub.status !== "ready") {
+          setErreur(`Défi non disponible (statut : ${sub.status}).`);
+          return;
+        }
+        if (isTeacher || sub.challenge_started_at || sub.bug_hunt_active) {
+          if (sub.bug_hunt_active) {
+            try {
+              await loadBugHunt();
+            } catch {
+              await loadClassic();
+            }
+          } else {
+            await loadClassic();
+          }
+        } else {
+          setModeChoiceRequired(true);
         }
       })
       .catch((err) => {
@@ -227,7 +315,7 @@ function DefiPage() {
     return () => {
       cancelled = true;
     };
-  }, [submissionId]);
+  }, [submissionId, authLoading, isTeacher]);
 
   // Décompte local du temps restant, synchronisé au chargement avec le serveur.
   useEffect(() => {
@@ -244,15 +332,37 @@ function DefiPage() {
   }, [remainingSeconds !== null && remainingSeconds > 0]);
 
   const timeExpired = remainingSeconds !== null && remainingSeconds <= 0;
+  const attemptsExhausted = maxAttempts > 0 && attemptsUsed >= maxAttempts;
+  const challengeCompleted = Boolean(resultat?.passed || bugHuntResult?.fixed);
+  const classicLockedForStudent =
+    !isTeacher && Boolean(challenge) && !bugHunt && !challenge?.bug_hunt_active;
 
   // Telemetrie comportementale discrete pendant le Defi chronometre (PDF #2 & #20)
   useEffect(() => {
-    if (!submissionId || timeExpired) return;
+    if (!submissionId) return;
+    const pyApi = (
+      window as unknown as {
+        pywebview?: {
+          api?: {
+            enter_exam_lock?: (id: string, token: string) => void;
+            exit_exam_lock?: () => void;
+          };
+        };
+      }
+    ).pywebview?.api;
+    if (timeExpired) {
+      try {
+        pyApi?.exit_exam_lock?.();
+      } catch {
+        // Desktop bridge failures must not prevent the challenge from closing.
+      }
+      return;
+    }
+
     const isDesktop = typeof window !== "undefined" && Boolean((window as unknown as { pywebview?: unknown }).pywebview);
     const source: "desktop_pywebview" | "web_browser" = isDesktop ? "desktop_pywebview" : "web_browser";
     let hiddenSince = 0;
 
-    const pyApi = (window as unknown as { pywebview?: { api?: { enter_exam_lock?: (s: string, t: string) => void } } }).pywebview?.api;
     const storedToken = getStoredToken() || "";
     if (pyApi?.enter_exam_lock && storedToken) {
       try {
@@ -263,13 +373,14 @@ function DefiPage() {
     }
 
     const onVisibility = () => {
+      if (isDesktopProctoringInjected()) return;
       if (document.hidden) {
         hiddenSince = Date.now();
         void sendExamTelemetryEvents(submissionId, [
           { event_type: "visibility_hidden", source, phase: "challenge", detail: "Changement d'onglet pendant le défi" },
         ]).catch(() => {});
       } else if (hiddenSince > 0) {
-        const dur = Date.now() - hiddenSince;
+        const dur = Math.min(3_600_000, Math.max(0, Date.now() - hiddenSince));
         hiddenSince = 0;
         void sendExamTelemetryEvents(submissionId, [
           { event_type: "focus_restored", source, phase: "challenge", duration_ms: dur, detail: "Retour sur le défi" },
@@ -278,6 +389,7 @@ function DefiPage() {
     };
 
     const onBlur = () => {
+      if (isDesktopProctoringInjected()) return;
       if (!document.hidden) {
         void sendExamTelemetryEvents(submissionId, [
           { event_type: "window_blur", source, phase: "challenge", detail: "Perte de focus fenêtre" },
@@ -290,14 +402,20 @@ function DefiPage() {
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("blur", onBlur);
+      try {
+        pyApi?.exit_exam_lock?.();
+      } catch {
+        // Desktop bridge failures must not prevent navigation.
+      }
     };
   }, [submissionId, timeExpired]);
 
   async function activerBugHunt() {
-    if (!submissionId) return;
+    if (!submissionId || bugHuntLoading || classicLoading) return;
     setErreur("");
     setBugHuntResult(null);
     if (bugHunt) {
+      setModeChoiceRequired(false);
       setDefiMode("bughunt");
       setCode(bugHunt.buggy_code);
       return;
@@ -306,9 +424,12 @@ function DefiPage() {
     try {
       const data = await startBugHunt(submissionId);
       setBugHunt(data);
+      setModeChoiceRequired(false);
       setDefiMode("bughunt");
       setCode(data.buggy_code);
       setRemainingSeconds(data.remaining_seconds);
+      setAttemptsUsed(data.attempts_used ?? 0);
+      setMaxAttempts(data.max_attempts ?? 3);
     } catch (err) {
       setDefiMode("classic");
       setErreur(
@@ -321,8 +442,42 @@ function DefiPage() {
     }
   }
 
+  async function demarrerDefiClassique() {
+    if (!submissionId || classicLoading || bugHuntLoading) return;
+    setErreur("");
+    setClassicLoading(true);
+    try {
+      const data = await getChallenge(submissionId);
+      setChallenge(data);
+      setCode(data.starter_code || "");
+      setAttemptsUsed(data.attempts_used ?? 0);
+      setMaxAttempts(data.max_attempts ?? 3);
+      setRemainingSeconds(
+        typeof data.remaining_seconds === "number"
+          ? data.remaining_seconds
+          : data.time_limit_seconds ?? 60
+      );
+      setModeChoiceRequired(false);
+      if (data.bug_hunt_active) {
+        setDefiMode("bughunt");
+        const bugHuntData = await startBugHunt(submissionId);
+        setBugHunt(bugHuntData);
+        setCode(bugHuntData.buggy_code);
+        setRemainingSeconds(bugHuntData.remaining_seconds);
+        setAttemptsUsed(bugHuntData.attempts_used ?? 0);
+        setMaxAttempts(bugHuntData.max_attempts ?? 3);
+      } else {
+        setDefiMode("classic");
+      }
+    } catch (err) {
+      setErreur(err instanceof Error ? err.message : t.erreurChargement);
+    } finally {
+      setClassicLoading(false);
+    }
+  }
+
   async function verifierCode() {
-    if (!submissionId || timeExpired) return;
+    if (!submissionId || timeExpired || attemptsExhausted || challengeCompleted) return;
 
     if (code.trim() === "") {
       setErreur(t.erreurCode);
@@ -336,9 +491,12 @@ function DefiPage() {
       if (defiMode === "bughunt") {
         const res = await submitBugHunt(submissionId, code);
         setBugHuntResult(res);
+        setAttemptsUsed(res.attempts_used);
+        setMaxAttempts(res.max_attempts);
       } else {
         const res = await submitChallenge(submissionId, code);
         setResultat(res);
+        setAttemptsUsed((prev) => prev + 1);
       }
     } catch (err) {
       setErreur(err instanceof Error ? err.message : t.erreurTests);
@@ -348,7 +506,7 @@ function DefiPage() {
   }
 
   function reinitialiserCode() {
-    if (timeExpired) return;
+    if (timeExpired || attemptsExhausted || challengeCompleted) return;
 
     setCode(
       defiMode === "bughunt"
@@ -367,7 +525,7 @@ function DefiPage() {
         ? { background: "#fef3c7", color: "#92400e" }
         : { background: "#eef2ff", color: "#3730a3" };
 
-  const fichierCible = challenge?.target_file || "stats.py";
+  const fichierCible = bugHunt?.target_file || challenge?.target_file || "stats.py";
 
   return (
     <main className="defi-page">
@@ -388,7 +546,68 @@ function DefiPage() {
           <section className="defi-carte">
             <h2>{t.chargement}</h2>
           </section>
-        ) : erreur && !challenge ? (
+        ) : modeChoiceRequired && !challenge && !bugHunt ? (
+          <section className="defi-carte">
+            <div className="defi-carte-entete">
+              <span className="defi-badge">{t.choixMode}</span>
+            </div>
+            <h2>{t.choixModeIntro}</h2>
+            <p>
+              {langue === "en"
+                ? "The server timer starts only after you select a mode. The selection is locked once the challenge begins."
+                : "Le chronomètre serveur démarre après votre choix. Le mode est verrouillé dès le début du défi."}
+            </p>
+            {erreur && (
+              <p role="alert" style={{ color: "#f87171", marginBottom: "14px" }}>
+                {erreur}
+              </p>
+            )}
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))",
+                gap: "16px",
+                marginTop: "12px",
+              }}
+            >
+              <div className="defi-carte">
+                <strong style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  <Code2 size={18} />
+                  {t.defiPratique}
+                </strong>
+                <p>{t.classiqueExplication}</p>
+                <button
+                  type="button"
+                  className="defi-bouton-principal"
+                  disabled={classicLoading || bugHuntLoading}
+                  onClick={() => void demarrerDefiClassique()}
+                >
+                  {classicLoading ? t.chargement : t.lancerClassique}
+                </button>
+              </div>
+              <div className="defi-carte">
+                <strong style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  <Bug size={18} />
+                  Bug Hunt
+                </strong>
+                <p>{t.bugHuntExplication}</p>
+                <button
+                  type="button"
+                  className="defi-bouton-secondaire"
+                  disabled={classicLoading || bugHuntLoading}
+                  onClick={() => void activerBugHunt()}
+                >
+                  <Bug size={15} />
+                  {bugHuntLoading ? t.chargement : t.lancerBugHunt}
+                </button>
+              </div>
+            </div>
+            <div className="defi-navigation" style={{ marginTop: "18px" }}>
+              <Link to={`/questions/${submissionId}`}>{t.questions}</Link>
+              <Link to={`/rapport/${submissionId}`}>{t.consulterRapport}</Link>
+            </div>
+          </section>
+        ) : erreur && !challenge && !bugHunt ? (
           <section className="defi-carte" role="alert">
             <h2>{t.erreur}</h2>
             <p style={{ color: "#f87171" }}>{erreur}</p>
@@ -422,8 +641,18 @@ function DefiPage() {
                 type="button"
                 className={defiMode === "bughunt" ? "defi-bouton-principal" : "defi-bouton-secondaire"}
                 onClick={activerBugHunt}
-                disabled={bugHuntLoading}
-                style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                disabled={bugHuntLoading || classicLockedForStudent}
+                title={
+                  classicLockedForStudent
+                    ? "Le défi classique a démarré : le mode ne peut plus être changé."
+                    : undefined
+                }
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  opacity: classicLockedForStudent ? 0.55 : 1,
+                }}
               >
                 <Bug size={15} />
                 {bugHuntLoading
@@ -463,6 +692,17 @@ function DefiPage() {
                         : `${t.tempsRestant} : ${formatTimer(remainingSeconds)}`}
                     </span>
                   )}
+
+                  <span
+                    className="defi-difficulte"
+                    style={
+                      attemptsExhausted
+                        ? { background: "#fee2e2", color: "#b91c1c" }
+                        : undefined
+                    }
+                  >
+                    {t.essais} : {attemptsUsed} / {maxAttempts}
+                  </span>
 
                   <span className="defi-difficulte">{fichierCible}</span>
                 </div>
@@ -555,12 +795,18 @@ function DefiPage() {
                 className="defi-zone-code"
                 value={code}
                 onChange={(e) => {
-                  if (timeExpired) return;
+                  if (timeExpired || attemptsExhausted || challengeCompleted) return;
                   setCode(e.target.value);
                   setErreur("");
                 }}
                 onPaste={(e) => {
-                  if (!submissionId || timeExpired) return;
+                  if (
+                    !submissionId ||
+                    timeExpired ||
+                    attemptsExhausted ||
+                    challengeCompleted ||
+                    isDesktopProctoringInjected()
+                  ) return;
                   const pasted = e.clipboardData?.getData("text") || "";
                   if (pasted.length >= 80) {
                     const isDesktop = Boolean((window as unknown as { pywebview?: unknown }).pywebview);
@@ -569,13 +815,13 @@ function DefiPage() {
                         event_type: "large_paste",
                         source: isDesktop ? "desktop_pywebview" : "web_browser",
                         phase: "challenge",
-                        pasted_chars: pasted.length,
+                        pasted_chars: Math.min(200_000, pasted.length),
                         detail: "Copier-coller massif dans l'éditeur du défi",
                       },
                     ]).catch(() => {});
                   }
                 }}
-                disabled={timeExpired}
+                disabled={timeExpired || attemptsExhausted || challengeCompleted}
                 spellCheck={false}
                 autoCapitalize="off"
                 autoComplete="off"
@@ -588,7 +834,7 @@ function DefiPage() {
                   type="button"
                   className="defi-bouton-secondaire"
                   onClick={reinitialiserCode}
-                  disabled={verification || timeExpired}
+                  disabled={verification || timeExpired || attemptsExhausted || challengeCompleted}
                 >
                   {t.reinitialiser}
                 </button>
@@ -597,13 +843,17 @@ function DefiPage() {
                   type="button"
                   className="defi-bouton-principal"
                   onClick={verifierCode}
-                  disabled={verification || timeExpired}
+                  disabled={verification || timeExpired || attemptsExhausted || challengeCompleted}
                 >
                   {timeExpired
                     ? t.tempsEcoule
-                    : verification
-                      ? t.executionTests
-                      : t.verifierCode}
+                    : challengeCompleted
+                      ? t.defiReussi
+                      : attemptsExhausted
+                        ? t.essaisEpuises
+                        : verification
+                          ? t.executionTests
+                          : t.verifierCode}
                 </button>
               </div>
 

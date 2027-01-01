@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import case, func, update
 from sqlalchemy.orm import Session
 
 from app.agents.base import record_agent_trace
@@ -257,12 +258,35 @@ def submit_bug_hunt(
                 detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}).",
             )
 
-        # B11 : reservation atomique de la tentative avant execution sandbox
-        next_attempts = attempts + 1
+        # Le compteur SQL est la source d'autorite : la condition et l'increment
+        # dans une seule requete empechent deux workers de reserver le dernier essai.
+        stored_attempts = func.coalesce(Submission.challenge_attempts, 0)
+        effective_attempts = case(
+            (stored_attempts < attempts, attempts),
+            else_=stored_attempts,
+        )
+        # Libere la transaction de lecture avant le UPDATE conditionnel :
+        # SQLite peut alors serialiser les workers sans blocage de conversion de verrou.
+        db.rollback()
+        reservation = db.execute(
+            update(Submission)
+            .where(
+                Submission.id == submission_id,
+                effective_attempts < MAX_CHALLENGE_ATTEMPTS,
+            )
+            .values(challenge_attempts=effective_attempts + 1)
+        )
+        if reservation.rowcount != 1:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}).",
+            )
+        db.refresh(sub, attribute_names=["challenge_attempts"])
+        next_attempts = int(sub.challenge_attempts or 0)
         hunt_data["attempts_used"] = next_attempts
         state["bug_hunt"] = hunt_data
         save_examiner_state(sub, state)
-        sub.challenge_attempts = max(sub.challenge_attempts or 0, next_attempts)
         db.commit()
 
         target_image = (
@@ -283,7 +307,10 @@ def submit_bug_hunt(
 
         fresh_state = load_examiner_state(sub)
         fresh_hunt = fresh_state.get("bug_hunt") if isinstance(fresh_state.get("bug_hunt"), dict) else hunt_data
-        fresh_hunt["attempts_used"] = next_attempts
+        fresh_hunt["attempts_used"] = max(
+            int(fresh_hunt.get("attempts_used") or 0),
+            next_attempts,
+        )
         fresh_hunt["fixed"] = bool(eval_res["fixed"])
         fresh_hunt["last_diff"] = eval_res["diff"]
         fresh_hunt["last_result"] = {

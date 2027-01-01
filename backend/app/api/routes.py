@@ -4,21 +4,25 @@ import io
 import json
 import logging
 import re
-import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agents.base import record_agent_trace
 from app.agents.challenge_agent import ChallengeEvaluatorAgent
 from app.agents.diagnostic_agent import DiagnosticScoringAgent
-from app.agents.examiner_agent import ExaminerAgent, load_examiner_state
+from app.agents.examiner_agent import (
+    ExaminerAgent,
+    load_examiner_state,
+    lock_submission_state,
+    save_examiner_state_section,
+)
 from app.api.schemas import (
     AgentTraceItem,
     AnswersSubmit,
@@ -58,6 +62,7 @@ from app.config import (
     ASSIGNMENTS_DIR,
     CHALLENGE_TIME_LIMIT_SECONDS,
     MAX_CHALLENGE_ATTEMPTS,
+    QUESTION_TIME_LIMIT_SECONDS,
     SANDBOX_DOCKER_IMAGE,
 )
 from app.db.database import get_db
@@ -595,6 +600,8 @@ def get_submission(
     if not sub:
         raise HTTPException(status_code=404, detail="Soumission introuvable.")
     _require_submission_access(sub, current_user, db)
+    ex_state = load_examiner_state(sub)
+    bug_hunt = ex_state.get("bug_hunt")
     return SubmissionStateResponse(
         submission_id=sub.id,
         assignment_id=sub.assignment_id,
@@ -604,6 +611,8 @@ def get_submission(
         tests_passed=sub.tests_passed,
         tests_total=sub.tests_total,
         answers_locked=any(q.answer is not None for q in sub.questions),
+        challenge_started_at=sub.challenge_started_at,
+        bug_hunt_active=bool(isinstance(bug_hunt, dict) and bug_hunt.get("buggy_code")),
         error=sub.error_message,
         created_at=sub.created_at,
     )
@@ -749,34 +758,40 @@ def get_questions(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    _require_submission_access(sub, current_user, db)
-    if sub.status != "ready":
-        raise HTTPException(status_code=409, detail=f"Questions non disponibles (statut : {sub.status}).")
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        _require_submission_access(sub, current_user, db)
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Questions non disponibles (statut : {sub.status}).")
 
-    result: list[QuestionPublic] = []
-    for q in sub.questions:
-        file_src = _resolve_file_source(sub, q.target_file)
-        snippet, start_line = _extract_function_snippet(
-            file_src, q.target_function, q.target_lineno
-        )
-        result.append(
-            QuestionPublic(
-                question_id=q.id,
-                type=q.type,
-                target=QuestionTarget(
-                    file=q.target_file, function=q.target_function, lineno=q.target_lineno
-                ),
-                text=q.prompt_text,
-                choices=json.loads(q.choices_json),
-                computed_by=q.computed_by,
-                code_snippet=snippet,
-                start_lineno=start_line,
+        hide_code = _is_active_student_bug_hunt(sub, current_user)
+        result: list[QuestionPublic] = []
+        for q in sub.questions:
+            if hide_code:
+                snippet, start_line = "", 1
+            else:
+                file_src = _resolve_file_source(sub, q.target_file)
+                snippet, start_line = _extract_function_snippet(
+                    file_src, q.target_function, q.target_lineno
+                )
+            result.append(
+                QuestionPublic(
+                    question_id=q.id,
+                    type=q.type,
+                    target=QuestionTarget(
+                        file=q.target_file, function=q.target_function, lineno=q.target_lineno
+                    ),
+                    text=q.prompt_text,
+                    choices=json.loads(q.choices_json),
+                    computed_by=q.computed_by,
+                    code_snippet=snippet,
+                    start_lineno=start_line,
+                )
             )
-        )
-    return result
+        return result
 
 
 # Enregistre les reponses de l'etudiant (verrouille definitivement apres soumission : modification interdite)
@@ -803,8 +818,12 @@ def submit_answers(
                 detail="Vos réponses ont déjà été enregistrées et verrouillées. Il n'est plus possible de les modifier.",
             )
 
-        # Verrou mutuel Examinateur <-> QCM classique : interdit de basculer sur le QCM apres avoir repondu a l'Examinateur
+        # Verrou mutuel après une réponse technique de l'Examinateur.
         ex_state = load_examiner_state(sub)
+        intention = ex_state.get("intention")
+        intention_answered = (
+            isinstance(intention, dict) and bool(str(intention.get("answer") or "").strip())
+        )
         if ex_state.get("status") == "concluded" or len(ex_state.get("history") or []) > 0:
             raise HTTPException(
                 status_code=409,
@@ -850,6 +869,13 @@ def submit_answers(
                 detail=f"Veuillez répondre à toutes les questions avant de valider ({len(seen_qids)}/{len(sub.questions)}).",
             )
 
+        if not intention_answered:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Veuillez d'abord répondre à la question d'intention.",
+            )
+
         try:
             db.commit()
         except IntegrityError as exc:
@@ -876,6 +902,27 @@ def _compute_challenge_remaining_seconds(started_at: datetime | None) -> int:
     return max(0, CHALLENGE_TIME_LIMIT_SECONDS - max(0, elapsed))
 
 
+def _is_active_student_bug_hunt(
+    sub: Submission,
+    current_user: User,
+    ex_state: dict | None = None,
+) -> bool:
+    if current_user.role == "teacher":
+        return False
+    state = ex_state if isinstance(ex_state, dict) else load_examiner_state(sub)
+    bug_hunt = state.get("bug_hunt") if isinstance(state, dict) else None
+    if not (isinstance(bug_hunt, dict) and bool(bug_hunt.get("buggy_code"))):
+        return False
+    if bug_hunt.get("fixed"):
+        return False
+    remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+    attempts_used = max(
+        int(bug_hunt.get("attempts_used") or 0),
+        int(sub.challenge_attempts or 0),
+    )
+    return remaining > 0 and attempts_used < MAX_CHALLENGE_ATTEMPTS
+
+
 # Recupere l'enonce du defi, le code de depart et demarre/renvoie le chronometre serveur
 @router.get("/submissions/{submission_id}/challenge", response_model=ChallengeResponse)
 def get_challenge(
@@ -883,52 +930,43 @@ def get_challenge(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    assignment, _ = _require_submission_access(sub, current_user, db)
-    if not assignment:
-        raise HTTPException(status_code=404, detail="TP introuvable.")
-    # B35 : refuse d'ouvrir le defi avant la fin du pipeline (queued/testing/analyzing/failed)
-    if sub.status != "ready":
-        raise HTTPException(status_code=409, detail=f"Défi non disponible (statut : {sub.status}).")
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        assignment, _ = _require_submission_access(sub, current_user, db)
+        if not assignment:
+            raise HTTPException(status_code=404, detail="TP introuvable.")
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Défi non disponible (statut : {sub.status}).")
 
-    # B35 : seule l'ouverture par l'etudiant demarre le chronometre officiel du defi
-    if sub.challenge_started_at is None and current_user.role == "student":
-        sub.challenge_started_at = datetime.now(timezone.utc)
-        db.commit()
-        db.refresh(sub)
+        if sub.challenge_started_at is None and (current_user.role == "student" or sub.student_id is None):
+            sub.challenge_started_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(sub)
 
-    remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+        remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+        ex_state = load_examiner_state(sub)
+        bug_hunt = ex_state.get("bug_hunt")
+        bug_hunt_active = isinstance(bug_hunt, dict) and bool(bug_hunt.get("buggy_code"))
+        starter_code = sub.challenge_submitted_code or sub.source_code_snapshot or ""
+        if _is_active_student_bug_hunt(sub, current_user, ex_state):
+            starter_code = str(bug_hunt["buggy_code"])
 
-    # Anti-triche Bug Hunt : une fois le mode Bug Hunt demarre, ne jamais exposer
-    # le code original intact a l'etudiant via GET /challenge tant que le Bug Hunt est actif.
-    ex_state = load_examiner_state(sub)
-    bug_hunt = ex_state.get("bug_hunt")
-    bug_hunt_active = isinstance(bug_hunt, dict) and bool(bug_hunt.get("buggy_code"))
-    starter_code = sub.challenge_submitted_code or sub.source_code_snapshot or ""
-    if (
-        bug_hunt_active
-        and current_user.role != "teacher"
-        and not bug_hunt.get("fixed")
-        and remaining > 0
-        and (bug_hunt.get("attempts_used") or 0) < MAX_CHALLENGE_ATTEMPTS
-    ):
-        starter_code = str(bug_hunt["buggy_code"])
-
-    effective_target = _effective_target_file(sub, assignment)
-    return ChallengeResponse(
-        prompt=assignment.challenge_prompt,
-        target_file=effective_target,
-        language=assignment.language or "python",
-        starter_code=starter_code,
-        time_limit_seconds=CHALLENGE_TIME_LIMIT_SECONDS,
-        remaining_seconds=remaining,
-        expired=(remaining <= 0),
-        attempts_used=sub.challenge_attempts or 0,
-        max_attempts=MAX_CHALLENGE_ATTEMPTS,
-        bug_hunt_active=bug_hunt_active,
-    )
+        effective_target = _effective_target_file(sub, assignment)
+        return ChallengeResponse(
+            prompt=assignment.challenge_prompt,
+            target_file=effective_target,
+            language=assignment.language or "python",
+            starter_code=starter_code,
+            time_limit_seconds=CHALLENGE_TIME_LIMIT_SECONDS,
+            remaining_seconds=remaining,
+            expired=(remaining <= 0),
+            attempts_used=sub.challenge_attempts or 0,
+            max_attempts=MAX_CHALLENGE_ATTEMPTS,
+            bug_hunt_active=bug_hunt_active,
+        )
 
 
 # Soumission du code modifie -> exige l'ouverture prealable du defi + limite les essais + lance tests caches
@@ -962,6 +1000,14 @@ def submit_challenge(
                 detail="Le mode Bug Hunt est actif pour cette soumission : soumettez votre réparation dans l'onglet Bug Hunt.",
             )
 
+        old_total = int(sub.challenge_total or 0)
+        old_passed = int(sub.challenge_passed or 0)
+        if old_total > 0 and old_passed >= old_total:
+            raise HTTPException(
+                status_code=409,
+                detail="Ce défi a déjà été réussi à 100 %. Aucune nouvelle tentative n'est nécessaire.",
+            )
+
         remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
         if remaining <= 0:
             raise HTTPException(
@@ -979,9 +1025,23 @@ def submit_challenge(
         if not assignment:
             raise HTTPException(status_code=404, detail="TP introuvable.")
 
-        # B11 : reservation atomique de la tentative avant l'execution sandbox (anti-race condition)
-        sub.challenge_attempts = attempts + 1
+        attempts_expr = func.coalesce(Submission.challenge_attempts, 0)
+        reserved = db.execute(
+            update(Submission)
+            .where(
+                Submission.id == submission_id,
+                attempts_expr < MAX_CHALLENGE_ATTEMPTS,
+            )
+            .values(challenge_attempts=attempts_expr + 1)
+        )
+        if reserved.rowcount == 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}) pour ce défi.",
+            )
         db.commit()
+        db.refresh(sub)
 
         target_image = (
             assignment.docker_image
@@ -1001,11 +1061,26 @@ def submit_challenge(
             files_snapshot_json=sub.files_snapshot_json,
         )
 
-        passed_count = res.get("passed", 0)
-        total_count = res.get("total", 0)
-        sub.challenge_submitted_code = payload.code
-        sub.challenge_passed = passed_count
-        sub.challenge_total = total_count
+        passed_count = int(res.get("passed", 0) or 0)
+        total_count = int(res.get("total", 0) or 0)
+        saved_total = func.coalesce(Submission.challenge_total, 0)
+        saved_passed = func.coalesce(Submission.challenge_passed, 0)
+        db.execute(
+            update(Submission)
+            .where(
+                Submission.id == submission_id,
+                or_(
+                    saved_total == 0,
+                    passed_count * saved_total > saved_passed * total_count,
+                ),
+            )
+            .values(
+                challenge_submitted_code=payload.code,
+                challenge_passed=passed_count,
+                challenge_total=total_count,
+            )
+        )
+        db.refresh(sub)
         record_agent_trace(sub, trace)
         db.commit()
 
@@ -1101,10 +1176,54 @@ def get_report(
     )
 
 
-def _serialize_examiner_state(sub_id: str, state: dict) -> ExaminerStateResponse:
+def _compute_examiner_remaining_seconds(served_at: str | None, time_limit: int) -> int:
+    if not served_at:
+        return time_limit
+    try:
+        parsed = datetime.fromisoformat(served_at)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        elapsed = int((datetime.now(timezone.utc) - parsed).total_seconds())
+        return max(0, time_limit - max(0, elapsed))
+    except (TypeError, ValueError):
+        return time_limit
+
+
+def _serialize_examiner_state(
+    sub_id: str,
+    state: dict,
+    *,
+    is_teacher: bool = False,
+    mask_code_snippet: bool = False,
+) -> ExaminerStateResponse:
     """Serialise l'etat de l'Examinateur sans jamais exposer la reponse attendue d'une question en attente."""
-    pending_raw = state.get("pending_question")
-    pending = ExaminerPendingQuestion(**pending_raw) if isinstance(pending_raw, dict) else None
+    intention = state.get("intention")
+    intention_answered = (
+        isinstance(intention, dict) and bool(str(intention.get("answer") or "").strip())
+    )
+    intention_question = (
+        str(intention.get("question") or "")
+        if isinstance(intention, dict) and not intention_answered
+        else None
+    )
+    pending_raw = None if intention_question else state.get("pending_question")
+    pending: ExaminerPendingQuestion | None = None
+    if isinstance(pending_raw, dict):
+        time_limit = int(pending_raw.get("time_limit_seconds") or QUESTION_TIME_LIMIT_SECONDS)
+        served_at = pending_raw.get("served_at")
+        served_at_str = served_at if isinstance(served_at, str) and served_at.strip() else None
+        pending_data = dict(pending_raw)
+        if mask_code_snippet:
+            pending_data["code_snippet"] = ""
+            pending_data["start_lineno"] = 1
+        pending = ExaminerPendingQuestion(
+            **{
+                **pending_data,
+                "served_at": served_at_str,
+                "time_limit_seconds": time_limit,
+                "remaining_seconds": _compute_examiner_remaining_seconds(served_at_str, time_limit),
+            }
+        )
     history = [
         ExaminerHistoryItem(
             id=str(h.get("id", "")),
@@ -1116,9 +1235,11 @@ def _serialize_examiner_state(sub_id: str, state: dict) -> ExaminerStateResponse
             free_text=bool(h.get("free_text", False)),
             free_text_note=str(h.get("free_text_note", "")),
             is_correct=h.get("is_correct"),
-            expected=str(h.get("expected", "")),
+            expected=str(h.get("expected", "")) if is_teacher else "",
             evidence=h.get("evidence"),
             reason=str(h.get("reason", "")),
+            elapsed_seconds=h.get("elapsed_seconds") if is_teacher else None,
+            is_late=bool(h.get("is_late")) if (is_teacher and h.get("is_late") is not None) else None,
         )
         for h in state.get("history", [])
         if isinstance(h, dict)
@@ -1130,35 +1251,16 @@ def _serialize_examiner_state(sub_id: str, state: dict) -> ExaminerStateResponse
         max_steps=int(state.get("max_steps") or 8),
         min_questions=int(state.get("min_questions") or 3),
         questions_answered=len(history),
+        intention_question=intention_question,
+        intention_answered=intention_answered,
         pending_question=pending,
         history=history,
         bilan=str(state.get("bilan") or ""),
     )
 
 
-_EXAMINER_LOCKS_GUARD = threading.Lock()
-_EXAMINER_LOCKS: dict[str, threading.Lock] = {}
-_MAX_SUBMISSION_LOCKS = 512
-
-
-def _get_examiner_lock(submission_id: str) -> threading.Lock:
-    with _EXAMINER_LOCKS_GUARD:
-        lock = _EXAMINER_LOCKS.get(submission_id)
-        if lock is None:
-            if len(_EXAMINER_LOCKS) >= _MAX_SUBMISSION_LOCKS:
-                # Eviction bornee des verrous non detenus pour eviter toute fuite memoire (B11)
-                for key in list(_EXAMINER_LOCKS.keys()):
-                    candidate = _EXAMINER_LOCKS[key]
-                    if not candidate.locked():
-                        _EXAMINER_LOCKS.pop(key, None)
-                        if len(_EXAMINER_LOCKS) < _MAX_SUBMISSION_LOCKS // 2:
-                            break
-            lock = threading.Lock()
-            _EXAMINER_LOCKS[submission_id] = lock
-        return lock
-
-
-_get_submission_lock = _get_examiner_lock
+_get_examiner_lock = lock_submission_state
+_get_submission_lock = lock_submission_state
 
 
 # Etape 5 : demarre (ou reprend) l'entretien adaptatif de l'Agent Examinateur (protege contre double appel concurrent)
@@ -1173,7 +1275,7 @@ def start_examiner(
         sub = db.get(Submission, submission_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
-        assignment, _ = _require_submission_access(sub, current_user, db)
+        assignment, is_owning_teacher = _require_submission_access(sub, current_user, db)
         if sub.status != "ready":
             raise HTTPException(status_code=409, detail=f"Entretien indisponible (statut : {sub.status}).")
         if not assignment:
@@ -1195,8 +1297,15 @@ def start_examiner(
             adapter=get_language_adapter(docker_image=target_image, language=assignment.language or "python"),
             llm=get_llm_client(),
         )
-        state = examiner.advance_until_question_or_done(db, sub, assignment)
-        return _serialize_examiner_state(sub.id, state)
+        state = examiner.advance_until_question_or_done(
+            db, sub, assignment, stamp_served_at=(current_user.role == "student")
+        )
+        return _serialize_examiner_state(
+            sub.id,
+            state,
+            is_teacher=is_owning_teacher,
+            mask_code_snippet=_is_active_student_bug_hunt(sub, current_user, state),
+        )
 
 
 @router.get("/submissions/{submission_id}/examiner", response_model=ExaminerStateResponse)
@@ -1205,12 +1314,36 @@ def get_examiner_state(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    _require_submission_access(sub, current_user, db)
-    state = load_examiner_state(sub)
-    return _serialize_examiner_state(sub.id, state)
+    with _get_examiner_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        _assignment, is_owning_teacher = _require_submission_access(sub, current_user, db)
+        state = load_examiner_state(sub)
+        pending = state.get("pending_question")
+        if (
+            current_user.role == "student"
+            and state.get("status") != "concluded"
+            and not (
+                isinstance(state.get("intention"), dict)
+                and not str(state["intention"].get("answer") or "").strip()
+            )
+            and isinstance(pending, dict)
+            and not pending.get("served_at")
+        ):
+            pending["served_at"] = datetime.now(timezone.utc).isoformat()
+            pending["time_limit_seconds"] = int(
+                pending.get("time_limit_seconds") or QUESTION_TIME_LIMIT_SECONDS
+            )
+            save_examiner_state_section(db, sub, examiner_state=state)
+            db.commit()
+        return _serialize_examiner_state(
+            sub.id,
+            state,
+            is_teacher=is_owning_teacher,
+            mask_code_snippet=_is_active_student_bug_hunt(sub, current_user, state),
+        )
 
 
 @router.post("/submissions/{submission_id}/examiner/answer", response_model=ExaminerStateResponse)
@@ -1225,7 +1358,7 @@ def submit_examiner_answer(
         sub = db.get(Submission, submission_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
-        assignment, _ = _require_submission_access(sub, current_user, db)
+        assignment, is_owning_teacher = _require_submission_access(sub, current_user, db)
         if sub.status != "ready":
             raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
         if not assignment:
@@ -1239,8 +1372,16 @@ def submit_examiner_answer(
                 status_code=409,
                 detail="Les réponses au QCM classique sont déjà enregistrées et verrouillées pour cette soumission.",
             )
-        if current.get("pending_question") is None:
+        intention = current.get("intention")
+        intention_pending = isinstance(intention, dict) and not str(
+            intention.get("answer") or ""
+        ).strip()
+        if intention_pending and not sub.examiner_state_json:
+            raise HTTPException(status_code=409, detail="Démarrez d'abord l'entretien Examinateur.")
+        if current.get("pending_question") is None and not intention_pending:
             raise HTTPException(status_code=409, detail="Aucune question en attente : démarrez d'abord l'entretien.")
+        if intention_pending and not payload.answer.strip():
+            raise HTTPException(status_code=400, detail="Veuillez répondre à la question d'intention.")
 
         target_image = (
             assignment.docker_image
@@ -1257,8 +1398,14 @@ def submit_examiner_answer(
             assignment=assignment,
             given_answer=payload.answer,
             free_text_note=payload.free_text_note,
+            stamp_served_at=(current_user.role == "student"),
         )
-        return _serialize_examiner_state(sub.id, state)
+        return _serialize_examiner_state(
+            sub.id,
+            state,
+            is_teacher=is_owning_teacher,
+            mask_code_snippet=_is_active_student_bug_hunt(sub, current_user, state),
+        )
 
 
 # Spec 01 (#18) : signaux neutres de correlation Mode Audit -> TP (strictement reserve au prof proprietaire)

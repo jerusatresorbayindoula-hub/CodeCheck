@@ -102,6 +102,8 @@ export interface SubmissionStateResponse {
   tests_passed: number;
   tests_total: number;
   answers_locked?: boolean;
+  challenge_started_at?: string | null;
+  bug_hunt_active?: boolean;
   error?: string | null;
   created_at: string;
 }
@@ -224,6 +226,9 @@ export interface ExaminerPendingQuestion {
   reason: string;
   code_snippet: string;
   start_lineno: number;
+  served_at?: string | null;
+  time_limit_seconds?: number;
+  remaining_seconds?: number;
 }
 
 export interface ExaminerHistoryItem {
@@ -239,6 +244,8 @@ export interface ExaminerHistoryItem {
   expected: string;
   evidence?: string | null;
   reason: string;
+  elapsed_seconds?: number | null;
+  is_late?: boolean | null;
 }
 
 export interface ExaminerStateResponse {
@@ -248,6 +255,8 @@ export interface ExaminerStateResponse {
   max_steps: number;
   min_questions: number;
   questions_answered: number;
+  intention_question?: string | null;
+  intention_answered?: boolean;
   pending_question?: ExaminerPendingQuestion | null;
   history: ExaminerHistoryItem[];
   bilan: string;
