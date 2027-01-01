@@ -13,6 +13,10 @@ os.environ["TEACHER_PIN"] = "2026"
 os.environ["LANGUAGE_ADAPTER"] = "mock"
 os.environ["LLM_PROVIDER"] = "fallback"
 
+from app.auth.rate_limit import limiter
+
+limiter.enabled = False
+
 
 def make_student_headers(full_name: str = "Etudiant Test") -> dict[str, str]:
     """Cree un etudiant en base de test et renvoie son en-tete JWT Bearer."""

@@ -1,6 +1,7 @@
 import ast
 import os
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Mapping
@@ -9,6 +10,44 @@ from pathlib import Path
 from app.agents.base import AgentStepTrace
 from app.languages.base import LanguageAdapter
 
+# A19 : liste blanche stricte des modules stdlib/test autorises dans une suite pytest validee
+_ALLOWED_STDLIB_TEST_IMPORTS = frozenset(
+    {
+        "pytest",
+        "unittest",
+        "math",
+        "cmath",
+        "decimal",
+        "fractions",
+        "statistics",
+        "random",
+        "string",
+        "re",
+        "json",
+        "datetime",
+        "collections",
+        "itertools",
+        "functools",
+        "bisect",
+        "heapq",
+        "array",
+        "enum",
+        "dataclasses",
+        "typing",
+        "copy",
+        "numbers",
+        "unicodedata",
+        "csv",
+        "hashlib",
+        "hmac",
+        "base64",
+        "uuid",
+        "textwrap",
+        "difflib",
+        "pprint",
+    }
+)
+_STDLIB_MODULE_NAMES = frozenset(getattr(sys, "stdlib_module_names", frozenset()))
 _FORBIDDEN_PYTEST_IMPORTS = frozenset(
     {
         "os",
@@ -18,6 +57,7 @@ _FORBIDDEN_PYTEST_IMPORTS = frozenset(
         "socket",
         "http",
         "urllib",
+        "urllib3",
         "requests",
         "httpx",
         "aiohttp",
@@ -30,9 +70,23 @@ _FORBIDDEN_PYTEST_IMPORTS = frozenset(
         "selectors",
         "select",
         "ctypes",
+        "_ctypes",
         "cffi",
         "importlib",
         "builtins",
+        "io",
+        "_io",
+        "_posixsubprocess",
+        "codecs",
+        "operator",
+        "zipfile",
+        "tarfile",
+        "gzip",
+        "bz2",
+        "lzma",
+        "logging",
+        "pdb",
+        "bdb",
         "pathlib",
         "glob",
         "tempfile",
@@ -85,6 +139,9 @@ _FORBIDDEN_PYTEST_CALLS = frozenset(
         "vars",
         "breakpoint",
         "input",
+        "__builtins__",
+        "__loader__",
+        "__spec__",
     }
 )
 _FORBIDDEN_PYTEST_DUNDER_ATTRS = frozenset(
@@ -99,7 +156,24 @@ _FORBIDDEN_PYTEST_DUNDER_ATTRS = frozenset(
         "__bases__",
         "__mro__",
         "__code__",
+        "__closure__",
         "__dict__",
+        "__init__",
+        "__new__",
+        "__reduce__",
+        "__reduce_ex__",
+        "__getattribute__",
+        "__setattr__",
+        "__delattr__",
+        "gi_frame",
+        "cr_frame",
+        "ag_frame",
+        "f_globals",
+        "f_locals",
+        "f_builtins",
+        "f_back",
+        "tb_frame",
+        "func_globals",
     }
 )
 _FORBIDDEN_PYTEST_ATTR_CALLS = frozenset(
@@ -107,8 +181,21 @@ _FORBIDDEN_PYTEST_ATTR_CALLS = frozenset(
 )
 
 
+def _is_forbidden_pytest_module(module_name: str) -> bool:
+    root = module_name.split(".", 1)[0].strip()
+    if not root:
+        return True
+    if root.startswith("_"):
+        return True
+    if root in _FORBIDDEN_PYTEST_IMPORTS:
+        return True
+    if root in _STDLIB_MODULE_NAMES and root not in _ALLOWED_STDLIB_TEST_IMPORTS:
+        return True
+    return False
+
+
 def _validate_pytest_code_ast(code: str) -> tuple[bool, str | None]:
-    """Validation statique AST stricte avant toute materialisation de tests pytest valides (B07)."""
+    """Validation statique AST stricte avant toute materialisation de tests pytest valides (B07/A19)."""
     if not isinstance(code, str) or not code.strip():
         return False, "Le code pytest validé est vide."
     try:
@@ -123,19 +210,33 @@ def _validate_pytest_code_ast(code: str) -> tuple[bool, str | None]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".", 1)[0]
-                if root in _FORBIDDEN_PYTEST_IMPORTS:
+                if _is_forbidden_pytest_module(alias.name):
                     return False, f"Import interdit détecté : `{root}`."
+                if alias.asname and alias.asname in _FORBIDDEN_PYTEST_CALLS:
+                    return False, f"Alias d'import interdit : `{alias.asname}`."
         elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                return False, "Import relatif interdit dans une suite pytest validée."
             if node.module:
                 root = node.module.split(".", 1)[0]
-                if root in _FORBIDDEN_PYTEST_IMPORTS:
+                if _is_forbidden_pytest_module(node.module):
                     return False, f"Import interdit détecté : `{root}`."
             for alias in node.names:
-                if alias.name in _FORBIDDEN_PYTEST_CALLS or alias.name in _FORBIDDEN_PYTEST_IMPORTS:
+                if (
+                    alias.name in _FORBIDDEN_PYTEST_CALLS
+                    or alias.name in _FORBIDDEN_PYTEST_IMPORTS
+                    or alias.name.startswith("_")
+                ):
                     return False, f"Symbole importé interdit : `{alias.name}`."
+                if alias.asname and alias.asname in _FORBIDDEN_PYTEST_CALLS:
+                    return False, f"Alias d'import interdit : `{alias.asname}`."
         elif isinstance(node, ast.Attribute):
             if node.attr in _FORBIDDEN_PYTEST_DUNDER_ATTRS:
                 return False, f"Accès attribut interdit détecté : `.{node.attr}`."
+        elif isinstance(node, ast.Name):
+            # A19 : bloque toute reference aux appels sensibles (ex. `f = open; f(...)`, `[__import__][0]`)
+            if node.id in _FORBIDDEN_PYTEST_CALLS:
+                return False, f"Référence interdite détectée : `{node.id}`."
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_PYTEST_CALLS:
                 return False, f"Appel interdit détecté : `{node.func.id}()`."
@@ -155,11 +256,12 @@ def _validate_pytest_code_ast(code: str) -> tuple[bool, str | None]:
     return True, None
 
 # Limites de securite pour le snapshot multi-fichiers inspectable par l'enseignant
-_SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
-_SKIP_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock"}
+_SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", "node_modules", ".venv", "venv", "target", ".dart_tool", "vendor"}
+_SKIP_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "cargo.lock", "composer.lock", "pubspec.lock"}
 _ALLOWED_EXTENSIONS = {
     ".py", ".txt", ".md", ".json", ".yml", ".yaml", ".toml", ".cfg", ".ini",
-    ".js", ".ts", ".java", ".c", ".cpp", ".h", ".html", ".css",
+    ".js", ".mjs", ".cjs", ".ts", ".java", ".php", ".dart", ".rs",
+    ".c", ".cpp", ".h", ".html", ".css",
 }
 _MAX_FILES = 25
 _MAX_FILE_BYTES = 65_536
@@ -254,9 +356,10 @@ class SandboxTestAgent:
                 files = capture_repo_files(repo_dir)
                 source_label = "Dépôt cloné"
 
+            adapter_lang = getattr(self.adapter, "language", "python")
             resolved_target = target_file
             if not target_file or target_file.strip().lower() == "auto":
-                detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
+                detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases, language=adapter_lang)
                 resolved_target = detected or "auto"
 
             target_snapshot: str | None = None
@@ -266,7 +369,7 @@ class SandboxTestAgent:
                 except FileNotFoundError:
                     # Si le fichier explicite n'etait pas a la racine, tente l'auto-detection multi-dossiers si des cas existent
                     if public_test_cases:
-                        detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases)
+                        detected = resolve_target_file_in_repo(repo_dir, "auto", public_test_cases, language=adapter_lang)
                         if detected:
                             resolved_target = detected
                             try:
@@ -310,10 +413,12 @@ class SandboxTestAgent:
 
         t0 = time.perf_counter()
         suite_status = (tests_validation_status or "none").strip().lower()
+        adapter_lang = getattr(self.adapter, "language", "python")
         runner = getattr(self.adapter, "runner", None)
-        # Regle stricte : ne JAMAIS executer un brouillon (`draft`) ni une suite non validee.
+        # Regle stricte (A18) : pytest valide uniquement pour Python, jamais sur brouillon (`draft`).
         can_run_validated_pytest = bool(
-            suite_status == "validated"
+            adapter_lang == "python"
+            and suite_status == "validated"
             and isinstance(validated_tests_code, str)
             and validated_tests_code.strip()
             and runner is not None

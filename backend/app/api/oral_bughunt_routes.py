@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.agents.base import record_agent_trace
@@ -128,7 +129,7 @@ def start_bug_hunt(
         existing = state.get("bug_hunt")
 
         if isinstance(existing, dict) and existing.get("buggy_code"):
-            if sub.challenge_started_at is None and current_user.role == "student":
+            if sub.challenge_started_at is None and (current_user.role == "student" or sub.student_id is None):
                 sub.challenge_started_at = datetime.now(timezone.utc)
                 db.commit()
             remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
@@ -178,7 +179,9 @@ def start_bug_hunt(
             else None
         )
         public_cases = _parse_json_list(getattr(assignment, "public_test_cases_json", None))
-        agent = BugHuntAgent(get_language_adapter(docker_image=target_image))
+        agent = BugHuntAgent(
+            get_language_adapter(docker_image=target_image, language=assignment.language or "python")
+        )
         try:
             hunt_data, trace = agent.generate_bug_hunt(
                 source_code=source_code,
@@ -189,7 +192,7 @@ def start_bug_hunt(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        if sub.challenge_started_at is None and current_user.role == "student":
+        if sub.challenge_started_at is None and (current_user.role == "student" or sub.student_id is None):
             sub.challenge_started_at = datetime.now(timezone.utc)
 
         hunt_data["attempts_used"] = prior_attempts
@@ -241,6 +244,20 @@ def submit_bug_hunt(
                 detail="Démarrez d'abord le mode Injection de Bug avant de soumettre une réparation.",
             )
 
+        # A14 : bloque si le chronometre n'a jamais ete demarre (ex: pre-lancement par un enseignant)
+        if sub.challenge_started_at is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Vous devez d'abord ouvrir le mode Bug Hunt afin de démarrer le chronomètre avant de soumettre une réparation.",
+            )
+
+        # A14 : bloque toute nouvelle tentative une fois le bug deja repare (empeche l'ecrasement de fixed=True)
+        if hunt_data.get("fixed") is True:
+            raise HTTPException(
+                status_code=409,
+                detail="Ce défi Bug Hunt a déjà été résolu avec succès (100 %). Aucune nouvelle tentative n'est nécessaire.",
+            )
+
         remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
         if remaining <= 0:
             raise HTTPException(
@@ -255,20 +272,37 @@ def submit_bug_hunt(
                 detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}).",
             )
 
-        # B11 : reservation atomique de la tentative avant execution sandbox
+        # B11 & A43 : reservation atomique en base avant execution sandbox
         next_attempts = attempts + 1
+        upd = db.execute(
+            update(Submission)
+            .where(
+                Submission.id == submission_id,
+                (Submission.challenge_attempts < MAX_CHALLENGE_ATTEMPTS)
+                | (Submission.challenge_attempts.is_(None)),
+            )
+            .values(challenge_attempts=next_attempts)
+        )
+        if upd.rowcount == 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}).",
+            )
         hunt_data["attempts_used"] = next_attempts
         state["bug_hunt"] = hunt_data
         save_examiner_state(sub, state)
-        sub.challenge_attempts = max(sub.challenge_attempts or 0, next_attempts)
         db.commit()
+        db.refresh(sub)
 
         target_image = (
             assignment.docker_image
             if (assignment.image_status == "ready" and assignment.docker_image)
             else None
         )
-        agent = BugHuntAgent(get_language_adapter(docker_image=target_image))
+        agent = BugHuntAgent(
+            get_language_adapter(docker_image=target_image, language=assignment.language or "python")
+        )
         eval_res, trace = agent.evaluate_fix(
             buggy_code=hunt_data["buggy_code"],
             repaired_code=payload.code,
@@ -280,7 +314,7 @@ def submit_bug_hunt(
         fresh_state = load_examiner_state(sub)
         fresh_hunt = fresh_state.get("bug_hunt") if isinstance(fresh_state.get("bug_hunt"), dict) else hunt_data
         fresh_hunt["attempts_used"] = next_attempts
-        fresh_hunt["fixed"] = bool(eval_res["fixed"])
+        fresh_hunt["fixed"] = bool(fresh_hunt.get("fixed") or eval_res["fixed"])
         fresh_hunt["last_diff"] = eval_res["diff"]
         fresh_hunt["last_result"] = {
             "passed": eval_res["tests_passed"],

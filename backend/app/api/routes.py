@@ -4,21 +4,23 @@ import io
 import json
 import logging
 import re
+import textwrap
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import StreamingResponse
-from sqlalchemy import select
+from fastapi.responses import Response, StreamingResponse
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agents.base import record_agent_trace
 from app.agents.challenge_agent import ChallengeEvaluatorAgent
 from app.agents.diagnostic_agent import DiagnosticScoringAgent
-from app.agents.examiner_agent import ExaminerAgent, load_examiner_state
+from app.agents.examiner_agent import ExaminerAgent, load_examiner_state, save_examiner_state
 from app.api.schemas import (
     AgentTraceItem,
     AnswersSubmit,
@@ -62,7 +64,8 @@ from app.config import (
 )
 from app.db.database import get_db
 from app.db.models import Answer, Assignment, ClassRoom, Question, Report, Submission, User
-from app.orchestrator import get_language_adapter, get_llm_client, process_submission_pipeline
+from app.jobs.submission_queue import enqueue_submission
+from app.orchestrator import get_language_adapter, get_llm_client
 from app.reports.builder import (
     extract_requirements_coverage,
     extract_test_errors,
@@ -76,6 +79,8 @@ from app.sandbox.image_builder import (
     make_tp_image_tag,
     validate_dependencies,
 )
+from app.services.submission_service import create_submission_record
+from app.services.json_validation import parse_json_list
 
 router = APIRouter(prefix="/api", tags=["CodeCheck"])
 logger = logging.getLogger("codecheck.routes")
@@ -88,13 +93,7 @@ def _slugify_tp_id(title: str) -> str:
 
 
 def _parse_json_list(raw: str | None) -> list:
-    if not raw:
-        return []
-    try:
-        data = json.loads(raw)
-        return data if isinstance(data, list) else []
-    except json.JSONDecodeError:
-        return []
+    return parse_json_list(raw)
 
 
 def _serialize_assignment(a: Assignment, *, include_build_log: bool = False) -> AssignmentOut:
@@ -234,8 +233,21 @@ def create_assignment(
     if db.get(Assignment, tp_id):
         raise HTTPException(status_code=409, detail=f"Un TP avec l'identifiant `{tp_id}` existe déjà.")
 
+    from app.languages.registry import (
+        allowed_extensions_for_language,
+        get_default_docker_image,
+        get_language_spec,
+        normalize_language,
+    )
+
     try:
-        validated_deps = validate_dependencies(payload.dependencies)
+        norm_language = normalize_language(payload.language)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    lang_spec = get_language_spec(norm_language)
+    try:
+        validated_deps = validate_dependencies(payload.dependencies, language=norm_language)
     except DependencyValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -244,14 +256,21 @@ def create_assignment(
         safe_target_file = "auto"
     else:
         try:
-            safe_target_file = normalize_safe_relpath(raw_target, require_py=True)
+            safe_target_file = normalize_safe_relpath(
+                raw_target,
+                require_py=False,
+                allowed_extensions=allowed_extensions_for_language(norm_language),
+            )
         except ValueError as exc:
             raise HTTPException(
                 status_code=400,
-                detail=f"Chemin du fichier cible invalide (`{raw_target}`). Laissez vide (auto) ou saisissez ex. `stats.py` / `src/panier.py`.",
+                detail=(
+                    f"Chemin du fichier cible invalide (`{raw_target}`) pour {lang_spec.label}. "
+                    f"Laissez vide (auto) ou saisissez ex. `{lang_spec.default_target_file}`."
+                ),
             ) from exc
 
-    if safe_target_file != "stats.py" and len(payload.public_test_cases) == 0:
+    if (norm_language != "python" or safe_target_file != "stats.py") and len(payload.public_test_cases) == 0:
         raise HTTPException(
             status_code=400,
             detail=(
@@ -278,12 +297,13 @@ def create_assignment(
         )
 
     has_custom_deps = len(validated_deps) > 0
-    docker_image = make_tp_image_tag(tp_id) if has_custom_deps else SANDBOX_DOCKER_IMAGE
+    base_lang_image = get_default_docker_image(norm_language)
+    docker_image = make_tp_image_tag(tp_id) if has_custom_deps else base_lang_image
     image_status = "building" if has_custom_deps else "ready"
     image_build_log = (
         f"Construction de l'image Docker en cours ({', '.join(validated_deps)})..."
         if has_custom_deps
-        else "Image sandbox standard prête."
+        else f"Image sandbox {lang_spec.label} standard prête (`{base_lang_image}`)."
     )
 
     # Reutilise par defaut le dossier de tests Python tp1 pour que le nouveau TP soit testable immediatement
@@ -297,7 +317,7 @@ def create_assignment(
         title=payload.title.strip(),
         description=payload.description.strip(),
         instructions=payload.instructions.strip(),
-        language=payload.language.strip().lower() or "python",
+        language=norm_language,
         public_tests_path=str((default_tp_dir / "tests_publics").resolve()),
         hidden_tests_path=str((default_tp_dir / "tests_caches").resolve()),
         challenge_prompt=(
@@ -330,7 +350,7 @@ def create_assignment(
     db.refresh(assignment)
 
     if has_custom_deps:
-        background_tasks.add_task(build_assignment_image, tp_id, validated_deps)
+        background_tasks.add_task(build_assignment_image, tp_id, validated_deps, language=norm_language)
 
     return _serialize_assignment(assignment, include_build_log=True)
 
@@ -354,21 +374,59 @@ def rebuild_assignment_image(
             detail="Une construction d'image Docker est déjà en cours pour ce TP.",
         )
 
+    from app.languages.registry import get_default_docker_image
+
     deps = _parse_json_list(assignment.dependencies_json)
+    tp_lang = assignment.language or "python"
     if not deps:
-        assignment.docker_image = SANDBOX_DOCKER_IMAGE
-        assignment.image_status = "ready"
-        assignment.image_build_log = "Image sandbox standard prête."
+        default_img = get_default_docker_image(tp_lang)
+        upd = db.execute(
+            update(Assignment)
+            .where(
+                Assignment.id == assignment.id,
+                Assignment.teacher_id == teacher.id,
+                (Assignment.image_status != "building") | (Assignment.image_status.is_(None)),
+            )
+            .values(
+                docker_image=default_img,
+                image_status="ready",
+                image_build_log=f"Image sandbox standard prête (`{default_img}`).",
+            )
+        )
+        if upd.rowcount == 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Une construction d'image Docker est déjà en cours pour ce TP.",
+            )
         db.commit()
         db.refresh(assignment)
         return _serialize_assignment(assignment, include_build_log=True)
 
-    assignment.docker_image = make_tp_image_tag(assignment.id)
-    assignment.image_status = "building"
-    assignment.image_build_log = f"Reconstruction de l'image Docker en cours ({', '.join(deps)})..."
+    # A74 : verrou atomique en base (empeche 2 rebuilds concurrents)
+    new_tag = make_tp_image_tag(assignment.id)
+    upd = db.execute(
+        update(Assignment)
+        .where(
+            Assignment.id == assignment.id,
+            Assignment.teacher_id == teacher.id,
+            (Assignment.image_status != "building") | (Assignment.image_status.is_(None)),
+        )
+        .values(
+            docker_image=new_tag,
+            image_status="building",
+            image_build_log=f"Reconstruction de l'image Docker en cours ({', '.join(deps)})...",
+        )
+    )
+    if upd.rowcount == 0:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Une construction d'image Docker est déjà en cours pour ce TP.",
+        )
     db.commit()
     db.refresh(assignment)
-    background_tasks.add_task(build_assignment_image, assignment.id, deps)
+    background_tasks.add_task(build_assignment_image, assignment.id, deps, language=tp_lang)
     return _serialize_assignment(assignment, include_build_log=True)
 
 
@@ -389,35 +447,15 @@ def create_submission(
             detail="Vous ne pouvez soumettre ou tester que sur vos propres TP.",
         )
 
-    if assignment.image_status == "building":
-        raise HTTPException(
-            status_code=409,
-            detail="L'environnement Docker de ce TP est encore en cours de construction. Réessayez dans quelques instants.",
-        )
-    if assignment.image_status == "failed":
-        raise HTTPException(
-            status_code=409,
-            detail="La construction de l'environnement Docker de ce TP a échoué. Contactez votre enseignant.",
-        )
-
-    student_name = payload.student_name.strip() or current_user.full_name
-    if not student_name:
-        raise HTTPException(status_code=400, detail="Le nom de l'étudiant est requis.")
-
-    sub_id = str(uuid.uuid4())
-    submission = Submission(
-        id=sub_id,
-        assignment_id=payload.assignment_id,
-        student_id=current_user.id if current_user.role == "student" else None,
-        student_name=student_name,
+    submission = create_submission_record(
+        db,
+        assignment=assignment,
         repo_url=str(payload.repo_url),
-        status="queued",
+        student_name=payload.student_name,
+        current_user=current_user,
     )
-    db.add(submission)
-    db.commit()
-
-    background_tasks.add_task(process_submission_pipeline, sub_id)
-    return SubmissionCreated(submission_id=sub_id, status="queued")
+    enqueue_submission(submission.id, background_tasks)
+    return SubmissionCreated(submission_id=submission.id, status="queued")
 
 
 # Upload securise d'un dossier local (webkitdirectory) ou archive .zip pour un TP
@@ -485,23 +523,18 @@ async def create_submission_upload(
     except UploadSecurityError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    sub_id = str(uuid.uuid4())
     archive_label = (files[0].filename or "dossier") if files else "dossier"
     safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", archive_label)[:80]
-    submission = Submission(
-        id=sub_id,
-        assignment_id=assignment_id,
-        student_id=current_user.id if current_user.role == "student" else None,
-        student_name=effective_name,
+    submission = create_submission_record(
+        db,
+        assignment=assignment,
         repo_url=f"upload://{safe_label}",
+        student_name=effective_name,
+        current_user=current_user,
         files_snapshot_json=json.dumps(captured_files, ensure_ascii=False),
-        status="queued",
     )
-    db.add(submission)
-    db.commit()
-
-    background_tasks.add_task(process_submission_pipeline, sub_id)
-    return SubmissionCreated(submission_id=sub_id, status="queued")
+    enqueue_submission(submission.id, background_tasks)
+    return SubmissionCreated(submission_id=submission.id, status="queued")
 
 
 # Vue protegee : liste les soumissions (strictement authentifiee — isolation par enseignant ou etudiant)
@@ -672,6 +705,8 @@ def _extract_function_snippet(
 
 
 def _effective_target_file(sub: Submission, assignment: Assignment | None) -> str:
+    from app.languages.registry import allowed_extensions_for_language, get_language_spec, normalize_language
+
     configured = (assignment.challenge_target_file if assignment else "") or ""
     if configured.strip() and configured.strip().lower() != "auto":
         return configured.strip()
@@ -684,17 +719,20 @@ def _effective_target_file(sub: Submission, assignment: Assignment | None) -> st
                     return rt
         except json.JSONDecodeError:
             pass
+    tp_lang = normalize_language(assignment.language if assignment else "python")
+    lang_exts = allowed_extensions_for_language(tp_lang)
     if sub.files_snapshot_json:
         try:
             parsed = json.loads(sub.files_snapshot_json)
             if isinstance(parsed, list):
                 for entry in parsed:
                     p = str(entry.get("path", "")) if isinstance(entry, dict) else ""
-                    if p.endswith(".py") and not Path(p).name.startswith("test_"):
+                    lname = Path(p).name.lower()
+                    if p.lower().endswith(lang_exts) and not lname.startswith("test_") and not lname.endswith(("_test.py", ".test.js", "test.java", "_test.dart")):
                         return p
         except json.JSONDecodeError:
             pass
-    return "main.py"
+    return get_language_spec(tp_lang).default_target_file
 
 
 def _resolve_file_source(sub: Submission, target_file: str) -> str | None:
@@ -713,26 +751,36 @@ def _resolve_file_source(sub: Submission, target_file: str) -> str | None:
     return sub.source_code_snapshot
 
 
-# Renvoie les 3 questions a l'etudiant (avec l'extrait exact du code, sans jamais envoyer correct_answer !)
-@router.get("/submissions/{submission_id}/questions", response_model=list[QuestionPublic])
-def get_questions(
-    submission_id: str,
-    current_user: User = Depends(require_user),
-    db: Session = Depends(get_db),
-):
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    _require_submission_access(sub, current_user, db)
-    if sub.status != "ready":
-        raise HTTPException(status_code=409, detail=f"Questions non disponibles (statut : {sub.status}).")
+def _is_active_student_bug_hunt(
+    sub: Submission,
+    current_user: User,
+    ex_state: dict | None = None,
+) -> bool:
+    """Retourne True si un Bug Hunt est actif pour un etudiant (doit masquer le code original intact — A05)."""
+    if current_user.role == "teacher":
+        return False
+    state = ex_state if isinstance(ex_state, dict) else load_examiner_state(sub)
+    bug_hunt = state.get("bug_hunt") if isinstance(state, dict) else None
+    if not (isinstance(bug_hunt, dict) and bool(bug_hunt.get("buggy_code"))):
+        return False
+    if bug_hunt.get("fixed"):
+        return False
+    remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+    attempts_used = max(int(bug_hunt.get("attempts_used") or 0), int(sub.challenge_attempts or 0))
+    return remaining > 0 and attempts_used < MAX_CHALLENGE_ATTEMPTS
 
+
+def _build_questions_public(sub: Submission, current_user: User) -> list[QuestionPublic]:
+    hide_code = _is_active_student_bug_hunt(sub, current_user)
     result: list[QuestionPublic] = []
     for q in sub.questions:
-        file_src = _resolve_file_source(sub, q.target_file)
-        snippet, start_line = _extract_function_snippet(
-            file_src, q.target_function, q.target_lineno
-        )
+        if hide_code:
+            snippet, start_line = "", 1
+        else:
+            file_src = _resolve_file_source(sub, q.target_file)
+            snippet, start_line = _extract_function_snippet(
+                file_src, q.target_function, q.target_lineno
+            )
         result.append(
             QuestionPublic(
                 question_id=q.id,
@@ -748,6 +796,150 @@ def get_questions(
             )
         )
     return result
+
+
+# Renvoie les 3 questions a l'etudiant (avec l'extrait exact du code, sans jamais envoyer correct_answer !)
+@router.get("/submissions/{submission_id}/questions", response_model=list[QuestionPublic])
+def get_questions(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        _require_submission_access(sub, current_user, db)
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Questions non disponibles (statut : {sub.status}).")
+        return _build_questions_public(sub, current_user)
+
+
+# Genere a la demande les 3 familles QLC Nouvelle Generation (Mutation, Chasse au bug, Iterations prouves en sandbox)
+@router.post("/submissions/{submission_id}/questions/nextgen", response_model=list[QuestionPublic])
+def generate_nextgen_questions_for_submission(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    import shutil
+    import tempfile
+    import time
+
+    from app.agents.base import AgentStepTrace
+    from app.agents.question_agent import analyze_repo_python_files
+    from app.languages.registry import allowed_extensions_for_language, normalize_language
+    from app.questions.generator import generate_qlc_questions
+    from app.sandbox.docker_runner import materialize_workspace_files
+
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        assignment, _ = _require_submission_access(sub, current_user, db)
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
+        if any(q.answer is not None for q in sub.questions):
+            raise HTTPException(
+                status_code=409,
+                detail="Vos réponses sont déjà enregistrées et verrouillées : impossible de régénérer les questions.",
+            )
+        ex_state = load_examiner_state(sub)
+        if ex_state.get("status") == "concluded" or len(ex_state.get("history") or []) > 0:
+            raise HTTPException(
+                status_code=409,
+                detail="L'entretien adaptatif Examinateur est déjà engagé pour cette soumission.",
+            )
+
+        # A72 : idempotent meme lorsque la generation nextgen a du se replier sur des questions classiques
+        nextgen_types = {"mutation_impact", "bug_hunt_input", "loop_iteration_count"}
+        if ex_state.get("nextgen_qlc_generated") or any(q.type in nextgen_types for q in sub.questions):
+            return _build_questions_public(sub, current_user)
+
+        tp_lang = normalize_language(assignment.language if assignment else "python")
+        effective_target = _effective_target_file(sub, assignment)
+        source_code = sub.source_code_snapshot or _resolve_file_source(sub, effective_target) or ""
+        if not source_code.strip():
+            raise HTTPException(status_code=409, detail="Aucun code source disponible pour générer les QLC.")
+
+        repo_files = _parse_json_list(sub.files_snapshot_json)
+        functions, sources_by_file = analyze_repo_python_files(
+            target_file=effective_target,
+            target_source=source_code,
+            repo_files=repo_files,
+            language=tp_lang,
+        )
+        if not functions:
+            raise HTTPException(status_code=409, detail="Aucune fonction analysable trouvée dans le dépôt.")
+
+        target_image = (
+            assignment.docker_image
+            if (assignment and assignment.image_status == "ready" and assignment.docker_image)
+            else None
+        )
+        adapter = get_language_adapter(docker_image=target_image, language=tp_lang)
+        public_cases = _parse_json_list(getattr(assignment, "public_test_cases_json", None)) if assignment else []
+
+        t0 = time.perf_counter()
+        tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_qlc_ng_"))
+        try:
+            exts = allowed_extensions_for_language(tp_lang)
+            # A72 : utilise `not repo_files` (gere le cas `files_snapshot_json == "[]"`)
+            use_override = not bool(repo_files)
+            materialize_workspace_files(
+                tmp_dir,
+                files_snapshot_json=sub.files_snapshot_json,
+                override_relpath=effective_target if use_override else None,
+                override_content=source_code if use_override else None,
+                allowed_override_extensions=exts,
+            )
+            generated = generate_qlc_questions(
+                repo_dir=tmp_dir,
+                target_file=effective_target,
+                source_code=source_code,
+                functions=functions,
+                adapter=adapter,
+                llm=get_llm_client(),
+                assignment_id=assignment.id if assignment else None,
+                public_test_cases=public_cases,
+                sources_by_file=sources_by_file,
+                qlc_mode="nextgen",
+            )
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        if not generated:
+            raise HTTPException(status_code=409, detail="Impossible de prouver des questions QLC sur ce dépôt.")
+
+        # Remplace les anciennes questions non repondues par la suite QLC nouvelle generation
+        for old_q in list(sub.questions):
+            db.delete(old_q)
+        db.flush()
+        for q_data in generated:
+            db.add(Question(submission_id=sub.id, **q_data))
+
+        ex_state["nextgen_qlc_generated"] = True
+        save_examiner_state(sub, ex_state)
+
+        families = sorted({q["type"] for q in generated})
+        record_agent_trace(
+            sub,
+            AgentStepTrace(
+                agent="QLCNextGenAgent",
+                role="Génération QLC Nouvelle Génération prouvées par exécution (Mutation, Chasse au bug, Itérations)",
+                action="generate_nextgen_qlc",
+                status="ok",
+                duration_ms=max(1, int((time.perf_counter() - t0) * 1000)),
+                summary=f"{len(generated)} question(s) QLC nouvelle génération prouvées en sandbox ({', '.join(families)}).",
+                uses_llm=False,
+            ),
+        )
+        db.commit()
+        db.refresh(sub)
+
+        return _build_questions_public(sub, current_user)
 
 
 # Enregistre les reponses de l'etudiant (verrouille definitivement apres soumission : modification interdite)
@@ -854,51 +1046,49 @@ def get_challenge(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    assignment, _ = _require_submission_access(sub, current_user, db)
-    if not assignment:
-        raise HTTPException(status_code=404, detail="TP introuvable.")
-    # B35 : refuse d'ouvrir le defi avant la fin du pipeline (queued/testing/analyzing/failed)
-    if sub.status != "ready":
-        raise HTTPException(status_code=409, detail=f"Défi non disponible (statut : {sub.status}).")
+    # A05 : protege GET /challenge par le verrou par soumission + expire_all (empeche la race condition avec Bug Hunt)
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        assignment, _ = _require_submission_access(sub, current_user, db)
+        if not assignment:
+            raise HTTPException(status_code=404, detail="TP introuvable.")
+        # B35 : refuse d'ouvrir le defi avant la fin du pipeline (queued/testing/analyzing/failed)
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Défi non disponible (statut : {sub.status}).")
 
-    # B35 : seule l'ouverture par l'etudiant demarre le chronometre officiel du defi
-    if sub.challenge_started_at is None and current_user.role == "student":
-        sub.challenge_started_at = datetime.now(timezone.utc)
-        db.commit()
-        db.refresh(sub)
+        # B35 & A44 : demarre le chrono pour l'etudiant OU pour la soumission de test d'un enseignant (student_id is None)
+        if sub.challenge_started_at is None and (current_user.role == "student" or sub.student_id is None):
+            sub.challenge_started_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(sub)
 
-    remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+        remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
 
-    # Anti-triche Bug Hunt : une fois le mode Bug Hunt demarre, ne jamais exposer
-    # le code original intact a l'etudiant via GET /challenge tant que le Bug Hunt est actif.
-    ex_state = load_examiner_state(sub)
-    bug_hunt = ex_state.get("bug_hunt")
-    bug_hunt_active = isinstance(bug_hunt, dict) and bool(bug_hunt.get("buggy_code"))
-    starter_code = sub.challenge_submitted_code or sub.source_code_snapshot or ""
-    if (
-        bug_hunt_active
-        and current_user.role != "teacher"
-        and not bug_hunt.get("fixed")
-        and remaining > 0
-        and (bug_hunt.get("attempts_used") or 0) < MAX_CHALLENGE_ATTEMPTS
-    ):
-        starter_code = str(bug_hunt["buggy_code"])
+        # Anti-triche Bug Hunt : une fois le mode Bug Hunt demarre, ne jamais exposer
+        # le code original intact a l'etudiant via GET /challenge tant que le Bug Hunt est actif.
+        ex_state = load_examiner_state(sub)
+        bug_hunt = ex_state.get("bug_hunt")
+        bug_hunt_active = isinstance(bug_hunt, dict) and bool(bug_hunt.get("buggy_code"))
+        starter_code = sub.challenge_submitted_code or sub.source_code_snapshot or ""
+        if _is_active_student_bug_hunt(sub, current_user, ex_state):
+            starter_code = str(bug_hunt["buggy_code"])
 
-    effective_target = _effective_target_file(sub, assignment)
-    return ChallengeResponse(
-        prompt=assignment.challenge_prompt,
-        target_file=effective_target,
-        starter_code=starter_code,
-        time_limit_seconds=CHALLENGE_TIME_LIMIT_SECONDS,
-        remaining_seconds=remaining,
-        expired=(remaining <= 0),
-        attempts_used=sub.challenge_attempts or 0,
-        max_attempts=MAX_CHALLENGE_ATTEMPTS,
-        bug_hunt_active=bug_hunt_active,
-    )
+        effective_target = _effective_target_file(sub, assignment)
+        return ChallengeResponse(
+            prompt=assignment.challenge_prompt,
+            target_file=effective_target,
+            language=assignment.language or "python",
+            starter_code=starter_code,
+            time_limit_seconds=CHALLENGE_TIME_LIMIT_SECONDS,
+            remaining_seconds=remaining,
+            expired=(remaining <= 0),
+            attempts_used=sub.challenge_attempts or 0,
+            max_attempts=MAX_CHALLENGE_ATTEMPTS,
+            bug_hunt_active=bug_hunt_active,
+        )
 
 
 # Soumission du code modifie -> exige l'ouverture prealable du defi + limite les essais + lance tests caches
@@ -932,6 +1122,15 @@ def submit_challenge(
                 detail="Le mode Bug Hunt est actif pour cette soumission : soumettez votre réparation dans l'onglet Bug Hunt.",
             )
 
+        # A45 : interdit de re-soumettre si le defi est deja reussi a 100 %
+        old_total = int(sub.challenge_total or 0)
+        old_passed = int(sub.challenge_passed or 0)
+        if old_total > 0 and old_passed >= old_total:
+            raise HTTPException(
+                status_code=409,
+                detail="Ce défi a déjà été réussi à 100 %. Aucune nouvelle tentative n'est nécessaire.",
+            )
+
         remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
         if remaining <= 0:
             raise HTTPException(
@@ -949,9 +1148,24 @@ def submit_challenge(
         if not assignment:
             raise HTTPException(status_code=404, detail="TP introuvable.")
 
-        # B11 : reservation atomique de la tentative avant l'execution sandbox (anti-race condition)
-        sub.challenge_attempts = attempts + 1
+        # B11 & A43 : reservation atomique en base avant l'execution sandbox (anti-race multi-worker)
+        upd = db.execute(
+            update(Submission)
+            .where(
+                Submission.id == submission_id,
+                (Submission.challenge_attempts < MAX_CHALLENGE_ATTEMPTS)
+                | (Submission.challenge_attempts.is_(None)),
+            )
+            .values(challenge_attempts=attempts + 1)
+        )
+        if upd.rowcount == 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}) pour ce défi.",
+            )
         db.commit()
+        db.refresh(sub)
 
         target_image = (
             assignment.docker_image
@@ -960,7 +1174,9 @@ def submit_challenge(
         )
         effective_target = _effective_target_file(sub, assignment)
         hidden_cases = _parse_json_list(getattr(assignment, "hidden_test_cases_json", None))
-        challenge_agent = ChallengeEvaluatorAgent(get_language_adapter(docker_image=target_image))
+        challenge_agent = ChallengeEvaluatorAgent(
+            get_language_adapter(docker_image=target_image, language=assignment.language or "python")
+        )
         res, trace = challenge_agent.evaluate(
             modified_code=payload.code,
             target_file=effective_target,
@@ -969,11 +1185,15 @@ def submit_challenge(
             files_snapshot_json=sub.files_snapshot_json,
         )
 
-        passed_count = res.get("passed", 0)
-        total_count = res.get("total", 0)
-        sub.challenge_submitted_code = payload.code
-        sub.challenge_passed = passed_count
-        sub.challenge_total = total_count
+        # A45 : ne remplace le score/code que si le nouveau ratio est strictement meilleur (ou 1er resultat)
+        passed_count = int(res.get("passed", 0) or 0)
+        total_count = int(res.get("total", 0) or 0)
+        old_ratio = (old_passed / old_total) if old_total > 0 else -1.0
+        new_ratio = (passed_count / total_count) if total_count > 0 else 0.0
+        if old_total == 0 or new_ratio > old_ratio:
+            sub.challenge_submitted_code = payload.code
+            sub.challenge_passed = passed_count
+            sub.challenge_total = total_count
         record_agent_trace(sub, trace)
         db.commit()
 
@@ -1030,6 +1250,17 @@ def get_report(
         visible_explanation = visible_explanation.split("\n\nSignal contextuel (Mode Audit)", 1)[0]
 
     req_coverage_raw, cov_summary_raw = extract_requirements_coverage(sub.tests_raw_json)
+    ex_state_for_report = load_examiner_state(sub)
+    typing_proof_raw = (
+        ex_state_for_report.get("vscode_typing_proof")
+        if isinstance(ex_state_for_report, dict)
+        else None
+    )
+    exam_telemetry_raw = (
+        ex_state_for_report.get("exam_telemetry")
+        if (is_owning_teacher and isinstance(ex_state_for_report, dict))
+        else None
+    )
     return ReportResponse(
         report_id=report.id,
         submission_id=sub.id,
@@ -1053,13 +1284,276 @@ def get_report(
         oral_sheet=OralSheetOut(**build_oral_sheet(sub)) if is_owning_teacher else None,
         requirements_coverage=[RequirementCoverageItemOut(**item) for item in req_coverage_raw],
         coverage_summary=CoverageSummaryOut(**cov_summary_raw) if cov_summary_raw else None,
+        vscode_typing_proof=typing_proof_raw if isinstance(typing_proof_raw, dict) else None,
+        exam_telemetry=exam_telemetry_raw if isinstance(exam_telemetry_raw, dict) else None,
     )
 
 
-def _serialize_examiner_state(sub_id: str, state: dict) -> ExaminerStateResponse:
+def _pdf_escape_winansi(text: str) -> bytes:
+    """Encode une chaine Unicode en WinAnsi (cp1252) et echappe les caracteres speciaux PDF."""
+    cleaned = (
+        (text or "")
+        .replace("\r\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("\t", "  ")
+        .replace("→", "->")
+        .replace("←", "<-")
+        .replace("≥", ">=")
+        .replace("≤", "<=")
+        .replace("≠", "!=")
+        .replace("•", "-")
+        .replace("✓", "[OK]")
+        .replace("✗", "[KO]")
+        .replace("—", "-")
+        .replace("–", "-")
+    )
+    raw = cleaned.encode("cp1252", errors="replace")
+    out = bytearray()
+    for b in raw:
+        if b in (0x5C, 0x28, 0x29):  # \, (, )
+            out.append(0x5C)
+            out.append(b)
+        elif b < 0x20:
+            out.append(0x20)
+        else:
+            out.append(b)
+    return bytes(out)
+
+
+def _build_report_pdf_bytes(sections: list[tuple[str, bool]]) -> bytes:
+    """Genere un document PDF 1.4 valide en Python pur (0 dependance externe, multi-pages A4 — A07)."""
+    pages_ops: list[list[bytes]] = []
+    current_ops: list[bytes] = []
+    y = 792
+    min_y = 56
+    left_margin = 48
+
+    def _new_page() -> None:
+        nonlocal current_ops, y
+        if current_ops:
+            pages_ops.append(current_ops)
+        current_ops = []
+        y = 792
+
+    for text_line, is_heading in sections:
+        if text_line == "":
+            y -= 8
+            if y < min_y:
+                _new_page()
+            continue
+        font_name = b"/F2" if is_heading else b"/F1"
+        font_size = 12 if is_heading else 10
+        line_step = 18 if is_heading else 14
+        wrap_width = 74 if is_heading else 88
+
+        wrapped = textwrap.wrap(text_line, width=wrap_width) or [""]
+        for sub_line in wrapped:
+            if y < min_y:
+                _new_page()
+            escaped = _pdf_escape_winansi(sub_line)
+            current_ops.append(
+                b"BT "
+                + font_name
+                + f" {font_size} Tf {left_margin} {y} Td (".encode("ascii")
+                + escaped
+                + b") Tj ET"
+            )
+            y -= line_step
+
+    if current_ops or not pages_ops:
+        pages_ops.append(current_ops)
+
+    objects: list[bytes] = []
+    num_pages = len(pages_ops)
+    kids_refs = " ".join(f"{5 + 2 * i} 0 R" for i in range(num_pages))
+
+    # 1: Catalog, 2: Pages, 3: Helvetica, 4: Helvetica-Bold
+    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
+    objects.append(f"<< /Type /Pages /Kids [{kids_refs}] /Count {num_pages} >>".encode("ascii"))
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>")
+
+    for i, ops in enumerate(pages_ops):
+        content_obj_id = 6 + 2 * i
+        stream = b"\n".join(ops)
+        page_dict = (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> "
+            f"/Contents {content_obj_id} 0 R >>"
+        ).encode("ascii")
+        content_obj = (
+            f"<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+            + stream
+            + b"\nendstream"
+        )
+        objects.append(page_dict)
+        objects.append(content_obj)
+
+    buf = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets: list[int] = [0]
+    for obj_idx, obj_body in enumerate(objects, start=1):
+        offsets.append(len(buf))
+        buf.extend(f"{obj_idx} 0 obj\n".encode("ascii"))
+        buf.extend(obj_body)
+        buf.extend(b"\nendobj\n")
+
+    xref_offset = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    buf.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+
+    buf.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(buf)
+
+
+# Export PDF officiel du rapport d'evaluation (A07 : memes regles RBAC/visibilite que GET /report)
+@router.get("/submissions/{submission_id}/report/pdf")
+def export_report_pdf(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    sub = db.get(Submission, submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Soumission introuvable.")
+
+    assignment, is_owning_teacher = _require_submission_access(sub, current_user, db)
+
+    diagnostic_agent = DiagnosticScoringAgent(get_llm_client())
+    report = diagnostic_agent.build_report(db, sub)
+    complete = is_evaluation_complete(sub)
+
+    raw_flags = json.loads(report.flags_json or "[]")
+    visible_flags = (
+        raw_flags
+        if is_owning_teacher
+        else [f for f in raw_flags if f != "audit_correlation_signal"]
+    )
+    visible_explanation = report.explanation_text or ""
+    if not is_owning_teacher and "\n\nSignal contextuel (Mode Audit)" in visible_explanation:
+        visible_explanation = visible_explanation.split("\n\nSignal contextuel (Mode Audit)", 1)[0]
+
+    suggestions = _parse_json_list(report.refactor_suggestions_json)
+    ex_state = load_examiner_state(sub)
+    typing_proof = ex_state.get("vscode_typing_proof") if isinstance(ex_state, dict) else None
+    exam_telemetry = (
+        ex_state.get("exam_telemetry")
+        if (is_owning_teacher and isinstance(ex_state, dict))
+        else None
+    )
+
+    sections: list[tuple[str, bool]] = [
+        ("CodeCheck — Rapport d'Evaluation", True),
+        ("", False),
+        (f"Etudiant : {sub.student_name}", False),
+        (f"TP : {assignment.title if assignment else sub.assignment_id} ({sub.assignment_id})", False),
+        (f"Soumission : {sub.id}", False),
+        (f"Statut : {sub.status} | Evaluation complete : {'Oui' if complete else 'Non'}", False),
+        (
+            f"Date : {sub.created_at.strftime('%Y-%m-%d %H:%M UTC') if sub.created_at else datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+            False,
+        ),
+        ("", False),
+        ("1. Synthese des scores", True),
+        (f"Tests automatiques : {report.score_tests:.1f} / 40 ({sub.tests_passed}/{sub.tests_total} passes)", False),
+        (f"Questions de comprehension : {report.score_questions:.1f} / 30", False),
+        (f"Defi pratique : {report.score_challenge:.1f} / 30 ({sub.challenge_passed}/{sub.challenge_total})", False),
+        (f"Score total : {report.score_total:.1f} / 100", True),
+    ]
+
+    if report.teacher_validation:
+        sections.append((f"Validation enseignant : {report.teacher_validation}", False))
+    if report.teacher_note:
+        sections.append((f"Note enseignant : {report.teacher_note}", False))
+
+    sections.extend(
+        [
+            ("", False),
+            ("2. Signaux objectifs (flags)", True),
+            (", ".join(str(f) for f in visible_flags) if visible_flags else "Aucun signal particulier.", False),
+            ("", False),
+            ("3. Analyse diagnostique", True),
+            (visible_explanation or "Aucune explication disponible.", False),
+            ("", False),
+            ("4. Recommandations pedagogiques", True),
+        ]
+    )
+    if suggestions:
+        for idx, rec in enumerate(suggestions, start=1):
+            sections.append((f"{idx}. {rec}", False))
+    else:
+        sections.append(("Aucune recommandation supplementaire.", False))
+
+    if sub.questions:
+        sections.extend([("", False), ("5. Questions de comprehension", True)])
+        for idx, q in enumerate(sub.questions, start=1):
+            answered = q.answer is not None
+            reveal = is_owning_teacher or answered
+            status_txt = (
+                ("Correct" if q.answer.is_correct else "Incorrect")
+                if answered
+                else "Non repondu"
+            )
+            sections.append(
+                (f"Q{idx} [{q.target_file}:{q.target_function}] ({status_txt})", False)
+            )
+            if answered:
+                sections.append((f"  Reponse donnee : {q.answer.given_answer}", False))
+            if reveal and q.correct_answer:
+                sections.append((f"  Reponse attendue : {q.correct_answer}", False))
+
+    if is_owning_teacher:
+        oral_sheet = build_oral_sheet(sub)
+        sections.extend([("", False), ("6. Fiche d'oral enseignant (2 min)", True)])
+        sections.append((str(oral_sheet.get("summary") or "Aucun point oral genere."), False))
+        for pt in oral_sheet.get("points") or []:
+            sections.append(
+                (
+                    f"- {pt.get('file')}:{pt.get('function')} (L{pt.get('lineno')}) — {pt.get('suggested_question')}",
+                    False,
+                )
+            )
+
+    if isinstance(typing_proof, dict) and typing_proof.get("summary_fr"):
+        sections.extend([("", False), ("Preuve de redaction VS Code", True)])
+        sections.append((str(typing_proof["summary_fr"]), False))
+
+    if isinstance(exam_telemetry, dict) and exam_telemetry.get("summary_fr"):
+        sections.extend([("", False), ("Telemetrie Salle d'Examen (enseignant)", True)])
+        sections.append((str(exam_telemetry["summary_fr"]), False))
+
+    pdf_bytes = _build_report_pdf_bytes(sections)
+    safe_id = re.sub(r"[^A-Za-z0-9._-]+", "_", sub.id)[:64] or "report"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="rapport_{safe_id}.pdf"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _serialize_examiner_state(
+    sub_id: str,
+    state: dict,
+    *,
+    mask_code_snippet: bool = False,
+) -> ExaminerStateResponse:
     """Serialise l'etat de l'Examinateur sans jamais exposer la reponse attendue d'une question en attente."""
     pending_raw = state.get("pending_question")
     pending = ExaminerPendingQuestion(**pending_raw) if isinstance(pending_raw, dict) else None
+    if pending is not None and mask_code_snippet:
+        pending.code_snippet = ""
+        pending.start_lineno = 1
     history = [
         ExaminerHistoryItem(
             id=str(h.get("id", "")),
@@ -1092,25 +1586,33 @@ def _serialize_examiner_state(sub_id: str, state: dict) -> ExaminerStateResponse
 
 
 _EXAMINER_LOCKS_GUARD = threading.Lock()
-_EXAMINER_LOCKS: dict[str, threading.Lock] = {}
-_MAX_SUBMISSION_LOCKS = 512
+_EXAMINER_LOCKS: dict[str, tuple[threading.RLock, int]] = {}
 
 
-def _get_examiner_lock(submission_id: str) -> threading.Lock:
+# A43 : context manager a compteur de references (elimine tout TOCTOU lors de l'eviction des verrous)
+@contextmanager
+def _get_examiner_lock(submission_id: str):
     with _EXAMINER_LOCKS_GUARD:
-        lock = _EXAMINER_LOCKS.get(submission_id)
-        if lock is None:
-            if len(_EXAMINER_LOCKS) >= _MAX_SUBMISSION_LOCKS:
-                # Eviction bornee des verrous non detenus pour eviter toute fuite memoire (B11)
-                for key in list(_EXAMINER_LOCKS.keys()):
-                    candidate = _EXAMINER_LOCKS[key]
-                    if not candidate.locked():
-                        _EXAMINER_LOCKS.pop(key, None)
-                        if len(_EXAMINER_LOCKS) < _MAX_SUBMISSION_LOCKS // 2:
-                            break
-            lock = threading.Lock()
-            _EXAMINER_LOCKS[submission_id] = lock
-        return lock
+        entry = _EXAMINER_LOCKS.get(submission_id)
+        if entry is None:
+            lock = threading.RLock()
+            _EXAMINER_LOCKS[submission_id] = (lock, 1)
+        else:
+            lock, refcount = entry
+            _EXAMINER_LOCKS[submission_id] = (lock, refcount + 1)
+    lock.acquire()
+    try:
+        yield lock
+    finally:
+        lock.release()
+        with _EXAMINER_LOCKS_GUARD:
+            entry = _EXAMINER_LOCKS.get(submission_id)
+            if entry is not None:
+                cur_lock, refcount = entry
+                if refcount <= 1:
+                    _EXAMINER_LOCKS.pop(submission_id, None)
+                else:
+                    _EXAMINER_LOCKS[submission_id] = (cur_lock, refcount - 1)
 
 
 _get_submission_lock = _get_examiner_lock
@@ -1147,11 +1649,12 @@ def start_examiner(
             else None
         )
         examiner = ExaminerAgent(
-            adapter=get_language_adapter(docker_image=target_image),
+            adapter=get_language_adapter(docker_image=target_image, language=assignment.language or "python"),
             llm=get_llm_client(),
         )
         state = examiner.advance_until_question_or_done(db, sub, assignment)
-        return _serialize_examiner_state(sub.id, state)
+        mask_code = _is_active_student_bug_hunt(sub, current_user, state)
+        return _serialize_examiner_state(sub.id, state, mask_code_snippet=mask_code)
 
 
 @router.get("/submissions/{submission_id}/examiner", response_model=ExaminerStateResponse)
@@ -1160,12 +1663,15 @@ def get_examiner_state(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    sub = db.get(Submission, submission_id)
-    if not sub:
-        raise HTTPException(status_code=404, detail="Soumission introuvable.")
-    _require_submission_access(sub, current_user, db)
-    state = load_examiner_state(sub)
-    return _serialize_examiner_state(sub.id, state)
+    with _get_submission_lock(submission_id):
+        db.expire_all()
+        sub = db.get(Submission, submission_id)
+        if not sub:
+            raise HTTPException(status_code=404, detail="Soumission introuvable.")
+        _require_submission_access(sub, current_user, db)
+        state = load_examiner_state(sub)
+        mask_code = _is_active_student_bug_hunt(sub, current_user, state)
+        return _serialize_examiner_state(sub.id, state, mask_code_snippet=mask_code)
 
 
 @router.post("/submissions/{submission_id}/examiner/answer", response_model=ExaminerStateResponse)
@@ -1203,7 +1709,7 @@ def submit_examiner_answer(
             else None
         )
         examiner = ExaminerAgent(
-            adapter=get_language_adapter(docker_image=target_image),
+            adapter=get_language_adapter(docker_image=target_image, language=assignment.language or "python"),
             llm=get_llm_client(),
         )
         state = examiner.submit_answer(
@@ -1213,7 +1719,8 @@ def submit_examiner_answer(
             given_answer=payload.answer,
             free_text_note=payload.free_text_note,
         )
-        return _serialize_examiner_state(sub.id, state)
+        mask_code = _is_active_student_bug_hunt(sub, current_user, state)
+        return _serialize_examiner_state(sub.id, state, mask_code_snippet=mask_code)
 
 
 # Spec 01 (#18) : signaux neutres de correlation Mode Audit -> TP (strictement reserve au prof proprietaire)

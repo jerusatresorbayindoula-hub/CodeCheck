@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -11,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app import config
 from app.db.database import get_db
-from app.db.models import User
+from app.db.models import RevokedToken, User
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -77,6 +78,7 @@ def create_access_token(
     }
     if extra:
         payload.update(extra)
+    payload["jti"] = secrets.token_urlsafe(16)
 
     h_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
     p_b64 = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -107,6 +109,11 @@ def decode_access_token(token: str) -> dict[str, Any]:
     if int(payload.get("exp", 0)) < int(time.time()):
         raise ValueError("Token JWT expiré.")
     return payload
+
+
+_OAUTH_STATE_LOCK = threading.Lock()
+_CONSUMED_OAUTH_STATES: dict[str, int] = {}
+_MAX_CONSUMED_OAUTH_STATES = 2048
 
 
 # Jeton d'etat signe (anti-CSRF) pour le flux GitHub OAuth
@@ -141,6 +148,29 @@ def verify_oauth_state(state: str, max_age_seconds: int = 600) -> bool:
     return 0 <= (now - ts) <= max_age_seconds
 
 
+def consume_oauth_state(state: str, max_age_seconds: int = 600) -> bool:
+    """Verifie puis consomme de maniere atomique un state OAuth (usage unique anti-rejeu — A50)."""
+    if not verify_oauth_state(state, max_age_seconds=max_age_seconds):
+        return False
+    now = int(time.time())
+    with _OAUTH_STATE_LOCK:
+        # Nettoie les entrees expirees
+        expired_keys = [k for k, exp in _CONSUMED_OAUTH_STATES.items() if exp <= now]
+        for k in expired_keys:
+            _CONSUMED_OAUTH_STATES.pop(k, None)
+        if state in _CONSUMED_OAUTH_STATES:
+            return False
+        if len(_CONSUMED_OAUTH_STATES) >= _MAX_CONSUMED_OAUTH_STATES:
+            # Eviction des plus anciens par expiration
+            oldest = sorted(_CONSUMED_OAUTH_STATES.items(), key=lambda kv: kv[1])[
+                : _MAX_CONSUMED_OAUTH_STATES // 4
+            ]
+            for k, _ in oldest:
+                _CONSUMED_OAUTH_STATES.pop(k, None)
+        _CONSUMED_OAUTH_STATES[state] = now + max_age_seconds
+    return True
+
+
 def get_optional_user(
     authorization: str | None = Header(default=None),
     db: Session = Depends(get_db),
@@ -157,6 +187,9 @@ def get_optional_user(
     user = db.get(User, payload.get("sub"))
     if not user:
         raise HTTPException(status_code=401, detail="Utilisateur introuvable ou session expirée.")
+    jti = payload.get("jti")
+    if jti and db.get(RevokedToken, str(jti)):
+        raise HTTPException(status_code=401, detail="Session révoquée.")
     return user
 
 

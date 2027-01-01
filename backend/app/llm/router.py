@@ -11,8 +11,10 @@ tout en offrant :
 
 from __future__ import annotations
 
+import html
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import asdict
@@ -21,13 +23,33 @@ from typing import Any
 from app import config
 from app.llm.base import LLMResponse, TaskType
 from app.llm.fallback import FallbackLLMClient
-from app.llm.gemini import GeminiLLMClient
+from app.llm.gemini import (
+    ExaminerDecision,
+    FormattedQuestion,
+    GeminiLLMClient,
+    _EXAMINER_SYSTEM_INSTRUCTION,
+    _EXPLANATION_SYSTEM_INSTRUCTION,
+    _QUESTION_SYSTEM_INSTRUCTION,
+    _build_safe_choices,
+)
 from app.llm.providers.byok_client import AnthropicProvider, OpenAIProvider
 from app.llm.providers.deepseek_client import DeepSeekProvider
 from app.llm.providers.groq_client import GroqProvider
 from app.llm.providers.ollama_client import OllamaProvider
 
 logger = logging.getLogger("codecheck.llm.router")
+
+
+def _extract_json_object(raw_text: str) -> str:
+    """Extrait le bloc JSON objet depuis une reponse LLM (avec ou sans balises Markdown)."""
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        return cleaned
+    m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    return m.group(0) if m else cleaned
 
 # Ordre de priorite par tache (Spec 03 Section 3)
 TASK_ROUTING_TABLE: dict[str, tuple[list[str], float]] = {
@@ -64,7 +86,7 @@ class _GeminiProviderAdapter:
 
     @property
     def configured(self) -> bool:
-        return bool(self.api_key and self._client is not None)
+        return bool(self.api_key and self._client is not None and self._client.is_remote_llm)
 
     def complete(self, prompt: str, *, system: str = "", timeout: float = 8.0) -> tuple[str, int, int]:
         if not self.configured or self._client is None:
@@ -113,7 +135,16 @@ class MultiLLMRouter:
         self._cooldown_until: dict[str, float] = {}
         self._latencies: dict[str, list[int]] = {}
         self.last_response: LLMResponse | None = None
-        self.last_chat_used_remote: bool = False
+        self.mode_overridden_at_runtime: bool = False
+        self._thread_local = threading.local()
+
+    @property
+    def last_chat_used_remote(self) -> bool:
+        return bool(getattr(self._thread_local, "last_chat_used_remote", False))
+
+    @last_chat_used_remote.setter
+    def last_chat_used_remote(self, value: bool) -> None:
+        self._thread_local.last_chat_used_remote = bool(value)
 
     @property
     def is_remote_llm(self) -> bool:
@@ -132,6 +163,7 @@ class MultiLLMRouter:
             raise ValueError("Mode LLM invalide : utilisez 'auto', 'offline' ou 'single'.")
         with self._lock:
             self.mode = cleaned
+            self.mode_overridden_at_runtime = True
         return cleaned
 
     def _is_in_cooldown(self, name: str) -> bool:
@@ -299,33 +331,84 @@ class MultiLLMRouter:
         return res.text
 
     def format_question(self, code_snippet: str, raw_prompt: str, computed_answer: str) -> dict:
-        # B22 : utilise Gemini si en ligne et disponible (la verite terrain computed_answer reste immuable)
-        with self._lock:
-            is_offline = self.mode == "offline"
-        gem = self.providers.get("gemini")
-        if (
-            not is_offline
-            and isinstance(gem, _GeminiProviderAdapter)
-            and gem.configured
-            and gem._client is not None
-            and not self._is_in_cooldown("gemini")
-        ):
+        # A24 : respecte mode `single`/`offline`/`auto` + failover complet avec validation Pydantic
+        chain, timeout = self._resolve_chain("code_analysis")
+        prompt = (
+            "Reformule la question suivante en français et fournis exactement 3 distracteurs "
+            "plausibles (différents entre eux et différents de la bonne réponse).\n"
+            'Réponds UNIQUEMENT en JSON strict : {"text": "...", "distractors": ["...", "...", "..."]}.\n\n'
+            f"Question brute : {raw_prompt}\n"
+            f"Bonne réponse calculée (ne jamais modifier) : {computed_answer}\n\n"
+            "<code_etudiant>\n"
+            f"{code_snippet}\n"
+            "</code_etudiant>"
+        )
+
+        for name in chain:
+            if name == "fallback":
+                break
+            provider = self.providers.get(name)
+            if provider is None:
+                continue
+            with self._lock:
+                is_offline = self.mode == "offline"
+            if is_offline and getattr(provider, "is_cloud", True):
+                continue
+            if not getattr(provider, "configured", False):
+                continue
+            if self._is_in_cooldown(name):
+                continue
+
+            t0 = time.perf_counter()
             try:
-                t0 = time.perf_counter()
-                formatted = gem._client.format_question_raw(code_snippet, raw_prompt, computed_answer)
-                self._record_success("gemini", max(1, int((time.perf_counter() - t0) * 1000)))
-                return formatted
-            except Exception:
-                self._record_failure("gemini")
+                if (
+                    name == "gemini"
+                    and isinstance(provider, _GeminiProviderAdapter)
+                    and provider._client is not None
+                ):
+                    formatted = provider._client.format_question_raw(
+                        code_snippet, raw_prompt, computed_answer
+                    )
+                    self._record_success(name, max(1, int((time.perf_counter() - t0) * 1000)))
+                    return formatted
+
+                raw_text, _p_tok, _c_tok = provider.complete(
+                    prompt, system=_QUESTION_SYSTEM_INSTRUCTION, timeout=timeout
+                )
+                parsed = FormattedQuestion.model_validate_json(_extract_json_object(raw_text))
+                question_text = html.unescape(parsed.text.strip())
+                if not question_text:
+                    raise ValueError("Texte de question LLM vide.")
+                choices = _build_safe_choices(computed_answer, parsed.distractors)
+                self._record_success(name, max(1, int((time.perf_counter() - t0) * 1000)))
+                return {
+                    "text": question_text,
+                    "choices": choices,
+                    "correct_answer": computed_answer,
+                }
+            except Exception as exc:
+                self._record_failure(name)
+                logger.info("Failover format_question depuis %s (%s)", name, type(exc).__name__)
+
         return self.fallback.format_question(code_snippet, raw_prompt, computed_answer)
 
     def generate_explanation(self, report_facts: dict) -> str:
+        # A24 : passe _EXPLANATION_SYSTEM_INSTRUCTION et encapsule report_facts dans <faits_rapport>
         fb_exp = self.fallback.generate_explanation(report_facts)
+        facts_json = json.dumps(report_facts, ensure_ascii=False)
         prompt = (
-            "Rédige un bilan pédagogique concis (2-3 phrases neutres, sans jamais accuser de triche) "
-            f"en français à partir de ces faits vérifiés : {report_facts}"
+            "Rédige le bilan pédagogique neutre (3 à 4 phrases max en français) "
+            "à partir uniquement des faits suivants :\n\n"
+            "<faits_rapport>\n"
+            f"{facts_json}\n"
+            "</faits_rapport>"
         )
-        res = self.complete(prompt, task_type="code_analysis", fallback_text=fb_exp)
+        res = self.complete(
+            prompt,
+            task_type="code_analysis",
+            system=_EXPLANATION_SYSTEM_INSTRUCTION,
+            fallback_text=fb_exp,
+        )
         return res.text
 
     def decide_examiner_step(
@@ -337,21 +420,76 @@ class MultiLLMRouter:
         min_questions: int = 3,
         seed_key: str = "",
     ) -> dict:
-        # Utilise Gemini directement (appel brut propageant les erreurs au circuit breaker) si mode != offline
-        with self._lock:
-            is_offline = self.mode == "offline"
-        gem = self.providers.get("gemini")
-        if not is_offline and isinstance(gem, _GeminiProviderAdapter) and gem.configured and gem._client:
-            if not self._is_in_cooldown("gemini"):
-                try:
-                    t0 = time.perf_counter()
-                    decision = gem._client.decide_examiner_step_raw(
-                        code, functions, journal, proofs, min_questions=min_questions, seed_key=seed_key
+        # A24 : respecte mode `single`/`offline`/`auto` + failover complet avec validation Pydantic
+        chain, timeout = self._resolve_chain("code_analysis")
+        fn_summary = [
+            {
+                "name": f.get("name"),
+                "params": f.get("args") or f.get("params") or [],
+                "lineno": f.get("lineno", 1),
+                **({"sample_args": f["sample_args"]} if f.get("sample_args") else {}),
+            }
+            for f in functions
+        ]
+        prompt = (
+            f"Fonctions disponibles dans le code : {json.dumps(fn_summary, ensure_ascii=False)}\n"
+            f"Minimum de questions avant de conclure : {min_questions}\n"
+            f"Identifiant de session (pour varier les cas) : {seed_key[:12]}\n\n"
+            f"Preuves déjà exécutées : {json.dumps(proofs, ensure_ascii=False)}\n"
+            f"Journal de l'entretien jusqu'ici : {json.dumps(journal, ensure_ascii=False)}\n\n"
+            "<code_etudiant>\n"
+            f"{code[:4000]}\n"
+            "</code_etudiant>\n\n"
+            "Choisis la prochaine action (executer, interroger ou conclure) en JSON strict."
+        )
+
+        for name in chain:
+            if name == "fallback":
+                break
+            provider = self.providers.get(name)
+            if provider is None:
+                continue
+            with self._lock:
+                is_offline = self.mode == "offline"
+            if is_offline and getattr(provider, "is_cloud", True):
+                continue
+            if not getattr(provider, "configured", False):
+                continue
+            if self._is_in_cooldown(name):
+                continue
+
+            t0 = time.perf_counter()
+            try:
+                if (
+                    name == "gemini"
+                    and isinstance(provider, _GeminiProviderAdapter)
+                    and provider._client is not None
+                ):
+                    decision = provider._client.decide_examiner_step_raw(
+                        code,
+                        functions,
+                        journal,
+                        proofs,
+                        min_questions=min_questions,
+                        seed_key=seed_key,
                     )
-                    self._record_success("gemini", max(1, int((time.perf_counter() - t0) * 1000)))
+                    self._record_success(name, max(1, int((time.perf_counter() - t0) * 1000)))
                     return decision
-                except Exception:
-                    self._record_failure("gemini")
+
+                raw_text, _p_tok, _c_tok = provider.complete(
+                    prompt, system=_EXAMINER_SYSTEM_INSTRUCTION, timeout=timeout
+                )
+                decision = ExaminerDecision.model_validate_json(_extract_json_object(raw_text)).model_dump()
+                if isinstance(decision.get("question"), str):
+                    decision["question"] = html.unescape(decision["question"])
+                if isinstance(decision.get("bilan"), str):
+                    decision["bilan"] = html.unescape(decision["bilan"])
+                self._record_success(name, max(1, int((time.perf_counter() - t0) * 1000)))
+                return decision
+            except Exception as exc:
+                self._record_failure(name)
+                logger.info("Failover decide_examiner_step depuis %s (%s)", name, type(exc).__name__)
+
         return self.fallback.decide_examiner_step(
             code, functions, journal, proofs, min_questions=min_questions, seed_key=seed_key
         )

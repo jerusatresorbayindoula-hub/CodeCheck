@@ -21,8 +21,9 @@ from app.agents.audit_correlation_agent import AuditCorrelationAgent
 from app.agents.spec_audit_agent import SpecAuditAgent, get_demo_audit_project
 from app.auth.security import require_user
 from app.db.database import get_db
-from app.db.models import ProjectAudit, User
+from app.db.models import ProjectAudit, Submission, User
 from app.orchestrator import get_language_adapter, get_llm_client
+from app.reports.builder import is_evaluation_complete
 from app.sandbox.upload_handler import (
     UploadSecurityError,
     collect_safe_uploaded_files,
@@ -30,6 +31,28 @@ from app.sandbox.upload_handler import (
 )
 
 router = APIRouter(prefix="/api/audit", tags=["Audit Projet"])
+MAX_SPECS_TEXT_BYTES = 200_000
+
+
+def _require_no_active_tp_submission(db: Session, current_user: User) -> None:
+    """Anti-triche A04 : bloque le Mode Audit & Prouver un correctif tant qu'un TP de l'etudiant est actif."""
+    if current_user.role != "student":
+        return
+    active_subs = db.scalars(
+        select(Submission).where(
+            Submission.student_id == current_user.id,
+            Submission.status.in_(["queued", "testing", "analyzing", "ready"]),
+        )
+    ).all()
+    for sub in active_subs:
+        if not is_evaluation_complete(sub):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"Verrou anti-triche : le Mode Audit est temporairement verrouillé car vous avez "
+                    f"une évaluation TP active en cours ({sub.assignment_id}). Terminez vos questions et le défi d'abord."
+                ),
+            )
 
 
 class ProveFixRequest(BaseModel):
@@ -82,6 +105,15 @@ async def run_project_audit(
     db: Session = Depends(get_db),
 ):
     """Execute un audit complet : cahier des charges (3 etats) + securite statique + empreinte."""
+    _require_no_active_tp_submission(db, current_user)
+    if len((specs_text or "").encode("utf-8")) > MAX_SPECS_TEXT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Le texte du cahier des charges dépasse la limite autorisée (200 Ko).",
+        )
+    if len((project_name or "").encode("utf-8")) > 500:
+        raise HTTPException(status_code=400, detail="Le nom du projet est trop long.")
+
     source_type = "demo" if use_demo else "upload"
 
     if use_demo:
@@ -231,6 +263,7 @@ def prove_audit_fix(
     db: Session = Depends(get_db),
 ):
     """Teste une correction sur une copie isolee dans la sandbox (avant/apres + diff) sans alterer l'audit."""
+    _require_no_active_tp_submission(db, current_user)
     audit = db.get(ProjectAudit, audit_id)
     if not audit:
         raise HTTPException(status_code=404, detail="Audit introuvable.")

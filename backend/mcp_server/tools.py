@@ -53,6 +53,20 @@ _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
 _ALLOW_ENV_TOKEN: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_ALLOW_ENV_TOKEN", default=True
 )
+_MCP_BUILD_SEMAPHORE = threading.BoundedSemaphore(2)
+
+
+def _run_bounded_image_build(assignment_id: str, deps: list[str], language: str) -> None:
+    with _MCP_BUILD_SEMAPHORE:
+        build_assignment_image(assignment_id, deps, language=language)
+
+
+def _require_str_param(value: Any, field_name: str, default: str = "") -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ValueError(f"Le paramètre `{field_name}` doit être une chaîne de caractères.")
+    return value
 
 
 class _EnvTokenGuard:
@@ -77,6 +91,8 @@ class MCPAccessError(PermissionError):
 
 
 def _resolve_user(db: Session, auth_token: str | None) -> User:
+    if auth_token is not None and not isinstance(auth_token, str):
+        raise MCPAccessError("Jeton JWT invalide.", status_code=401)
     env_token = os.getenv("CODECHECK_MCP_TOKEN") if _ALLOW_ENV_TOKEN.get() else None
     token = (auth_token or env_token or "").strip()
     if token.lower().startswith("bearer "):
@@ -264,6 +280,7 @@ def tool_create_tp_with_sandbox(
     *,
     title: str,
     class_code: str,
+    language: str = "python",
     description: str = "",
     instructions: str = "",
     challenge_prompt: str = "",
@@ -273,18 +290,43 @@ def tool_create_tp_with_sandbox(
     hidden_test_cases: list[dict] | None = None,
     auth_token: str | None = None,
 ) -> dict[str, Any]:
+    from app.languages.registry import (
+        allowed_extensions_for_language,
+        get_default_docker_image,
+        normalize_language,
+    )
+
     with SessionLocal() as db:
         teacher = _require_teacher_user(db, auth_token)
+        # A48 : validation stricte des types string/liste avant .strip() pour eviter AttributeError (-32603)
+        title_str = _require_str_param(title, "title")
+        class_code_str = _require_str_param(class_code, "class_code")
+        language_str = _require_str_param(language, "language", default="python")
+        description_str = _require_str_param(description, "description")
+        instructions_str = _require_str_param(instructions, "instructions")
+        challenge_prompt_str = _require_str_param(challenge_prompt, "challenge_prompt")
+        target_file_str = _require_str_param(challenge_target_file, "challenge_target_file", default="auto")
+
+        if dependencies is not None and not isinstance(dependencies, list):
+            raise ValueError("Le paramètre `dependencies` doit être une liste de chaînes.")
+        if public_test_cases is not None and not isinstance(public_test_cases, list):
+            raise ValueError("Le paramètre `public_test_cases` doit être une liste.")
+        if hidden_test_cases is not None and not isinstance(hidden_test_cases, list):
+            raise ValueError("Le paramètre `hidden_test_cases` doit être une liste.")
+        if len(public_test_cases or []) > 100 or len(hidden_test_cases or []) > 100:
+            raise ValueError("Nombre maximal de cas de test dépassé (maximum 100 par catégorie).")
+
+        norm_lang = normalize_language(language_str)
         try:
-            validated_deps = validate_dependencies(dependencies or [])
+            validated_deps = validate_dependencies(dependencies or [], language=norm_lang)
         except DependencyValidationError as exc:
             raise ValueError(str(exc)) from exc
 
-        title_clean = (title or "").strip()
+        title_clean = title_str.strip()
         if len(title_clean) < 3 or len(title_clean) > 200:
             raise ValueError("Le titre du TP doit contenir entre 3 et 200 caractères.")
 
-        code_norm = (class_code or "").strip().upper()
+        code_norm = class_code_str.strip().upper()
         if len(code_norm) < 2 or len(code_norm) > 40:
             raise ValueError("Le code classe doit contenir entre 2 et 40 caractères.")
 
@@ -294,6 +336,23 @@ def tool_create_tp_with_sandbox(
             validated_hid = [TestCaseSpec.model_validate(c).model_dump() for c in (hidden_test_cases or [])]
         except Exception as exc:
             raise ValueError(f"Format de cas de test invalide : {exc}") from exc
+
+        safe_target = (target_file_str or "auto").strip() or "auto"
+        if safe_target.lower() != "auto":
+            safe_target = normalize_safe_relpath(
+                safe_target,
+                require_py=False,
+                allowed_extensions=allowed_extensions_for_language(norm_lang),
+            )
+            if len(safe_target) > 120:
+                raise ValueError("Chemin du fichier cible trop long (max 120 caractères).")
+
+        # A48 : garde-fou public_test_cases multi-langages / TP personnalises (aligne sur routes.py:274-281)
+        if (norm_lang != "python" or safe_target not in {"auto", "stats.py"}) and len(validated_pub) == 0:
+            raise ValueError(
+                "Ajoutez au moins un cas de test public pour ce TP personnalisé "
+                "(sinon le serveur ne peut pas évaluer vos propres fonctions)."
+            )
 
         classroom = db.scalar(select(ClassRoom).where(ClassRoom.code == code_norm))
         if classroom is None:
@@ -311,13 +370,8 @@ def tool_create_tp_with_sandbox(
         slug = re.sub(r"[^a-z0-9]+", "-", title_clean.lower()).strip("-")[:32] or "tp"
         tp_id = f"{slug}-{uuid.uuid4().hex[:6]}"
 
-        safe_target = (challenge_target_file or "auto").strip()
-        if safe_target.lower() != "auto":
-            safe_target = normalize_safe_relpath(safe_target, require_py=True)
-            if len(safe_target) > 120:
-                raise ValueError("Chemin du fichier cible trop long (max 120 caractères).")
-
         has_deps = len(validated_deps) > 0
+        base_lang_image = get_default_docker_image(norm_lang)
         default_tp_dir = ASSIGNMENTS_DIR / "tp1"
         assignment = Assignment(
             id=tp_id,
@@ -326,19 +380,27 @@ def tool_create_tp_with_sandbox(
             class_code=classroom.code,
             teacher_name=teacher.full_name,
             title=title_clean,
-            description=description.strip() or title_clean,
-            instructions=instructions.strip() or description.strip(),
-            language="python",
+            description=description_str.strip() or title_clean,
+            instructions=instructions_str.strip() or description_str.strip(),
+            language=norm_lang,
             public_tests_path=str((default_tp_dir / "tests_publics").resolve()),
             hidden_tests_path=str((default_tp_dir / "tests_caches").resolve()),
-            challenge_prompt=challenge_prompt.strip() or instructions.strip() or "Modifiez la fonction principale.",
+            challenge_prompt=(
+                challenge_prompt_str.strip()
+                or instructions_str.strip()
+                or "Modifiez la fonction principale."
+            ),
             challenge_target_file=safe_target,
             public_test_cases_json=json.dumps(validated_pub, ensure_ascii=False),
             hidden_test_cases_json=json.dumps(validated_hid, ensure_ascii=False),
             dependencies_json=json.dumps(validated_deps, ensure_ascii=False),
-            docker_image=make_tp_image_tag(tp_id) if has_deps else SANDBOX_DOCKER_IMAGE,
+            docker_image=make_tp_image_tag(tp_id) if has_deps else base_lang_image,
             image_status="ready" if not has_deps else "building",
-            image_build_log="Image sandbox prête." if not has_deps else f"Dépendances enregistrées : {', '.join(validated_deps)}",
+            image_build_log=(
+                f"Image sandbox prête (`{base_lang_image}`)."
+                if not has_deps
+                else f"Dépendances enregistrées : {', '.join(validated_deps)}"
+            ),
         )
         db.add(assignment)
         try:
@@ -348,15 +410,17 @@ def tool_create_tp_with_sandbox(
             raise ValueError("Conflit lors de la création du TP (code classe ou identifiant déjà utilisé).") from exc
 
         if has_deps:
+            # A48 : daemon=True + semaphore borne pour ne jamais bloquer l'arret du serveur MCP stdio
             threading.Thread(
-                target=build_assignment_image,
-                args=(assignment.id, validated_deps),
-                daemon=False,
+                target=_run_bounded_image_build,
+                args=(assignment.id, validated_deps, norm_lang),
+                daemon=True,
             ).start()
 
         return {
             "assignment_id": assignment.id,
             "title": assignment.title,
+            "language": assignment.language,
             "class_code": assignment.class_code,
             "challenge_target_file": assignment.challenge_target_file,
             "dependencies": validated_deps,
@@ -423,26 +487,51 @@ def tool_run_practice_sandbox(
     *,
     submission_id: str,
     code: str,
-    target_file: str = "practice.py",
+    target_file: str | None = None,
     function_name: str = "",
     args: list | None = None,
     auth_token: str | None = None,
 ) -> dict[str, Any]:
+    from app.analysis.multilang_analyzer import analyze_source
+    from app.languages.registry import (
+        allowed_extensions_for_language,
+        get_language_spec,
+        normalize_language,
+    )
+
     with SessionLocal() as db:
         user = _resolve_user(db, auth_token)
         sub, assign = _require_student_post_tp(db, user, submission_id)
 
         if not isinstance(code, str) or len(code.encode("utf-8")) > 200_000:
             raise ValueError("Le code soumis dépasse la taille maximale autorisée (200 Ko).")
+        if target_file is not None and not isinstance(target_file, str):
+            raise ValueError("Le paramètre `target_file` doit être une chaîne de caractères.")
+        if function_name is not None and not isinstance(function_name, str):
+            raise ValueError("Le paramètre `function_name` doit être une chaîne de caractères.")
+        if args is not None and not isinstance(args, list):
+            raise ValueError("Le paramètre `args` doit être une liste JSON.")
 
-        safe_rel = normalize_safe_relpath(target_file or "practice.py", require_py=True)
+        tp_lang = normalize_language(assign.language or "python")
+        lang_spec = get_language_spec(tp_lang)
+        lang_exts = allowed_extensions_for_language(tp_lang)
+
+        raw_target = (target_file or "").strip()
+        if not raw_target:
+            raw_target = "practice.py" if tp_lang == "python" else lang_spec.default_target_file
+        safe_rel = normalize_safe_relpath(
+            raw_target,
+            require_py=False,
+            allowed_extensions=lang_exts,
+        )
         target_image = (
             assign.docker_image
             if (assign.image_status == "ready" and assign.docker_image)
             else None
         )
-        adapter = get_language_adapter(docker_image=target_image)
+        adapter = get_language_adapter(docker_image=target_image, language=tp_lang)
 
+        fn_clean = (function_name or "").strip()
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_mcp_practice_"))
         try:
             materialize_workspace_files(
@@ -450,21 +539,35 @@ def tool_run_practice_sandbox(
                 files_snapshot_json=sub.files_snapshot_json,
                 override_relpath=safe_rel,
                 override_content=code,
+                allowed_override_extensions=lang_exts,
             )
-            if not function_name:
-                # Verifie au minimum la syntaxe Python
-                import ast
+            if not fn_clean:
+                if tp_lang == "python":
+                    import ast
 
-                ast.parse(code)
+                    ast.parse(code)
+                    return {
+                        "ok": True,
+                        "target_file": safe_rel,
+                        "language": tp_lang,
+                        "mode": "syntax_check",
+                        "message": "Syntaxe Python valide. Passez `function_name` et `args` pour exécuter un cas en sandbox.",
+                    }
+                detected_funcs = analyze_source(code, safe_rel, language=tp_lang)
                 return {
                     "ok": True,
                     "target_file": safe_rel,
-                    "mode": "syntax_check",
-                    "message": "Syntaxe Python valide. Passez `function_name` et `args` pour exécuter un cas en sandbox.",
+                    "language": tp_lang,
+                    "mode": "static_analysis",
+                    "functions": [f["name"] for f in detected_funcs],
+                    "message": (
+                        f"Analyse statique {lang_spec.label} effectuée ({len(detected_funcs)} fonction(s) détectée(s)). "
+                        "Passez `function_name` et `args` pour exécuter un cas en sandbox."
+                    ),
                 }
 
-            if getattr(adapter, "supports_server_side_cases", False):
-                probe = adapter.call_function(tmp_dir, safe_rel, function_name, args or [])
+            if getattr(adapter, "supports_server_side_cases", False) or tp_lang != "python":
+                probe = adapter.call_function(tmp_dir, safe_rel, fn_clean, args or [])
             else:
                 if not is_host_probe_allowed():
                     raise MCPAccessError(
@@ -474,33 +577,43 @@ def tool_run_practice_sandbox(
                 marker = f"___CODECHECK_PROBE_{secrets.token_hex(12)}___"
                 env = os.environ.copy()
                 env["CODECHECK_PROBE_MARKER"] = marker
-                proc = subprocess.run(
-                    [
-                        sys.executable,
-                        str(_PROBE_SCRIPT),
-                        str((tmp_dir / safe_rel).resolve()),
-                        function_name,
-                        json.dumps(args or []),
-                        "3",
-                    ],
-                    cwd=str(tmp_dir),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                out = proc.stdout or ""
-                if marker in out:
-                    tail = out.rsplit(marker, 1)[1].strip()
-                    lines = tail.splitlines()
-                    probe = json.loads(lines[0]) if lines else {"ok": False, "value": None, "exception": "ExecutionError"}
-                else:
-                    probe = {"ok": False, "value": None, "exception": "ExecutionError"}
+                try:
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(_PROBE_SCRIPT),
+                            str((tmp_dir / safe_rel).resolve()),
+                            fn_clean,
+                            json.dumps(args or []),
+                            "3",
+                        ],
+                        cwd=str(tmp_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                    )
+                    out = proc.stdout or ""
+                    if marker in out:
+                        tail = out.rsplit(marker, 1)[1].strip()
+                        lines = tail.splitlines()
+                        probe = (
+                            json.loads(lines[0])
+                            if lines
+                            else {"ok": False, "value": None, "exception": "ExecutionError"}
+                        )
+                    else:
+                        probe = {"ok": False, "value": None, "exception": "ExecutionError"}
+                except subprocess.TimeoutExpired:
+                    probe = {"ok": False, "value": None, "exception": "TimeoutError"}
+                except (json.JSONDecodeError, OSError, ValueError) as exc:
+                    probe = {"ok": False, "value": None, "exception": type(exc).__name__}
 
             return {
                 "ok": bool(probe.get("ok")),
                 "target_file": safe_rel,
-                "function": function_name,
+                "language": tp_lang,
+                "function": fn_clean,
                 "args": args or [],
                 "value": probe.get("value"),
                 "exception": probe.get("exception"),
@@ -560,6 +673,11 @@ MCP_TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "title": {"type": "string"},
                 "class_code": {"type": "string"},
+                "language": {
+                    "type": "string",
+                    "enum": ["python", "javascript", "java", "php", "dart", "rust"],
+                    "default": "python",
+                },
                 "description": {"type": "string"},
                 "instructions": {"type": "string"},
                 "challenge_prompt": {"type": "string"},

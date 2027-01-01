@@ -1,13 +1,19 @@
 import json
-import logging
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy import inspect, select, text
+from sqlalchemy.exc import IntegrityError
 
 from app.api.audit_routes import router as audit_router
+from app.api.companion_routes import router as companion_router
+from app.api.desktop_routes import router as desktop_router
 from app.api.fix_proof_routes import router as fix_proof_router
 from app.api.mcp_routes import router as mcp_router
 from app.api.oral_bughunt_routes import router as oral_bughunt_router
@@ -16,6 +22,7 @@ from app.api.skills_routes import router as skills_router
 from app.api.system_routes import router as system_router
 from app.api.trace_routes import router as trace_router
 from app.auth.routes import router as auth_router
+from app.auth.rate_limit import limiter
 from app.auth.security import hash_password
 from app.config import (
     ALLOW_DEMO_AUTH,
@@ -24,14 +31,18 @@ from app.config import (
     FRONTEND_ORIGIN,
     JWT_SECRET,
     TEACHER_INVITE_CODE,
+    validate_production_config,
 )
 from app.db.database import SessionLocal, engine
-from app.db.models import Assignment, Base, ClassRoom, User
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
+from app.db.models import Assignment, ClassRoom, User
+from app.observability import (
+    CorrelationIdMiddleware,
+    MetricsMiddleware,
+    configure_logging,
 )
+
+configure_logging()
+import logging
 logger = logging.getLogger("codecheck")
 
 DEMO_TEACHER_EMAIL = "prof@isi.sn"
@@ -41,18 +52,24 @@ DEMO_TEACHER_PASSWORD = CONFIG_DEMO_PASSWORD
 # Charge le compte prof de demo, la classe par defaut et les TP du dossier assignments/
 def seed_default_assignments() -> None:
     with SessionLocal() as db:
-        # 1. Enseignant de demonstration par defaut (email + mot de passe)
+        # 1. Enseignant de demonstration par defaut (email + mot de passe, tolerant au multi-worker — A74)
         demo_teacher = db.scalar(select(User).where(User.email == DEMO_TEACHER_EMAIL))
         if demo_teacher is None:
-            demo_teacher = User(
-                id=str(uuid.uuid4()),
-                role="teacher",
-                full_name="Prof. Diop (Démo)",
-                email=DEMO_TEACHER_EMAIL,
-                password_hash=hash_password(DEMO_TEACHER_PASSWORD),
-            )
-            db.add(demo_teacher)
-            db.flush()
+            try:
+                with db.begin_nested():
+                    demo_teacher = User(
+                        id=str(uuid.uuid4()),
+                        role="teacher",
+                        full_name="Prof. Diop (Démo)",
+                        email=DEMO_TEACHER_EMAIL,
+                        password_hash=hash_password(DEMO_TEACHER_PASSWORD),
+                    )
+                    db.add(demo_teacher)
+                    db.flush()
+            except IntegrityError:
+                demo_teacher = db.scalar(select(User).where(User.email == DEMO_TEACHER_EMAIL))
+        if demo_teacher is None:
+            return
 
         # 2. Chargement des TP depuis assignments/ (ex: tp1)
         if ASSIGNMENTS_DIR.exists():
@@ -65,14 +82,20 @@ def seed_default_assignments() -> None:
                 class_code = cfg["class_code"]
                 classroom = db.scalar(select(ClassRoom).where(ClassRoom.code == class_code))
                 if classroom is None:
-                    classroom = ClassRoom(
-                        id=str(uuid.uuid4()),
-                        code=class_code,
-                        name=f"Classe {class_code} — ISI",
-                        teacher_id=demo_teacher.id,
-                    )
-                    db.add(classroom)
-                    db.flush()
+                    try:
+                        with db.begin_nested():
+                            classroom = ClassRoom(
+                                id=str(uuid.uuid4()),
+                                code=class_code,
+                                name=f"Classe {class_code} — ISI",
+                                teacher_id=demo_teacher.id,
+                            )
+                            db.add(classroom)
+                            db.flush()
+                    except IntegrityError:
+                        classroom = db.scalar(select(ClassRoom).where(ClassRoom.code == class_code))
+                if classroom is None:
+                    continue
 
                 enonce_file = tp_dir / "enonce.md"
                 enonce_text = enonce_file.read_text(encoding="utf-8") if enonce_file.exists() else ""
@@ -81,26 +104,31 @@ def seed_default_assignments() -> None:
                 pub_cases_json = json.dumps(cfg.get("public_test_cases", []), ensure_ascii=False)
                 hid_cases_json = json.dumps(cfg.get("hidden_test_cases", []), ensure_ascii=False)
                 if existing_tp is None:
-                    db.add(
-                        Assignment(
-                            id=cfg["id"],
-                            class_id=classroom.id,
-                            teacher_id=demo_teacher.id,
-                            class_code=class_code,
-                            teacher_name=cfg["teacher_name"],
-                            title=cfg["title"],
-                            description=cfg.get("description") or cfg["title"],
-                            instructions=enonce_text or cfg["challenge_prompt"],
-                            language=cfg.get("language", "python"),
-                            public_tests_path=str((tp_dir / "tests_publics").resolve()),
-                            hidden_tests_path=str((tp_dir / "tests_caches").resolve()),
-                            challenge_prompt=cfg["challenge_prompt"],
-                            challenge_target_file=cfg["challenge_target_file"],
-                            public_test_cases_json=pub_cases_json,
-                            hidden_test_cases_json=hid_cases_json,
-                        )
-                    )
-                else:
+                    try:
+                        with db.begin_nested():
+                            db.add(
+                                Assignment(
+                                    id=cfg["id"],
+                                    class_id=classroom.id,
+                                    teacher_id=demo_teacher.id,
+                                    class_code=class_code,
+                                    teacher_name=cfg["teacher_name"],
+                                    title=cfg["title"],
+                                    description=cfg.get("description") or cfg["title"],
+                                    instructions=enonce_text or cfg["challenge_prompt"],
+                                    language=cfg.get("language", "python"),
+                                    public_tests_path=str((tp_dir / "tests_publics").resolve()),
+                                    hidden_tests_path=str((tp_dir / "tests_caches").resolve()),
+                                    challenge_prompt=cfg["challenge_prompt"],
+                                    challenge_target_file=cfg["challenge_target_file"],
+                                    public_test_cases_json=pub_cases_json,
+                                    hidden_test_cases_json=hid_cases_json,
+                                )
+                            )
+                            db.flush()
+                    except IntegrityError:
+                        existing_tp = db.get(Assignment, cfg["id"])
+                if existing_tp is not None:
                     if existing_tp.teacher_id is None:
                         existing_tp.teacher_id = demo_teacher.id
                         existing_tp.class_id = classroom.id
@@ -108,7 +136,10 @@ def seed_default_assignments() -> None:
                         existing_tp.public_test_cases_json = pub_cases_json
                     if (not existing_tp.hidden_test_cases_json or existing_tp.hidden_test_cases_json == "[]") and cfg.get("hidden_test_cases"):
                         existing_tp.hidden_test_cases_json = hid_cases_json
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
 
 
 def _ensure_schema_columns() -> None:
@@ -210,11 +241,27 @@ def _ensure_schema_columns() -> None:
                     conn.execute(text("ALTER TABLE answers MODIFY COLUMN given_answer TEXT NOT NULL"))
 
 
+def _run_alembic_migrations() -> None:
+    from alembic import command
+    from alembic.config import Config
+
+    from app.config import DATABASE_URL
+
+    cfg = Config(str(Path(__file__).resolve().parent.parent / "alembic.ini"))
+    cfg.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
+    tables = set(inspect(engine).get_table_names())
+    if tables and "alembic_version" not in tables:
+        _ensure_schema_columns()
+        command.stamp(cfg, "head")
+    else:
+        command.upgrade(cfg, "head")
+
+
 # Initialise les tables MySQL et les donnees de depart au lancement du serveur
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    _ensure_schema_columns()
+    validate_production_config()
+    _run_alembic_migrations()
     seed_default_assignments()
     if JWT_SECRET == "codecheck-dev-secret-change-me-2026":
         logger.warning(
@@ -242,6 +289,13 @@ app = FastAPI(
     description="API backend du projet CodeCheck — Hackathon ISI Génie Logiciel.",
     lifespan=lifespan,
 )
+
+app.add_middleware(CorrelationIdMiddleware)
+app.add_middleware(MetricsMiddleware)
+
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(SlowAPIMiddleware)
 
 # Autorise le frontend React (localhost:5173) a appeler l'API
 allowed_origins = list(
@@ -272,6 +326,8 @@ app.include_router(system_router)
 app.include_router(trace_router)
 app.include_router(fix_proof_router)
 app.include_router(skills_router)
+app.include_router(companion_router)
+app.include_router(desktop_router)
 
 
 # Route simple pour verifier que le serveur tourne bien

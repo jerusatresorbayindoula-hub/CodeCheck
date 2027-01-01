@@ -10,6 +10,7 @@ import html
 import json
 import logging
 import os
+import threading
 import time
 from typing import Any
 
@@ -149,7 +150,7 @@ class GeminiLLMClient:
         self._fallback = fallback or FallbackLLMClient()
         self._client: Any | None = None
         self._types: Any | None = None
-        self.last_chat_used_remote: bool = False
+        self._thread_local = threading.local()
 
         resolved_key = (
             api_key if api_key is not None else os.getenv("GEMINI_API_KEY", "")
@@ -175,6 +176,14 @@ class GeminiLLMClient:
             )
             self._client = None
             self._types = None
+
+    @property
+    def last_chat_used_remote(self) -> bool:
+        return bool(getattr(self._thread_local, "last_chat_used_remote", False))
+
+    @last_chat_used_remote.setter
+    def last_chat_used_remote(self, value: bool) -> None:
+        self._thread_local.last_chat_used_remote = bool(value)
 
     @property
     def is_remote_llm(self) -> bool:

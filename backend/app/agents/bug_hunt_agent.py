@@ -27,23 +27,13 @@ from pathlib import Path
 from app.agents.base import AgentStepTrace
 from app.config import is_host_probe_allowed
 from app.languages.base import LanguageAdapter
-from app.sandbox.case_evaluator import values_match
+from app.sandbox.case_evaluator import INFRA_EXCEPTIONS, values_match
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
 _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
-_NON_BASELINE_EXCEPTIONS = frozenset(
-    {
-        "TimeoutError",
-        "SandboxError",
-        "SandboxRequiredError",
-        "ExecutionError",
-        "ModuleLoadError",
-        "InvalidTargetPath",
-        "InvalidProbeArgs",
-        "FileNotFoundError",
-    }
-)
+_NON_BASELINE_EXCEPTIONS = INFRA_EXCEPTIONS | frozenset({"TimeoutError"})
+_BROKEN_MUTATION_EXCEPTIONS = _NON_BASELINE_EXCEPTIONS | frozenset({"SyntaxError", "IndentationError"})
 
 
 def _run_probe(
@@ -57,6 +47,10 @@ def _run_probe(
     if getattr(adapter, "supports_server_side_cases", False):
         return adapter.call_function(tmp_dir, rel_file, func_name, args)
 
+    # A76 : ne jamais invoquer probe.py sur un fichier non-Python en mode hote
+    if not rel_file.lower().endswith(".py"):
+        return adapter.call_function(tmp_dir, rel_file, func_name, args)
+
     if not is_host_probe_allowed():
         return {
             "ok": False,
@@ -65,13 +59,20 @@ def _run_probe(
             "error": "Exécution hors Docker désactivée par sécurité (activez LANGUAGE_ADAPTER=docker).",
         }
 
-    target_path = (tmp_dir / rel_file).resolve()
+    tmp_root = tmp_dir.resolve()
+    raw_target = tmp_dir / rel_file
+    if raw_target.is_symlink():
+        return {"ok": False, "value": None, "exception": "InvalidTargetPath"}
+    target_path = raw_target.resolve()
+    if not target_path.is_relative_to(tmp_root):
+        return {"ok": False, "value": None, "exception": "InvalidTargetPath"}
     if not target_path.exists() or not _PROBE_SCRIPT.exists():
         return adapter.call_function(tmp_dir, rel_file, func_name, args)
     try:
         marker = f"___CC_BH_PROBE_{secrets.token_hex(12)}___"
         env = os.environ.copy()
         env["CODECHECK_PROBE_MARKER"] = marker
+        env["CODECHECK_WORKSPACE_ROOT"] = str(tmp_root)
         proc = subprocess.run(
             [sys.executable, str(_PROBE_SCRIPT), str(target_path), func_name, json.dumps(args), "3"],
             cwd=str(tmp_dir),
@@ -90,12 +91,37 @@ def _run_probe(
         return {"ok": False, "value": None, "exception": type(exc).__name__}
 
 
-def _discover_probe_cases(source_code: str, public_test_cases: list[dict] | None = None) -> list[dict]:
-    """Construit des cas d'execution pertinents depuis les tests publics ou l'AST du fichier."""
+def _discover_probe_cases(
+    source_code: str,
+    public_test_cases: list[dict] | None = None,
+    language: str = "python",
+) -> list[dict]:
+    """Construit des cas d'execution pertinents depuis les tests publics ou l'analyseur du fichier."""
     cases: list[dict] = []
     for c in public_test_cases or []:
         if isinstance(c, dict) and c.get("function") and isinstance(c.get("args"), list):
             cases.append({"function": c["function"], "args": c["args"]})
+
+    if language != "python":
+        from app.analysis.multilang_analyzer import analyze_source
+
+        for fn in analyze_source(source_code, "source", language=language):
+            nargs = len(fn.get("args") or [])
+            fname = fn["name"]
+            if nargs == 1:
+                for sample in ([10, 14, 16], [0, 20, -2, 25], [], [5]):
+                    cases.append({"function": fname, "args": [sample]})
+            elif nargs == 2:
+                cases.append({"function": fname, "args": [10, 2]})
+                cases.append({"function": fname, "args": [0, 5]})
+        dedup_ml: list[dict] = []
+        seen_ml: set[str] = set()
+        for item in cases:
+            key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+            if key not in seen_ml:
+                seen_ml.add(key)
+                dedup_ml.append(item)
+        return dedup_ml[:10]
 
     try:
         tree = ast.parse(source_code)
@@ -226,6 +252,58 @@ def _generate_ast_mutations(source_code: str) -> list[dict]:
     return mutations[:12]
 
 
+def _generate_multilang_mutations(source_code: str, language: str = "javascript") -> list[dict]:
+    """Genere des mutations deterministes d'operateurs pour JS, Java, PHP, Dart et Rust
+    en ignorant strictement les chaines de caracteres et commentaires (A22)."""
+    import re as _re
+    from app.analysis.multilang_analyzer import _strip_comments_keep_lines
+
+    swaps = [
+        (r"<=", "<", "mutation_comparaison", "Opérateur de comparaison <= muté en <"),
+        (r">=", ">", "mutation_comparaison", "Opérateur de comparaison >= muté en >"),
+        (r"===", "!==", "mutation_comparaison", "Opérateur d'égalité === muté en !=="),
+        (r"==", "!=", "mutation_comparaison", "Opérateur d'égalité == muté en !="),
+        (r"&&", "||", "mutation_booleenne", "Opérateur booléen && muté en ||"),
+        (r"\|\|", "&&", "mutation_booleenne", "Opérateur booléen || muté en &&"),
+        (r"(?<!\+)\+(?!\+|=)", "-", "mutation_arithmetique", "Opérateur arithmétique + muté en -"),
+        (r"(?<!-)-(?!-|>|=)", "+", "mutation_arithmetique", "Opérateur arithmétique - muté en +"),
+    ]
+    cleaned = _strip_comments_keep_lines(
+        source_code,
+        allow_hash=(language == "php"),
+        rust_mode=(language == "rust"),
+    )
+    mutations: list[dict] = []
+    lines = source_code.splitlines()
+    cleaned_lines = cleaned.splitlines()
+    for lineno, (line, cleaned_line) in enumerate(zip(lines, cleaned_lines), start=1):
+        stripped = cleaned_line.strip()
+        if not stripped or stripped.startswith(("import ", "package ", "use ", "include", "require")):
+            continue
+        if len(cleaned_line) != len(line):
+            continue
+        for pattern, repl, mtype, desc in swaps:
+            for match in _re.finditer(pattern, cleaned_line):
+                if line[match.start() : match.end()] != cleaned_line[match.start() : match.end()]:
+                    continue
+                mutated_line = line[: match.start()] + repl + line[match.end() :]
+                new_lines = list(lines)
+                new_lines[lineno - 1] = mutated_line
+                mutated_code = "\n".join(new_lines) + ("\n" if source_code.endswith("\n") else "")
+                if mutated_code != source_code:
+                    mutations.append(
+                        {
+                            "code": mutated_code,
+                            "mutation_type": mtype,
+                            "description_prof": desc,
+                            "lineno": lineno,
+                        }
+                    )
+                if len(mutations) >= 12:
+                    return mutations
+    return mutations
+
+
 class BugHuntAgent:
     """Injecte un bug AST verifie par execution sandbox dans le code de l'etudiant et evalue la reparation."""
 
@@ -244,9 +322,13 @@ class BugHuntAgent:
         files_snapshot_json: str | None = None,
         public_test_cases: list[dict] | None = None,
     ) -> tuple[dict, AgentStepTrace]:
+        from app.languages.registry import allowed_extensions_for_language, normalize_language
+
         t0 = time.perf_counter()
-        safe_rel = normalize_safe_relpath(target_file, require_py=True)
-        probe_cases = _discover_probe_cases(source_code, public_test_cases)
+        adapter_lang = normalize_language(getattr(self.adapter, "language", "python"))
+        exts = allowed_extensions_for_language(adapter_lang)
+        safe_rel = normalize_safe_relpath(target_file, require_py=False, allowed_extensions=exts)
+        probe_cases = _discover_probe_cases(source_code, public_test_cases, language=adapter_lang)
 
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_bughunt_"))
         try:
@@ -256,6 +338,7 @@ class BugHuntAgent:
                 files_snapshot_json=files_snapshot_json,
                 override_relpath=safe_rel,
                 override_content=source_code,
+                allowed_override_extensions=exts,
             )
             baseline: list[dict] = []
             for case in probe_cases:
@@ -265,8 +348,12 @@ class BugHuntAgent:
                     continue
                 baseline.append({"case": case, "result": res})
 
-            # 2. Teste chaque mutation AST jusqu'a en trouver une qui casse reellement au moins 1 cas
-            mutations = _generate_ast_mutations(source_code)
+            # 2. Teste chaque mutation jusqu'a en trouver une qui casse reellement au moins 1 cas
+            mutations = (
+                _generate_ast_mutations(source_code)
+                if adapter_lang == "python"
+                else _generate_multilang_mutations(source_code, language=adapter_lang)
+            )
             selected: dict | None = None
             broken_cases: list[dict] = []
 
@@ -276,12 +363,18 @@ class BugHuntAgent:
                     files_snapshot_json=files_snapshot_json,
                     override_relpath=safe_rel,
                     override_content=mut["code"],
+                    allowed_override_extensions=exts,
                 )
                 diffs_found: list[dict] = []
+                mutation_broken = False
                 for item in baseline:
                     c = item["case"]
                     orig = item["result"]
                     mut_res = _run_probe(self.adapter, tmp_dir, safe_rel, c["function"], c["args"])
+                    # A22 : rejette toute mutation provoquant timeout, CompileError, SyntaxError ou erreur d'infra
+                    if not mut_res.get("ok") and str(mut_res.get("exception") or "").strip() in _BROKEN_MUTATION_EXCEPTIONS:
+                        mutation_broken = True
+                        break
                     if (
                         orig.get("ok") != mut_res.get("ok")
                         or orig.get("value") != mut_res.get("value")
@@ -303,7 +396,7 @@ class BugHuntAgent:
                                 ),
                             }
                         )
-                if diffs_found:
+                if not mutation_broken and diffs_found:
                     selected = mut
                     broken_cases = diffs_found[:4]
                     break
@@ -368,8 +461,12 @@ class BugHuntAgent:
         verification_cases: list[dict],
         files_snapshot_json: str | None = None,
     ) -> tuple[dict, AgentStepTrace]:
+        from app.languages.registry import allowed_extensions_for_language, normalize_language
+
         t0 = time.perf_counter()
-        safe_rel = normalize_safe_relpath(target_file, require_py=True)
+        adapter_lang = normalize_language(getattr(self.adapter, "language", "python"))
+        exts = allowed_extensions_for_language(adapter_lang)
+        safe_rel = normalize_safe_relpath(target_file, require_py=False, allowed_extensions=exts)
         tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_bughunt_eval_"))
         passed = 0
         total = len(verification_cases)
@@ -381,6 +478,7 @@ class BugHuntAgent:
                 files_snapshot_json=files_snapshot_json,
                 override_relpath=safe_rel,
                 override_content=repaired_code,
+                allowed_override_extensions=exts,
             )
             for vc in verification_cases:
                 res = _run_probe(self.adapter, tmp_dir, safe_rel, vc["function"], vc["args"])

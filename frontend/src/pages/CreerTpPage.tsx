@@ -243,6 +243,96 @@ const traductions: Record<Langue, Record<string, string>> = {
 
 const NEW_CLASS_SENTINEL = "__NEW_CLASS__";
 
+interface LanguageMeta {
+  id: string;
+  label: string;
+  exampleFile: string;
+  extLabel: string;
+  dockerImage: string;
+  supportsDynamicDeps: boolean;
+  pkgManager: "PyPI" | "npm" | null;
+  exampleException: string;
+}
+
+const SANDBOX_LANGUAGES: LanguageMeta[] = [
+  {
+    id: "python",
+    label: "Python (3.11)",
+    exampleFile: "stats.py",
+    extLabel: ".py",
+    dockerImage: "codecheck-runner:latest",
+    supportsDynamicDeps: true,
+    pkgManager: "PyPI",
+    exampleException: "ValueError",
+  },
+  {
+    id: "javascript",
+    label: "JavaScript / Node.js (20)",
+    exampleFile: "stats.js",
+    extLabel: ".js / .mjs",
+    dockerImage: "codecheck-runner-node:latest",
+    supportsDynamicDeps: true,
+    pkgManager: "npm",
+    exampleException: "Error",
+  },
+  {
+    id: "java",
+    label: "Java (JDK 21)",
+    exampleFile: "Stats.java",
+    extLabel: ".java",
+    dockerImage: "codecheck-runner-java:latest",
+    supportsDynamicDeps: false,
+    pkgManager: null,
+    exampleException: "IllegalArgumentException",
+  },
+  {
+    id: "php",
+    label: "PHP (8.3 CLI)",
+    exampleFile: "stats.php",
+    extLabel: ".php",
+    dockerImage: "codecheck-runner-php:latest",
+    supportsDynamicDeps: false,
+    pkgManager: null,
+    exampleException: "InvalidArgumentException",
+  },
+  {
+    id: "dart",
+    label: "Dart (3.x SDK)",
+    exampleFile: "stats.dart",
+    extLabel: ".dart",
+    dockerImage: "codecheck-runner-dart:latest",
+    supportsDynamicDeps: false,
+    pkgManager: null,
+    exampleException: "ArgumentError",
+  },
+  {
+    id: "rust",
+    label: "Rust (rustc 2021)",
+    exampleFile: "stats.rs",
+    extLabel: ".rs",
+    dockerImage: "codecheck-runner-rust:latest",
+    supportsDynamicDeps: false,
+    pkgManager: null,
+    exampleException: "PanicError",
+  },
+];
+
+const NPM_DEPENDENCY_CATALOG: {
+  category: Record<Langue, string>;
+  items: { pkg: string; hint: string }[];
+}[] = [
+  {
+    category: { fr: "Utilitaires & Calcul (npm)", en: "Utilities & Math (npm)", wo: "Jumtukaay npm" },
+    items: [
+      { pkg: "lodash", hint: "tableaux & collections" },
+      { pkg: "mathjs", hint: "calcul & matrices" },
+      { pkg: "dayjs", hint: "dates légères" },
+      { pkg: "zod", hint: "validation de schémas" },
+      { pkg: "uuid", hint: "identifiants uniques" },
+    ],
+  },
+];
+
 const DEPENDENCY_CATALOG: {
   category: Record<Langue, string>;
   items: { pkg: string; hint: string }[];
@@ -372,7 +462,11 @@ function CreerTpPage() {
     teacherClasses.length > 0 ? "" : "L3GL-ISI"
   );
   const [description, setDescription] = useState("");
-  const [langage, setLangage] = useState("Python");
+  const [langage, setLangage] = useState("python");
+  const currentLangMeta =
+    SANDBOX_LANGUAGES.find((l) => l.id === langage) || SANDBOX_LANGUAGES[0];
+  const activeDepCatalog =
+    langage === "javascript" ? NPM_DEPENDENCY_CATALOG : DEPENDENCY_CATALOG;
   const [targetMode, setTargetMode] = useState<"auto" | "custom">("auto");
   const [targetFile, setTargetFile] = useState("");
   const [selectedDeps, setSelectedDeps] = useState<string[]>([]);
@@ -469,7 +563,7 @@ function CreerTpPage() {
 
     const cleanTarget =
       targetMode === "auto" ? "auto" : (targetFile.trim() || "auto");
-    if (cleanTarget !== "stats.py" && pubSpecs.length === 0) {
+    if ((langage !== "python" || cleanTarget !== "stats.py") && pubSpecs.length === 0) {
       setErreur(
         langue === "en"
           ? "Add at least one public test case for a custom assignment."
@@ -480,14 +574,12 @@ function CreerTpPage() {
       return;
     }
 
-    const customDeps =
-      langage.toLowerCase() === "python"
-        ? parseDependenciesInput(dependenciesRaw)
-        : [];
-    const deps =
-      langage.toLowerCase() === "python"
-        ? Array.from(new Set([...selectedDeps, ...customDeps]))
-        : [];
+    const customDeps = currentLangMeta.supportsDynamicDeps
+      ? parseDependenciesInput(dependenciesRaw)
+      : [];
+    const deps = currentLangMeta.supportsDynamicDeps
+      ? Array.from(new Set([...selectedDeps, ...customDeps]))
+      : [];
 
     setEnvoi(true);
 
@@ -552,7 +644,7 @@ function CreerTpPage() {
     setSelectedClass(teacherClasses.length > 0 ? defaultClass : NEW_CLASS_SENTINEL);
     setNewClassCode(teacherClasses.length > 0 ? "" : "L3GL-ISI");
     setDescription("");
-    setLangage("Python");
+    setLangage("python");
     setTargetMode("auto");
     setTargetFile("");
     setSelectedDeps([]);
@@ -846,11 +938,34 @@ function CreerTpPage() {
                   <select
                     id="langage-tp"
                     value={langage}
-                    onChange={(e) => setLangage(e.target.value)}
+                    onChange={(e) => {
+                      setLangage(e.target.value);
+                      setSelectedDeps([]);
+                      setDepSearch("");
+                      setDependenciesRaw("");
+                    }}
                     required
                   >
-                    <option value="Python">Python</option>
+                    {SANDBOX_LANGUAGES.map((langOpt) => (
+                      <option key={langOpt.id} value={langOpt.id}>
+                        {langOpt.label}
+                      </option>
+                    ))}
                   </select>
+                  <span
+                    style={{
+                      display: "block",
+                      fontSize: "12px",
+                      color: "var(--texte-secondaire)",
+                      marginTop: "6px",
+                    }}
+                  >
+                    {langue === "en"
+                      ? `Isolated Docker sandbox image: ${currentLangMeta.dockerImage} (--network none)`
+                      : langue === "wo"
+                        ? `Image Docker bu isolé : ${currentLangMeta.dockerImage} (--network none)`
+                        : `Image sandbox Docker isolée : ${currentLangMeta.dockerImage} (--network none)`}
+                  </span>
                 </div>
 
                 <div className="creer-tp-champ">
@@ -913,10 +1028,10 @@ function CreerTpPage() {
                           }}
                         >
                           {langue === "en"
-                            ? "Scans all subfolders & .py files to locate each tested function automatically."
+                            ? `Scans all subfolders & ${currentLangMeta.extLabel} files to locate each tested function automatically.`
                             : langue === "wo"
-                              ? "Dafay seet bépp dossier ak fichier .py ngir gis fonction yi ñuy natt."
-                              : "Scanne tous les sous-dossiers et fichiers .py pour trouver automatiquement chaque fonction testée."}
+                              ? `Dafay seet bépp dossier ak fichier ${currentLangMeta.extLabel} ngir gis fonction yi ñuy natt.`
+                              : `Scanne tous les sous-dossiers et fichiers ${currentLangMeta.extLabel} pour trouver automatiquement chaque fonction testée.`}
                         </span>
                       </span>
                     </label>
@@ -964,10 +1079,10 @@ function CreerTpPage() {
                           }}
                         >
                           {langue === "en"
-                            ? "Impose a specific file path (e.g. stats.py or src/panier.py)."
+                            ? `Impose a specific file path (e.g. ${currentLangMeta.exampleFile} or src/${currentLangMeta.exampleFile}).`
                             : langue === "wo"
-                              ? "Tànnal benn fichier bu wér (misaal: stats.py walla src/panier.py)."
-                              : "Imposez un fichier précis (ex. stats.py ou src/panier.py)."}
+                              ? `Tànnal benn fichier bu wér (misaal: ${currentLangMeta.exampleFile}).`
+                              : `Imposez un fichier précis (ex. ${currentLangMeta.exampleFile} ou src/${currentLangMeta.exampleFile}).`}
                         </span>
                       </span>
                     </label>
@@ -977,7 +1092,7 @@ function CreerTpPage() {
                     <input
                       id="fichier-tp"
                       type="text"
-                      placeholder={t("fichierPlaceholder")}
+                      placeholder={`Ex. : ${currentLangMeta.exampleFile}`}
                       value={targetFile}
                       onChange={(e) => setTargetFile(e.target.value)}
                       style={{ marginTop: "10px" }}
@@ -986,69 +1101,76 @@ function CreerTpPage() {
                   )}
                 </div>
 
-                <div className="creer-tp-champ">
-                  <label
-                    htmlFor="deps-search"
-                    style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
-                  >
-                    <Package size={15} />
-                    {t("dependances")}
-                    {selectedDeps.length > 0 && (
-                      <span
-                        style={{
-                          fontSize: "11px",
-                          fontWeight: 600,
-                          padding: "2px 8px",
-                          borderRadius: "999px",
-                          background: "rgba(38, 132, 255, 0.18)",
-                          color: "var(--bleu-clair)",
-                        }}
-                      >
-                        {selectedDeps.length}{" "}
-                        {langue === "en" ? "selected" : langue === "wo" ? "tànn" : "cochée(s)"}
-                      </span>
-                    )}
-                  </label>
+                {currentLangMeta.supportsDynamicDeps ? (
+                  <div className="creer-tp-champ">
+                    <label
+                      htmlFor="deps-search"
+                      style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
+                    >
+                      <Package size={15} />
+                      {langage === "javascript"
+                        ? langue === "en"
+                          ? "Node.js / npm dependencies (optional — dynamic Docker build)"
+                          : "Dépendances Node.js / npm (facultatif — construction Docker dynamique)"
+                        : t("dependances")}
+                      {selectedDeps.length > 0 && (
+                        <span
+                          style={{
+                            fontSize: "11px",
+                            fontWeight: 600,
+                            padding: "2px 8px",
+                            borderRadius: "999px",
+                            background: "rgba(38, 132, 255, 0.18)",
+                            color: "var(--bleu-clair)",
+                          }}
+                        >
+                          {selectedDeps.length}{" "}
+                          {langue === "en" ? "selected" : langue === "wo" ? "tànn" : "cochée(s)"}
+                        </span>
+                      )}
+                    </label>
 
-                  <div
-                    style={{
-                      border: "1px solid var(--bordure)",
-                      borderRadius: "12px",
-                      padding: "12px",
-                      background: "var(--fond-secondaire)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "12px",
-                    }}
-                  >
-                    <div style={{ position: "relative" }}>
-                      <Search
-                        size={14}
-                        style={{
-                          position: "absolute",
-                          left: "11px",
-                          top: "50%",
-                          transform: "translateY(-50%)",
-                          color: "var(--texte-secondaire)",
-                        }}
-                      />
-                      <input
-                        id="deps-search"
-                        type="text"
-                        value={depSearch}
-                        onChange={(e) => setDepSearch(e.target.value)}
-                        placeholder={
-                          langue === "en"
-                            ? "Filter libraries (e.g. numpy, pandas, requests)..."
-                            : langue === "wo"
-                              ? "Seet bibliothèque (misaal: numpy, pandas)..."
-                              : "Filtrer les bibliothèques (ex. : numpy, pandas, requests)..."
-                        }
-                        style={{ paddingLeft: "32px", fontSize: "13px" }}
-                      />
-                    </div>
+                    <div
+                      style={{
+                        border: "1px solid var(--bordure)",
+                        borderRadius: "12px",
+                        padding: "12px",
+                        background: "var(--fond-secondaire)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "12px",
+                      }}
+                    >
+                      <div style={{ position: "relative" }}>
+                        <Search
+                          size={14}
+                          style={{
+                            position: "absolute",
+                            left: "11px",
+                            top: "50%",
+                            transform: "translateY(-50%)",
+                            color: "var(--texte-secondaire)",
+                          }}
+                        />
+                        <input
+                          id="deps-search"
+                          type="text"
+                          value={depSearch}
+                          onChange={(e) => setDepSearch(e.target.value)}
+                          placeholder={
+                            langage === "javascript"
+                              ? "Filtrer les paquets npm (ex. : lodash, dayjs, zod)..."
+                              : langue === "en"
+                                ? "Filter libraries (e.g. numpy, pandas, requests)..."
+                                : langue === "wo"
+                                  ? "Seet bibliothèque (misaal: numpy, pandas)..."
+                                  : "Filtrer les bibliothèques (ex. : numpy, pandas, requests)..."
+                          }
+                          style={{ paddingLeft: "32px", fontSize: "13px" }}
+                        />
+                      </div>
 
-                    {DEPENDENCY_CATALOG.map((group) => {
+                      {activeDepCatalog.map((group) => {
                       const query = depSearch.trim().toLowerCase();
                       const filtered = group.items.filter(
                         (item) =>
@@ -1123,32 +1245,60 @@ function CreerTpPage() {
                       );
                     })}
 
-                    <div style={{ borderTop: "1px solid var(--bordure)", paddingTop: "10px" }}>
-                      <label
-                        htmlFor="deps-tp"
-                        style={{
-                          display: "block",
-                          fontSize: "12px",
-                          color: "var(--texte-secondaire)",
-                          marginBottom: "6px",
-                        }}
-                      >
-                        {langue === "en"
-                          ? "Other custom PyPI package(s) or pinned versions (optional):"
-                          : langue === "wo"
-                            ? "Yeneen dépendances PyPI walla version yu wér (du war) :"
-                            : "Autre(s) paquet(s) PyPI ou version précise (facultatif) :"}
-                      </label>
-                      <input
-                        id="deps-tp"
-                        type="text"
-                        placeholder={t("dependancesPlaceholder")}
-                        value={dependenciesRaw}
-                        onChange={(e) => setDependenciesRaw(e.target.value)}
-                      />
+                      <div style={{ borderTop: "1px solid var(--bordure)", paddingTop: "10px" }}>
+                        <label
+                          htmlFor="deps-tp"
+                          style={{
+                            display: "block",
+                            fontSize: "12px",
+                            color: "var(--texte-secondaire)",
+                            marginBottom: "6px",
+                          }}
+                        >
+                          {langage === "javascript"
+                            ? "Autre(s) paquet(s) npm (ex. : lodash@4.17.21, dayjs) :"
+                            : langue === "en"
+                              ? "Other custom PyPI package(s) or pinned versions (optional):"
+                              : langue === "wo"
+                                ? "Yeneen dépendances PyPI walla version yu wér (du war) :"
+                                : "Autre(s) paquet(s) PyPI ou version précise (facultatif) :"}
+                        </label>
+                        <input
+                          id="deps-tp"
+                          type="text"
+                          placeholder={
+                            langage === "javascript"
+                              ? "Ex. : lodash, dayjs@1.11.13"
+                              : t("dependancesPlaceholder")
+                          }
+                          value={dependenciesRaw}
+                          onChange={(e) => setDependenciesRaw(e.target.value)}
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
+                ) : (
+                  <div
+                    className="creer-tp-champ"
+                    style={{
+                      padding: "12px 14px",
+                      borderRadius: "10px",
+                      border: "1px solid var(--bordure)",
+                      background: "var(--fond-secondaire)",
+                      fontSize: "13px",
+                      color: "var(--texte-secondaire)",
+                    }}
+                  >
+                    <strong style={{ color: "var(--texte)" }}>
+                      {currentLangMeta.label} — Sandbox prête à l&apos;emploi
+                    </strong>
+                    <div style={{ marginTop: "4px" }}>
+                      {langue === "en"
+                        ? `The Docker image ${currentLangMeta.dockerImage} includes the full standard library and isolated probe (exception example: ${currentLangMeta.exampleException}).`
+                        : `L'image Docker ${currentLangMeta.dockerImage} inclut déjà la bibliothèque standard complète et la sonde isolée (ex. d'exception : ${currentLangMeta.exampleException}).`}
+                    </div>
+                  </div>
+                )}
               </section>
 
               <section className="creer-tp-section">

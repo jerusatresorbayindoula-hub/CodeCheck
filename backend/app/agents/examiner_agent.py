@@ -11,12 +11,14 @@ Principe (dossier d'audit pages 6, 9 et 14) :
 """
 
 import ast
+import contextlib
 import hashlib
 import json
 import os
 import random
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -29,7 +31,7 @@ from app.db.models import Answer, Assignment, Question, Submission
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
 from app.llm.fallback import FallbackLLMClient
-from app.sandbox.case_evaluator import values_match
+from app.sandbox.case_evaluator import INFRA_EXCEPTIONS, values_match
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
 
 ALLOWED_TOOLS = {"executer", "interroger", "conclure"}
@@ -53,7 +55,85 @@ def _extract_snippet(source: str, func_name: str, fallback_line: int = 1) -> tup
     return "\n".join(lines[start - 1 : end]), start
 
 
-_INFRA_ERRORS = {"SandboxError", "ModuleLoadError", "InvalidTargetPath", "InvalidProbeArgs"}
+_INFRA_ERRORS = INFRA_EXCEPTIONS | frozenset({"TimeoutError"})
+
+# A55 : verrous par soumission avec comptage de references pour serialiser examiner_state_json
+_STATE_LOCKS_GUARD = threading.Lock()
+_STATE_LOCKS: dict[str, tuple[threading.RLock, int]] = {}
+
+
+@contextlib.contextmanager
+def lock_submission_state(submission_id: str):
+    """Acquiert un verrou reentrant dedie a la soumission (evite toute race examiner/oral)."""
+    with _STATE_LOCKS_GUARD:
+        entry = _STATE_LOCKS.get(submission_id)
+        if entry is None:
+            lock = threading.RLock()
+            _STATE_LOCKS[submission_id] = (lock, 1)
+        else:
+            lock, refs = entry
+            _STATE_LOCKS[submission_id] = (lock, refs + 1)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _STATE_LOCKS_GUARD:
+            cur = _STATE_LOCKS.get(submission_id)
+            if cur is not None:
+                cur_lock, cur_refs = cur
+                if cur_refs <= 1:
+                    _STATE_LOCKS.pop(submission_id, None)
+                else:
+                    _STATE_LOCKS[submission_id] = (cur_lock, cur_refs - 1)
+
+
+def refresh_locked_submission_state(db: Session, submission: Submission) -> dict:
+    """Verrouille la ligne Submission en base (`FOR UPDATE` hors SQLite) et recharge l'etat JSON le plus recent (A55)."""
+    try:
+        bind = db.get_bind()
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", "")
+        if dialect_name and dialect_name != "sqlite":
+            locked = (
+                db.query(Submission)
+                .filter(Submission.id == submission.id)
+                .with_for_update()
+                .first()
+            )
+            if locked is not None and locked is not submission:
+                submission.examiner_state_json = locked.examiner_state_json
+        else:
+            db.refresh(submission, attribute_names=["examiner_state_json"])
+    except Exception:
+        pass
+    return load_examiner_state(submission)
+
+
+def save_examiner_state_section(
+    db: Session,
+    submission: Submission,
+    *,
+    examiner_state: dict | None = None,
+    oral_defense: dict | None = None,
+) -> dict:
+    """Met a jour atomiquement une section de `examiner_state_json` sans ecraser l'autre agent (A55)."""
+    with lock_submission_state(submission.id):
+        latest = refresh_locked_submission_state(db, submission)
+        if examiner_state is not None:
+            merged = dict(examiner_state)
+            # Preserve les sections gerees par d'autres agents (oral_defense, nextgen_qlc_generated, etc.)
+            for foreign_key in ("oral_defense", "nextgen_qlc_generated"):
+                if foreign_key in latest and foreign_key not in merged:
+                    merged[foreign_key] = latest[foreign_key]
+                elif foreign_key == "oral_defense" and foreign_key in latest:
+                    merged[foreign_key] = latest[foreign_key]
+            save_examiner_state(submission, merged)
+            return merged
+        if oral_defense is not None:
+            latest["oral_defense"] = oral_defense
+            save_examiner_state(submission, latest)
+            return latest
+        return latest
 
 
 def _ensure_choices_include_answer(
@@ -110,7 +190,10 @@ def _execute_in_temp_workspace(
     files_snapshot_json: str | None = None,
 ) -> dict:
     """Execute la sonde sur le snapshot complet du depot etudiant (mono ou multi-dossiers) dans un dossier isole."""
-    safe_rel = normalize_safe_relpath(target_file, require_py=True)
+    from app.languages.registry import allowed_extensions_for_language
+
+    exts = allowed_extensions_for_language(getattr(adapter, "language", "python"))
+    safe_rel = normalize_safe_relpath(target_file, require_py=False, allowed_extensions=exts)
     tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_exam_"))
     try:
         materialize_workspace_files(
@@ -118,6 +201,7 @@ def _execute_in_temp_workspace(
             files_snapshot_json=files_snapshot_json,
             override_relpath=safe_rel if not files_snapshot_json else None,
             override_content=source_code if not files_snapshot_json else None,
+            allowed_override_extensions=exts,
         )
         # S'assure que le fichier cible existe meme si files_snapshot_json etait partiel
         if not (tmp_dir / safe_rel).exists() and source_code:
@@ -125,6 +209,7 @@ def _execute_in_temp_workspace(
                 tmp_dir,
                 override_relpath=safe_rel,
                 override_content=source_code,
+                allowed_override_extensions=exts,
             )
         return adapter.call_function(tmp_dir, safe_rel, func_name, args)
     finally:
@@ -242,10 +327,20 @@ class ExaminerAgent:
         assignment: Assignment,
     ) -> dict:
         """Fait avancer la boucle d'agent jusqu'a produire une question a poser ou conclure."""
-        state = load_examiner_state(submission)
+        with lock_submission_state(submission.id):
+            state = refresh_locked_submission_state(db, submission)
         if state["status"] == "concluded" or state.get("pending_question") is not None:
             return state
 
+        from app.languages.registry import (
+            allowed_extensions_for_language,
+            get_language_spec,
+            normalize_language,
+        )
+
+        tp_lang = normalize_language(getattr(assignment, "language", "python"))
+        lang_exts = allowed_extensions_for_language(tp_lang)
+        lang_spec = get_language_spec(tp_lang)
         source_code = submission.source_code_snapshot or ""
         target_file = assignment.challenge_target_file
         if not target_file or target_file.strip().lower() == "auto":
@@ -258,12 +353,16 @@ class ExaminerAgent:
                     pass
         repo_files = _parse_repo_files(submission.files_snapshot_json)
         if not target_file or target_file.strip().lower() == "auto":
-            first_py = next((e["path"] for e in repo_files if str(e.get("path", "")).endswith(".py")), "main.py")
-            target_file = str(first_py)
+            first_src = next(
+                (e["path"] for e in repo_files if str(e.get("path", "")).lower().endswith(lang_exts)),
+                lang_spec.default_target_file,
+            )
+            target_file = str(first_src)
         functions, sources_by_file = analyze_repo_python_files(
             target_file=target_file,
             target_source=source_code,
             repo_files=repo_files,
+            language=tp_lang,
         )
         # Attache les arguments reels des public_test_cases du TP prof sur chaque fonction (TP custom !)
         try:
@@ -287,8 +386,8 @@ class ExaminerAgent:
 
         if not fn_map:
             state["status"] = "concluded"
-            state["bilan"] = "Aucune fonction Python analysable pour mener l'entretien."
-            save_examiner_state(submission, state)
+            state["bilan"] = f"Aucune fonction {lang_spec.label} analysable pour mener l'entretien."
+            save_examiner_state_section(db, submission, examiner_state=state)
             db.commit()
             return state
 
@@ -448,7 +547,7 @@ class ExaminerAgent:
                         "resultat": {"en_attente_reponse": q_id, "preuve": pkey},
                     }
                 )
-                save_examiner_state(submission, state)
+                save_examiner_state_section(db, submission, examiner_state=state)
                 db.commit()
                 return state
 
@@ -492,66 +591,67 @@ class ExaminerAgent:
         free_text_note: str = "",
     ) -> dict:
         """Enregistre la reponse de l'etudiant a la question en cours et relance l'agent pour la suite."""
-        state = load_examiner_state(submission)
-        pending = state.get("pending_question")
-        if state["status"] == "concluded" or pending is None:
-            return state
+        with lock_submission_state(submission.id):
+            state = refresh_locked_submission_state(db, submission)
+            pending = state.get("pending_question")
+            if state["status"] == "concluded" or pending is None:
+                return state
 
-        pkey = pending["proof_key"]
-        proof = state["proofs"].get(pkey, {})
-        expected = str(proof.get("result") or "")
-        is_free_text = bool(pending.get("free_text", False))
+            pkey = pending["proof_key"]
+            proof = state["proofs"].get(pkey, {})
+            expected = str(proof.get("result") or "")
+            is_free_text = bool(pending.get("free_text", False))
 
-        if is_free_text:
-            # Reponse libre transmise a l'enseignant SANS notation automatique (page 9)
-            is_correct = None
-        else:
-            probe_like = {
-                "ok": bool(proof.get("ok", True)),
-                "value": expected if proof.get("ok", True) else None,
-                "exception": None if proof.get("ok", True) else expected,
-            }
-            is_correct = values_match(
-                probe_like,
-                given_answer.strip(),
-                is_exception=(not bool(proof.get("ok", True))),
-            ) or given_answer.strip() == expected.strip()
-
-        entry = {
-            "id": pending["id"],
-            "proof_key": pkey,
-            "file": pending["file"],
-            "function": pending["function"],
-            "lineno": pending["lineno"],
-            "question": pending["question"],
-            "evidence": proof.get("evidence"),
-            "expected": expected,
-            "given": given_answer.strip(),
-            "free_text": is_free_text,
-            "free_text_note": free_text_note.strip(),
-            "is_correct": is_correct,
-            "reason": pending.get("reason", ""),
-        }
-        state["history"].append(entry)
-        state["pending_question"] = None
-
-        # Met a jour la derniere entree `interroger` dans le journal pour que le LLM lise la reponse !
-        for j_item in reversed(state["journal"]):
-            if (
-                isinstance(j_item.get("choix"), dict)
-                and j_item["choix"].get("outil") == "interroger"
-                and isinstance(j_item.get("resultat"), dict)
-                and j_item["resultat"].get("en_attente_reponse") == pending["id"]
-            ):
-                j_item["resultat"] = {
-                    "reponse": given_answer.strip(),
-                    "juste": is_correct,
-                    "free_text": is_free_text,
+            if is_free_text:
+                # Reponse libre transmise a l'enseignant SANS notation automatique (page 9)
+                is_correct = None
+            else:
+                probe_like = {
+                    "ok": bool(proof.get("ok", True)),
+                    "value": expected if proof.get("ok", True) else None,
+                    "exception": None if proof.get("ok", True) else expected,
                 }
-                break
+                is_correct = values_match(
+                    probe_like,
+                    given_answer.strip(),
+                    is_exception=(not bool(proof.get("ok", True))),
+                ) or given_answer.strip() == expected.strip()
 
-        save_examiner_state(submission, state)
-        db.commit()
+            entry = {
+                "id": pending["id"],
+                "proof_key": pkey,
+                "file": pending["file"],
+                "function": pending["function"],
+                "lineno": pending["lineno"],
+                "question": pending["question"],
+                "evidence": proof.get("evidence"),
+                "expected": expected,
+                "given": given_answer.strip(),
+                "free_text": is_free_text,
+                "free_text_note": free_text_note.strip(),
+                "is_correct": is_correct,
+                "reason": pending.get("reason", ""),
+            }
+            state["history"].append(entry)
+            state["pending_question"] = None
+
+            # Met a jour la derniere entree `interroger` dans le journal pour que le LLM lise la reponse !
+            for j_item in reversed(state["journal"]):
+                if (
+                    isinstance(j_item.get("choix"), dict)
+                    and j_item["choix"].get("outil") == "interroger"
+                    and isinstance(j_item.get("resultat"), dict)
+                    and j_item["resultat"].get("en_attente_reponse") == pending["id"]
+                ):
+                    j_item["resultat"] = {
+                        "reponse": given_answer.strip(),
+                        "juste": is_correct,
+                        "free_text": is_free_text,
+                    }
+                    break
+
+            save_examiner_state_section(db, submission, examiner_state=state)
+            db.commit()
 
         # Fait decider la suite par l'agent (cas plus simple, nouveau cas ou conclusion)
         return self.advance_until_question_or_done(db, submission, assignment)
@@ -560,55 +660,57 @@ class ExaminerAgent:
         self, db: Session, submission: Submission, state: dict, duration_ms: int
     ) -> None:
         """Persiste la conclusion et synchronise les questions/reponses verifiees pour le scoring 40/30/30."""
-        save_examiner_state(submission, state)
+        with lock_submission_state(submission.id):
+            save_examiner_state_section(db, submission, examiner_state=state)
 
-        # Synchronise les questions notees (non-libres) avec la table Question/Answer
-        # uniquement si l'etudiant n'avait pas deja repondu via le QCM classique de secours
-        scored_items = [h for h in state["history"] if not h.get("free_text")]
-        if state["history"] and not any(q.answer is not None for q in submission.questions):
-            for existing_q in list(submission.questions):
-                db.delete(existing_q)
-            db.flush()
-
-            for item in scored_items:
-                q = Question(
-                    id=str(uuid.uuid4()),
-                    submission_id=submission.id,
-                    type="adaptive_examiner",
-                    target_file=item["file"],
-                    target_function=item["function"],
-                    target_lineno=int(item.get("lineno") or 1),
-                    prompt_text=item["question"],
-                    choices_json=json.dumps([item["expected"], item["given"]], ensure_ascii=False),
-                    correct_answer=item["expected"],
-                    execution_evidence=item.get("evidence"),
-                    computed_by="execution",
-                )
-                db.add(q)
+            # Synchronise les questions notees (non-libres) avec la table Question/Answer
+            # uniquement si l'etudiant n'avait pas deja repondu via le QCM classique de secours
+            # A23 : ne jamais effacer les QLC existantes si toutes les questions etaient free_text
+            scored_items = [h for h in state["history"] if not h.get("free_text")]
+            if scored_items and not any(q.answer is not None for q in submission.questions):
+                for existing_q in list(submission.questions):
+                    db.delete(existing_q)
                 db.flush()
-                db.add(
-                    Answer(
-                        id=str(uuid.uuid4()),
-                        question_id=q.id,
-                        given_answer=item["given"],
-                        is_correct=bool(item.get("is_correct")),
-                    )
-                )
 
-        record_agent_trace(
-            submission,
-            AgentStepTrace(
-                agent=self.name,
-                role=self.role,
-                action="adaptive_interview",
-                status="ok",
-                duration_ms=duration_ms,
-                summary=(
-                    f"Entretien adaptatif conclu en {state['step_count']} étape(s) "
-                    f"({len(state['history'])} question(s), {len(state['proofs'])} preuve(s) exécutée(s)). "
-                    f"Bilan : {state['bilan']}"
+                for item in scored_items:
+                    q = Question(
+                        id=str(uuid.uuid4()),
+                        submission_id=submission.id,
+                        type="adaptive_examiner",
+                        target_file=item["file"],
+                        target_function=item["function"],
+                        target_lineno=int(item.get("lineno") or 1),
+                        prompt_text=item["question"],
+                        choices_json=json.dumps([item["expected"], item["given"]], ensure_ascii=False),
+                        correct_answer=item["expected"],
+                        execution_evidence=item.get("evidence"),
+                        computed_by="execution",
+                    )
+                    db.add(q)
+                    db.flush()
+                    db.add(
+                        Answer(
+                            id=str(uuid.uuid4()),
+                            question_id=q.id,
+                            given_answer=item["given"],
+                            is_correct=bool(item.get("is_correct")),
+                        )
+                    )
+
+            record_agent_trace(
+                submission,
+                AgentStepTrace(
+                    agent=self.name,
+                    role=self.role,
+                    action="adaptive_interview",
+                    status="ok",
+                    duration_ms=duration_ms,
+                    summary=(
+                        f"Entretien adaptatif conclu en {state['step_count']} étape(s) "
+                        f"({len(state['history'])} question(s), {len(state['proofs'])} preuve(s) exécutée(s)). "
+                        f"Bilan : {state['bilan']}"
+                    ),
+                    uses_llm=bool(getattr(self.llm, "is_remote_llm", False)),
                 ),
-                uses_llm=bool(getattr(self.llm, "is_remote_llm", False)),
-            ),
-        )
-        db.commit()
+            )
+            db.commit()

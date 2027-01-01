@@ -25,7 +25,7 @@ import type {
 
 const API_BASE =
   (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, "") ||
-  "http://localhost:8000/api";
+  "/api";
 
 const BACKEND_ROOT = API_BASE.replace(/\/api$/, "");
 const TOKEN_STORAGE_KEY = "codecheck_auth_token";
@@ -210,17 +210,23 @@ export function listSubmissions(params?: {
 export function getSubmission(
   submissionId: string
 ): Promise<SubmissionStateResponse> {
-  return request<SubmissionStateResponse>(`/submissions/${submissionId}`);
+  return request<SubmissionStateResponse>(
+    `/submissions/${encodeURIComponent(submissionId)}`
+  );
 }
 
 export function getSubmissionFiles(
   submissionId: string
 ): Promise<SubmissionFilesResponse> {
-  return request<SubmissionFilesResponse>(`/submissions/${submissionId}/files`);
+  return request<SubmissionFilesResponse>(
+    `/submissions/${encodeURIComponent(submissionId)}/files`
+  );
 }
 
 export function getQuestions(submissionId: string): Promise<QuestionPublic[]> {
-  return request<QuestionPublic[]>(`/submissions/${submissionId}/questions`);
+  return request<QuestionPublic[]>(
+    `/submissions/${encodeURIComponent(submissionId)}/questions`
+  );
 }
 
 export function submitAnswers(
@@ -228,7 +234,7 @@ export function submitAnswers(
   answers: AnswerItem[]
 ): Promise<AnswersSubmittedResponse> {
   return request<AnswersSubmittedResponse>(
-    `/submissions/${submissionId}/answers`,
+    `/submissions/${encodeURIComponent(submissionId)}/answers`,
     {
       method: "POST",
       body: JSON.stringify({ answers }),
@@ -237,21 +243,28 @@ export function submitAnswers(
 }
 
 export function getChallenge(submissionId: string): Promise<ChallengeResponse> {
-  return request<ChallengeResponse>(`/submissions/${submissionId}/challenge`);
+  return request<ChallengeResponse>(
+    `/submissions/${encodeURIComponent(submissionId)}/challenge`
+  );
 }
 
 export function submitChallenge(
   submissionId: string,
   code: string
 ): Promise<ChallengeResult> {
-  return request<ChallengeResult>(`/submissions/${submissionId}/challenge`, {
-    method: "POST",
-    body: JSON.stringify({ code }),
-  });
+  return request<ChallengeResult>(
+    `/submissions/${encodeURIComponent(submissionId)}/challenge`,
+    {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    }
+  );
 }
 
 export function getReport(submissionId: string): Promise<ReportResponse> {
-  return request<ReportResponse>(`/submissions/${submissionId}/report`);
+  return request<ReportResponse>(
+    `/submissions/${encodeURIComponent(submissionId)}/report`
+  );
 }
 
 // --- Examinateur adaptatif (Etape 5) ---
@@ -260,7 +273,7 @@ export function startExaminer(
   submissionId: string
 ): Promise<ExaminerStateResponse> {
   return request<ExaminerStateResponse>(
-    `/submissions/${submissionId}/examiner/start`,
+    `/submissions/${encodeURIComponent(submissionId)}/examiner/start`,
     { method: "POST" }
   );
 }
@@ -269,7 +282,7 @@ export function getExaminerState(
   submissionId: string
 ): Promise<ExaminerStateResponse> {
   return request<ExaminerStateResponse>(
-    `/submissions/${submissionId}/examiner`
+    `/submissions/${encodeURIComponent(submissionId)}/examiner`
   );
 }
 
@@ -279,7 +292,7 @@ export function submitExaminerAnswer(
   free_text_note = ""
 ): Promise<ExaminerStateResponse> {
   return request<ExaminerStateResponse>(
-    `/submissions/${submissionId}/examiner/answer`,
+    `/submissions/${encodeURIComponent(submissionId)}/examiner/answer`,
     {
       method: "POST",
       body: JSON.stringify({ answer, free_text_note }),
@@ -303,7 +316,7 @@ export function validateReport(
   payload: TeacherValidationRequest
 ): Promise<TeacherValidationResponse> {
   return request<TeacherValidationResponse>(
-    `/reports/${reportId}/validate`,
+    `/reports/${encodeURIComponent(reportId)}/validate`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -832,4 +845,49 @@ export async function downloadClassAnalyticsCsv(
   // B61 : differe la revocation de l'ObjectURL pour ne pas couper les telechargements Safari/Firefox
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   return filename;
+}
+
+// --- Desktop Salle d'Examen & Telemetrie comportementale discrete (PDF #2 & #20) ---
+
+export interface ExamTelemetryEventPayload {
+  event_type:
+    | "window_blur"
+    | "alt_tab"
+    | "fullscreen_exit"
+    | "visibility_hidden"
+    | "large_paste"
+    | "focus_restored"
+    | "exam_started"
+    | "exam_ended";
+  source?: "desktop_pywebview" | "web_browser";
+  phase?: "questions" | "challenge" | "general";
+  duration_ms?: number;
+  pasted_chars?: number;
+  detail?: string;
+}
+
+export function sendExamTelemetryEvents(
+  submissionId: string,
+  events: ExamTelemetryEventPayload[]
+): Promise<{ recorded: number; status: string }> {
+  return request<{ recorded: number; status: string }>(
+    `/desktop/submissions/${encodeURIComponent(submissionId)}/exam-events`,
+    {
+      method: "POST",
+      body: JSON.stringify({ events }),
+    }
+  );
+}
+
+// --- Questions QLC Nouvelle Generation (Mutation, Chasse au bug, Iterations — PDF #8) ---
+
+export function generateNextGenQuestions(
+  submissionId: string
+): Promise<QuestionPublic[]> {
+  return request<QuestionPublic[]>(
+    `/submissions/${encodeURIComponent(submissionId)}/questions/nextgen`,
+    {
+      method: "POST",
+    }
+  );
 }

@@ -42,8 +42,17 @@ export default function OralDefensePanel({
 
   const recRef = useRef<SpeechRecognitionInstance | null>(null);
   const startedAtRef = useRef<number>(Date.now());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   function speakText(text: string) {
+    if (!mountedRef.current) return;
     if (typeof window === "undefined" || !("speechSynthesis" in window) || !text) {
       return;
     }
@@ -123,7 +132,7 @@ export default function OralDefensePanel({
       for (let i = 0; i < event.results.length; i += 1) {
         full += event.results[i][0]?.transcript || "";
       }
-      setTranscript(full.trim());
+      setTranscript(full.trim().slice(0, 4000));
       setInputMode("voice");
     };
     rec.onerror = (event) => {
@@ -171,10 +180,11 @@ export default function OralDefensePanel({
     try {
       const updated = await submitOralAnswer(
         submissionId,
-        transcript.trim(),
+        transcript.trim().slice(0, 4000),
         inputMode,
         durationSec
       );
+      if (!mountedRef.current) return;
       setState(updated);
       setTranscript("");
       setInputMode("text");
@@ -184,13 +194,14 @@ export default function OralDefensePanel({
         speakText(updated.current_question.prompt);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(
         err instanceof Error
           ? err.message
           : "Erreur lors de l'envoi de votre réponse orale."
       );
     } finally {
-      setSending(false);
+      if (mountedRef.current) setSending(false);
     }
   }
 
@@ -428,8 +439,9 @@ export default function OralDefensePanel({
 
             <textarea
               value={transcript}
+              maxLength={4000}
               onChange={(e) => {
-                setTranscript(e.target.value);
+                setTranscript(e.target.value.slice(0, 4000));
                 if (!recording) setInputMode("text");
               }}
               placeholder="Votre réponse vocale s'affiche ici en direct (vous pouvez aussi la compléter au clavier)..."

@@ -11,6 +11,7 @@ from app.db.models import Assignment, Question, Submission
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
 from app.sandbox.repo_fetcher import RepoFetchError
+from app.services.json_validation import parse_json_list
 
 logger = logging.getLogger("codecheck.agents.orchestrator")
 
@@ -68,12 +69,7 @@ class OrchestratorAgent:
                 db.commit()
 
                 # Parse les cas publics avant la capture pour permettre l'auto-detection multi-dossiers
-                try:
-                    public_cases = json.loads(assignment.public_test_cases_json or "[]")
-                    if not isinstance(public_cases, list):
-                        public_cases = []
-                except json.JSONDecodeError:
-                    public_cases = []
+                public_cases = parse_json_list(assignment.public_test_cases_json)
 
                 repo_dir, files, target_snapshot, resolved_target_file, capture_trace = (
                     self.sandbox_agent.checkout_and_capture(
@@ -92,21 +88,11 @@ class OrchestratorAgent:
                 db.commit()
 
                 # Parse les exigences et la suite pytest eventuellement validee par l'enseignant
-                try:
-                    requirements = json.loads(getattr(assignment, "requirements_json", None) or "[]")
-                    if not isinstance(requirements, list):
-                        requirements = []
-                except json.JSONDecodeError:
-                    requirements = []
+                requirements = parse_json_list(getattr(assignment, "requirements_json", None))
 
-                try:
-                    tests_mapping = json.loads(
-                        getattr(assignment, "generated_tests_mapping_json", None) or "[]"
-                    )
-                    if not isinstance(tests_mapping, list):
-                        tests_mapping = []
-                except json.JSONDecodeError:
-                    tests_mapping = []
+                tests_mapping = parse_json_list(
+                    getattr(assignment, "generated_tests_mapping_json", None)
+                )
 
                 tests_validation_status = (
                     (getattr(assignment, "tests_validation_status", None) or "none").strip().lower()
@@ -159,7 +145,7 @@ class OrchestratorAgent:
 
                 if target_snapshot is None:
                     raise FileNotFoundError(
-                        "Aucun fichier Python analysable trouvé dans le dépôt."
+                        "Aucun fichier source analysable trouvé dans le dépôt."
                         if assignment.challenge_target_file.strip().lower() == "auto"
                         else f"Fichier `{assignment.challenge_target_file}` introuvable dans le dépôt."
                     )

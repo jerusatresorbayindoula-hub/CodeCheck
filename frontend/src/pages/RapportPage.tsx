@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   BarChart3,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardCheck,
@@ -14,8 +15,10 @@ import {
   FileCode2,
   FlaskConical,
   HelpCircle,
+  Keyboard,
   Loader2,
   MessageSquareText,
+  Shield,
   Sparkles,
   Wrench,
   X,
@@ -317,6 +320,13 @@ function RapportPage() {
     setFixData(null);
     setAuditSignals(null);
     setValidationMsg("");
+    // A63 : reinitialise decision, onglet et modales des changement de soumission
+    setDecision("approved");
+    setTeacherNote("");
+    setReviewTab("exigences");
+    setInspectorOpen(false);
+    setFixModalOpen(false);
+    setShowAgentTrace(false);
 
     Promise.all([
       getReport(submissionId),
@@ -572,6 +582,112 @@ function RapportPage() {
                   </article>
                 </section>
 
+                {((report.requirements_coverage && report.requirements_coverage.length > 0) ||
+                  report.coverage_summary) && (
+                  <section className="rapport-conseils">
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: "10px",
+                        flexWrap: "wrap",
+                        marginBottom: "12px",
+                      }}
+                    >
+                      <h2 style={{ margin: 0, display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <CheckCircle2 size={19} style={{ color: "var(--bleu-clair)" }} />
+                        Couverture des exigences (3 états)
+                      </h2>
+                      {(() => {
+                        const items = report.requirements_coverage || [];
+                        const summary = report.coverage_summary || {
+                          total: items.length,
+                          verified: items.filter((r) => r.status === "verified").length,
+                          failed: items.filter((r) => r.status === "failed").length,
+                          unverified: items.filter((r) => r.status === "unverified").length,
+                        };
+                        return (
+                          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", fontSize: "12px", fontWeight: 600 }}>
+                            <span style={{ padding: "3px 9px", borderRadius: "999px", background: "rgba(34, 197, 94, 0.16)", color: "#4ade80", border: "1px solid rgba(34, 197, 94, 0.35)" }}>
+                              Vérifiées : {summary.verified}
+                            </span>
+                            <span style={{ padding: "3px 9px", borderRadius: "999px", background: "rgba(239, 68, 68, 0.16)", color: "#f87171", border: "1px solid rgba(239, 68, 68, 0.35)" }}>
+                              En échec : {summary.failed}
+                            </span>
+                            <span style={{ padding: "3px 9px", borderRadius: "999px", background: "rgba(245, 158, 11, 0.16)", color: "#fbbf24", border: "1px solid rgba(245, 158, 11, 0.35)" }}>
+                              Non vérifiées : {summary.unverified}
+                            </span>
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    {report.requirements_coverage && report.requirements_coverage.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                        {report.requirements_coverage.map((req) => {
+                          const badgeStyle =
+                            req.status === "verified"
+                              ? { background: "rgba(34, 197, 94, 0.16)", color: "#4ade80", border: "1px solid rgba(34, 197, 94, 0.35)" }
+                              : req.status === "failed"
+                                ? { background: "rgba(239, 68, 68, 0.16)", color: "#f87171", border: "1px solid rgba(239, 68, 68, 0.35)" }
+                                : { background: "rgba(245, 158, 11, 0.16)", color: "#fbbf24", border: "1px solid rgba(245, 158, 11, 0.35)" };
+                          const fallbackLabel =
+                            req.status === "verified"
+                              ? "Vérifiée"
+                              : req.status === "failed"
+                                ? "En échec"
+                                : "Non vérifiée";
+                          return (
+                            <div
+                              key={req.id}
+                              style={{
+                                padding: "12px 14px",
+                                borderRadius: "10px",
+                                border: "1px solid var(--bordure)",
+                                background: "var(--fond-secondaire)",
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap", marginBottom: "4px" }}>
+                                <strong style={{ fontSize: "14px" }}>
+                                  <code>{req.id}</code> — {req.title}
+                                </strong>
+                                <span
+                                  style={{
+                                    ...badgeStyle,
+                                    fontSize: "11.5px",
+                                    fontWeight: 700,
+                                    padding: "3px 9px",
+                                    borderRadius: "999px",
+                                  }}
+                                >
+                                  {req.label || fallbackLabel}
+                                </span>
+                              </div>
+                              {req.reason && (
+                                <p style={{ margin: "4px 0", fontSize: "13px", color: "var(--texte-secondaire)" }}>
+                                  {req.reason}
+                                </p>
+                              )}
+                              {req.counts && req.counts.total > 0 && (
+                                <p style={{ margin: "4px 0 0", fontSize: "12px", color: "var(--texte-secondaire)" }}>
+                                  Tests liés : <strong>{req.counts.passed} / {req.counts.total}</strong> réussis
+                                  {req.counts.failed > 0 ? ` (${req.counts.failed} en échec)` : ""}
+                                </p>
+                              )}
+                              {req.missing_tests && req.missing_tests.length > 0 && (
+                                <p style={{ margin: "4px 0 0", fontSize: "12px", color: "#fbbf24" }}>
+                                  Tests manquants : <code>{req.missing_tests.join(", ")}</code>
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                )}
+
                 <section className="rapport-conseils">
                   <h2>{t("conseils")}</h2>
                   {report.refactor_suggestions.map((suggestion, idx) => (
@@ -723,6 +839,164 @@ function RapportPage() {
                             </div>
                           ))}
                         </div>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {report.vscode_typing_proof && (
+                  <section className="rapport-conseils">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap", marginBottom: "10px" }}>
+                      <h2 style={{ margin: 0, display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <Keyboard size={19} style={{ color: "var(--bleu-clair)" }} />
+                        Preuve de rédaction VS Code (Compagnon)
+                      </h2>
+                      {(() => {
+                        const vc = report.vscode_typing_proof.verdict_code;
+                        const style =
+                          vc === "authentic_progressive"
+                            ? { background: "rgba(34, 197, 94, 0.16)", color: "#4ade80", border: "1px solid rgba(34, 197, 94, 0.35)" }
+                            : vc === "mixed_editing"
+                              ? { background: "rgba(38, 132, 255, 0.16)", color: "var(--bleu-clair)", border: "1px solid rgba(38, 132, 255, 0.35)" }
+                              : vc === "high_paste_ratio"
+                                ? { background: "rgba(251, 146, 60, 0.16)", color: "#fb923c", border: "1px solid rgba(251, 146, 60, 0.4)" }
+                                : { background: "rgba(239, 68, 68, 0.16)", color: "#f87171", border: "1px solid rgba(239, 68, 68, 0.35)" };
+                        const label =
+                          vc === "authentic_progressive"
+                            ? "Rédaction progressive authentique"
+                            : vc === "mixed_editing"
+                              ? "Rédaction mixte vérifiée"
+                              : vc === "high_paste_ratio"
+                                ? "Fort ratio de copier-coller (signal neutre)"
+                                : "Signature / intégrité non vérifiée";
+                        return (
+                          <span style={{ ...style, fontSize: "12px", fontWeight: 700, padding: "4px 10px", borderRadius: "999px" }}>
+                            {label}
+                          </span>
+                        );
+                      })()}
+                    </div>
+
+                    <p style={{ margin: "0 0 12px", fontSize: "13.5px", color: "var(--texte-secondaire)" }}>
+                      {report.vscode_typing_proof.summary_fr}
+                    </p>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", fontSize: "12.5px" }}>
+                      <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                        Signature HMAC : <strong style={{ color: report.vscode_typing_proof.signature_valid ? "#4ade80" : "#f87171" }}>{report.vscode_typing_proof.signature_valid ? "Valide" : "Invalide"}</strong>
+                      </span>
+                      <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                        Hash SHA-256 : <strong style={{ color: report.vscode_typing_proof.content_hash_match ? "#4ade80" : "#f87171" }}>{report.vscode_typing_proof.content_hash_match ? "Conforme" : "Divergent"}</strong>
+                      </span>
+                      {typeof report.vscode_typing_proof.keystrokes === "number" && (
+                        <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                          Frappes : <strong>{report.vscode_typing_proof.keystrokes}</strong>
+                        </span>
+                      )}
+                      {typeof report.vscode_typing_proof.typed_chars === "number" && (
+                        <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                          Saisis : <strong>{report.vscode_typing_proof.typed_chars} car.</strong>
+                        </span>
+                      )}
+                      {typeof report.vscode_typing_proof.pasted_chars === "number" && (
+                        <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                          Collés : <strong>{report.vscode_typing_proof.pasted_chars} car.</strong>
+                          {typeof report.vscode_typing_proof.paste_ratio === "number"
+                            ? ` (${Math.round(report.vscode_typing_proof.paste_ratio * 100)} %)`
+                            : ""}
+                        </span>
+                      )}
+                      {typeof report.vscode_typing_proof.active_seconds === "number" && (
+                        <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                          Édition active : <strong>{report.vscode_typing_proof.active_seconds}s</strong>
+                        </span>
+                      )}
+                    </div>
+                  </section>
+                )}
+
+                {isTeacher && report.exam_telemetry && (
+                  <section className="rapport-conseils">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px", flexWrap: "wrap", marginBottom: "10px" }}>
+                      <h2 style={{ margin: 0, display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                        <Shield size={19} style={{ color: "var(--bleu-clair)" }} />
+                        Télémétrie Salle d'Examen (Enseignant — 0 LLM)
+                      </h2>
+                      <span
+                        style={{
+                          fontSize: "12px",
+                          fontWeight: 700,
+                          padding: "4px 10px",
+                          borderRadius: "999px",
+                          border: "1px solid var(--bordure)",
+                          background: report.exam_telemetry.desktop_exam_mode
+                            ? "rgba(38, 132, 255, 0.16)"
+                            : "var(--fond-secondaire)",
+                          color: report.exam_telemetry.desktop_exam_mode
+                            ? "var(--bleu-clair)"
+                            : "var(--texte-secondaire)",
+                        }}
+                      >
+                        {report.exam_telemetry.desktop_exam_mode
+                          ? "Salle d'Examen Desktop"
+                          : "Navigateur Web"}
+                      </span>
+                    </div>
+
+                    <p style={{ margin: "0 0 12px", fontSize: "13.5px", color: "var(--texte-secondaire)" }}>
+                      {report.exam_telemetry.summary_fr}
+                    </p>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", fontSize: "12.5px" }}>
+                      <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                        Pertes de focus : <strong>{report.exam_telemetry.blur_count}</strong>
+                      </span>
+                      <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                        Alt+Tab : <strong>{report.exam_telemetry.alt_tab_count}</strong>
+                      </span>
+                      <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                        Sorties plein écran : <strong>{report.exam_telemetry.fullscreen_exit_count}</strong>
+                      </span>
+                      <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                        Collages &gt; 80 car. : <strong>{report.exam_telemetry.large_paste_count}</strong>
+                        {report.exam_telemetry.total_pasted_chars
+                          ? ` (${report.exam_telemetry.total_pasted_chars} car.)`
+                          : ""}
+                      </span>
+                      <span style={{ padding: "5px 10px", borderRadius: "8px", border: "1px solid var(--bordure)", background: "var(--fond-secondaire)" }}>
+                        Temps hors fenêtre : <strong>{(report.exam_telemetry.total_unfocused_ms / 1000).toFixed(1)}s</strong>
+                      </span>
+                    </div>
+
+                    {report.exam_telemetry.events && report.exam_telemetry.events.length > 0 && (
+                      <div style={{ marginTop: "12px", display: "flex", flexDirection: "column", gap: "6px" }}>
+                        {report.exam_telemetry.events.slice(-8).map((ev, idx) => (
+                          <div
+                            key={`${ev.event_type}-${ev.timestamp || idx}`}
+                            style={{
+                              padding: "7px 10px",
+                              borderRadius: "8px",
+                              border: "1px solid var(--bordure)",
+                              background: "var(--fond)",
+                              fontSize: "12px",
+                              color: "var(--texte-secondaire)",
+                              display: "flex",
+                              justifyContent: "space-between",
+                              gap: "8px",
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <span>
+                              <code>{ev.event_type}</code>
+                              {ev.phase ? ` (${ev.phase})` : ""}
+                              {ev.detail ? ` — ${ev.detail}` : ""}
+                            </span>
+                            <span>
+                              {ev.duration_ms ? `${(ev.duration_ms / 1000).toFixed(1)}s` : ""}
+                              {ev.pasted_chars ? `${ev.pasted_chars} car.` : ""}
+                            </span>
+                          </div>
+                        ))}
                       </div>
                     )}
                   </section>

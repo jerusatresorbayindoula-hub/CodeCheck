@@ -219,8 +219,33 @@ def test_pass2_audit_correlation_ignores_audits_created_after_submission():
         assert r_sub.status_code == 200, r_sub.text
         sub_id = r_sub.json()["submission_id"]
 
-        # 2. Audit du meme code lance APRES le rendu (horodate +5 min)
+        # 2a. A04 : Pendant que le TP est actif (non termine), le Mode Audit est strictement verrouille (403)
         code = (config.DEMO_REPOS_DIR / "bon" / "stats.py").read_text(encoding="utf-8")
+        r_aud_blocked = client.post(
+            "/api/audit/run",
+            headers=student_headers,
+            data={"project_name": "DuringTP", "specs_text": "EX-01: moyenne([10, 14, 16]) == 13.33"},
+            files=[("files", ("stats.py", code.encode("utf-8"), "text/x-python"))],
+        )
+        assert r_aud_blocked.status_code == 403, r_aud_blocked.text
+
+        # 2b. On termine le TP (questions + defi) puis on lance l'audit APRES le rendu
+        qs = client.get(f"/api/submissions/{sub_id}/questions", headers=student_headers).json()
+        client.post(
+            f"/api/submissions/{sub_id}/answers",
+            headers=student_headers,
+            json={"answers": [{"question_id": q["question_id"], "answer": q["choices"][0]} for q in qs]},
+        )
+        ch = client.get(f"/api/submissions/{sub_id}/challenge", headers=student_headers).json()
+        client.post(
+            f"/api/submissions/{sub_id}/challenge",
+            headers=student_headers,
+            json={
+                "code": ch["starter_code"]
+                + "\ndef _filter_none(x):\n    if not x:\n        raise ValueError('empty')\n    return [v for v in x if v is not None]\n"
+            },
+        )
+
         r_aud = client.post(
             "/api/audit/run",
             headers=student_headers,

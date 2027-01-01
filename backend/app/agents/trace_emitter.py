@@ -27,6 +27,8 @@ DETERMINISTIC_AGENTS = {
     "AuditCorrelationAgent",
     "GitProvenanceAgent",
     "PlagiarismASTAgent",
+    "ExamProctoringTelemetryAgent",
+    "VSCodeCompanionProofAgent",
 }
 
 
@@ -71,12 +73,14 @@ class TraceEventBus:
 TRACE_BUS = TraceEventBus()
 
 
-def redact_trace_event(event: dict[str, Any], *, include_sensitive: bool) -> dict[str, Any]:
-    """Masque les metadonnees internes sensibles (mutation AST, correlation Audit->TP) cote etudiant."""
+def redact_trace_event(event: dict[str, Any], *, include_sensitive: bool) -> dict[str, Any] | None:
+    """Masque les metadonnees internes sensibles (mutation AST, correlation Audit->TP, proctoring) cote etudiant."""
     if include_sensitive:
         return event
     redacted = dict(event)
-    agent_name = str(redacted.get("agent_name") or "")
+    agent_name = str(redacted.get("agent_name") or redacted.get("agent") or "")
+    if agent_name == "ExamProctoringTelemetryAgent":
+        return None
     summary = str(redacted.get("proof_summary") or "")
     if agent_name == "BugHuntAgent":
         summary = re.sub(r"\s*\((?:mutation_[a-z_]+|suppression_garde)\)", "", summary)
@@ -177,7 +181,9 @@ def build_submission_trace_snapshot(
 
     for idx, item in enumerate(raw_items):
         norm = normalize_trace_event(item, idx)
-        events.append(redact_trace_event(norm, include_sensitive=include_sensitive))
+        redacted = redact_trace_event(norm, include_sensitive=include_sensitive)
+        if redacted is not None:
+            events.append(redacted)
 
     # Ajoute les noeuds futurs en pending/running si le pipeline est encore en cours
     seen_actions = {e["action"] for e in events}
