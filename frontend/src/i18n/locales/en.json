@@ -3,5 +3,24 @@
   "soumettreTP": "Submit an assignment",
   "enseignant": "Teacher",
   "choisirLangue": "Language",
-  "outilsIA": "AI Tools"
+  "outilsIA": "AI Tools",
+  "applications": {
+    "title": "CodeCheck applications",
+    "subtitle": "Download the Desktop application or install the VS Code Companion extension.",
+    "desktop": {
+      "title": "Desktop — Exam Room & Teacher Cockpit",
+      "description": "Fullscreen exam mode, Alt+Tab detection, focus monitoring and local teacher cockpit.",
+      "download": "Download Desktop",
+      "source": "View Desktop source",
+      "note": "Official binaries are published in GitHub Releases. If no binary is available yet, use the source instructions."
+    },
+    "vscode": {
+      "title": "VS Code Companion",
+      "description": "Typing proof, one-click submission and post-assignment debriefing in VS Code.",
+      "install": "Install in VS Code",
+      "vsix": "Official releases / VSIX",
+      "source": "View extension source",
+      "note": "The VS Code link opens the extension install URI. If the extension is not published yet, download the VSIX from Releases or compile it from source."
+    }
+  }
 }

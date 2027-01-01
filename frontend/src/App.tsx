@@ -33,6 +33,7 @@ import EnseignantPage from "./pages/EnseignantPage";
 import CreerTpPage from "./pages/CreerTpPage";
 import TuteurIAPage from "./pages/outils-ia/TuteurIAPage";
 import AuditProjetPage from "./pages/AuditProjetPage";
+import ApplicationsPage from "./pages/ApplicationsPage";
 
 /* =========================================================
    TRADUCTIONS DE L'APPLICATION PRINCIPALE
@@ -44,6 +45,7 @@ const traductions = {
     accueil: "Accueil",
     soumettreTP: "Soumettre un TP",
     outilsIA: "Outils IA",
+    applications: "Applications",
     enseignant: "Enseignant",
     choisirLangue: "Langue",
     navigationPrincipale: "Navigation principale",
@@ -102,6 +104,7 @@ const traductions = {
     accueil: "Home",
     soumettreTP: "Submit an assignment",
     outilsIA: "AI Tools",
+    applications: "Applications",
     enseignant: "Teacher",
     choisirLangue: "Language",
     navigationPrincipale: "Main navigation",
@@ -160,6 +163,7 @@ const traductions = {
     accueil: "Dal",
     soumettreTP: "Yónnee ab devoir",
     outilsIA: "Jumtukaayi IA",
+    applications: "Jumtukaayi",
     enseignant: "Jàngalekat",
     choisirLangue: "Làkk",
     navigationPrincipale: "Doxalinu dal bi",
@@ -400,6 +404,7 @@ function Layout({ children }: { children: ReactNode }) {
           <Link to="/#soumission">{texte.soumettreTP}</Link>
 
           <Link to="/audit-projet">Audit Projet</Link>
+          <Link to="/applications">{texte.applications}</Link>
 
           <Link to="/enseignant">{texte.enseignant}</Link>
 
@@ -1290,6 +1295,15 @@ function App() {
           element={
             <Layout>
               <AuditProjetPage />
+            </Layout>
+          }
+        />
+
+        <Route
+          path="/applications"
+          element={
+            <Layout>
+              <ApplicationsPage />
             </Layout>
           }
         />
