@@ -107,3 +107,91 @@ def test_examiner_guards_prevent_llm_question_argument_mismatch_and_missing_answ
     )
     assert "120.0" in safe_choices
     assert len(safe_choices) == 4
+
+
+def test_generator_filters_infra_and_timeout_all_branches_keeps_student_timeout_and_4_choices(tmp_path):
+    from unittest.mock import patch
+
+    from app.agents.question_agent import ASTQuestionAgent
+    from app.llm.fallback import FallbackLLMClient
+    from app.questions.generator import generate_qlc_questions
+
+    fns = [
+        {"file": "stats.py", "name": "moyenne", "args": ["notes"], "lineno": 1, "importance": 5},
+        {"file": "stats.py", "name": "filtrer_valides", "args": ["notes"], "lineno": 5, "importance": 4},
+    ]
+
+    class _SeqAdapter:
+        def __init__(self, responses):
+            self._responses = list(responses)
+            self._idx = 0
+
+        def call_function(self, _repo_dir, _target_file, _fn, _args):
+            res = self._responses[self._idx % len(self._responses)]
+            self._idx += 1
+            return dict(res)
+
+    class _SparseLLM(FallbackLLMClient):
+        def format_question(self, _code, raw_prompt, computed_answer):
+            return {"text": raw_prompt, "choices": [computed_answer, computed_answer], "correct_answer": computed_answer}
+
+    bad_probes = [
+        {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"},
+        {"ok": False, "value": None, "exception": "TimeoutError", "error_kind": "timeout"},
+        {"ok": False, "value": None, "exception": "FileNotFoundError", "error_kind": "infra"},
+        {"ok": False, "value": None, "exception": "ResultTooLarge", "error_kind": "infra"},
+    ]
+    student_timeout = {"ok": False, "value": None, "exception": "TimeoutError", "error_kind": "student"}
+
+    # 1. Branche configured_probes : ignore toutes erreurs infra/timeout, garde TimeoutError metier
+    cfg_probes = [
+        {"function": "moyenne", "args": [[1]], "prompt": "p1"},
+        {"function": "moyenne", "args": [[2]], "prompt": "p2"},
+        {"function": "moyenne", "args": [[3]], "prompt": "p3"},
+    ]
+    with patch("app.questions.generator._load_assignment_probes", return_value=cfg_probes):
+        qs_cfg = generate_qlc_questions(
+            tmp_path, "stats.py", "def moyenne(notes): pass", fns,
+            _SeqAdapter([bad_probes[0], bad_probes[1], student_timeout]),
+            _SparseLLM(), assignment_id="tp1",
+        )
+    assert len(qs_cfg) == 1
+    assert qs_cfg[0]["correct_answer"] == "TimeoutError"
+    import json as _json
+    choices = _json.loads(qs_cfg[0]["choices_json"])
+    assert len(choices) == 4 and len(set(choices)) == 4 and "TimeoutError" in choices
+
+    # 2. Branche public_test_cases (inclut tp2-panier sans probes chargees)
+    pub_cases = [
+        {"function": "moyenne", "args": [[1]]},
+        {"function": "moyenne", "args": [[2]]},
+        {"function": "moyenne", "args": [[3]]},
+    ]
+    with patch("app.questions.generator._load_assignment_probes", return_value=[]):
+        qs_pub = generate_qlc_questions(
+            tmp_path, "stats.py", "def moyenne(notes): pass", fns,
+            _SeqAdapter([bad_probes[2], bad_probes[3], {"ok": True, "value": "99", "exception": None}]),
+            _SparseLLM(), assignment_id="tp2-panier", public_test_cases=pub_cases,
+        )
+    assert len(qs_pub) == 1
+    assert qs_pub[0]["correct_answer"] == "99"
+
+    # 3. Branche defaut tp1 : ignore infra/timeout, garde seulement les reponses valides
+    with patch("app.questions.generator._load_assignment_probes", return_value=[]):
+        qs_def = generate_qlc_questions(
+            tmp_path, "stats.py", "def moyenne(notes): pass", fns,
+            _SeqAdapter([bad_probes[0], bad_probes[1], {"ok": True, "value": "[10, 15]", "exception": None}]),
+            _SparseLLM(), assignment_id="tp1",
+        )
+    assert len(qs_def) == 1
+    assert qs_def[0]["correct_answer"] == "[10, 15]"
+
+    # 4. ASTQuestionAgent retourne status="error" clair si toutes les sondes echouent techniquement
+    agent = ASTQuestionAgent(_SeqAdapter(bad_probes), _SparseLLM())
+    with patch("app.questions.generator._load_assignment_probes", return_value=[]):
+        qs_empty, trace = agent.analyze_and_generate(
+            tmp_path, "stats.py", "def moyenne(notes):\n    return sum(notes)\n", "tp1"
+        )
+    assert qs_empty == []
+    assert trace.status == "error"
+    assert "erreur technique" in trace.summary.lower()

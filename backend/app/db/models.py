@@ -68,6 +68,11 @@ class Assignment(Base):
     challenge_prompt: Mapped[str] = mapped_column(Text)
     challenge_target_file: Mapped[str] = mapped_column(String(120))
     # Cas de test evalues cote serveur via run_probe (valeurs attendues jamais envoyees dans Docker !)
+    # Couverture des exigences et validation des tests generes
+    requirements_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
+    generated_tests_code: Mapped[str | None] = mapped_column(LONG_TEXT, nullable=True)
+    generated_tests_mapping_json: Mapped[str] = mapped_column(LONG_TEXT, default="{}")
+    tests_validation_status: Mapped[str] = mapped_column(String(20), default="draft")
     public_test_cases_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
     hidden_test_cases_json: Mapped[str] = mapped_column(LONG_TEXT, default="[]")
     # Dependances PyPI et image Docker construite dynamiquement pour ce TP
@@ -245,4 +250,19 @@ class FixProof(Base):
     security_fixed_count: Mapped[int] = mapped_column(Integer, default=0)
     is_proven_green: Mapped[bool] = mapped_column(Boolean, default=False)
     execution_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# Journal persistant et append-only des preuves, questions, reponses et erreurs techniques (QLC Next Gen)
+class ExaminationEvent(Base):
+    __tablename__ = "examination_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    submission_id: Mapped[str] = mapped_column(
+        ForeignKey("submissions.id", ondelete="CASCADE"), index=True
+    )
+    event_type: Mapped[str] = mapped_column(String(40))
+    source: Mapped[str] = mapped_column(String(30), default="examiner")
+    error_kind: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    payload_json: Mapped[str] = mapped_column(LONG_TEXT, default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

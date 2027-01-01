@@ -11,12 +11,18 @@ from sqlalchemy.orm import Session
 
 from app.agents.base import record_agent_trace
 from app.agents.bug_hunt_agent import BugHuntAgent
-from app.agents.examiner_agent import load_examiner_state, save_examiner_state
+from app.agents.examiner_agent import (
+    load_examiner_state,
+    record_exam_event,
+    save_examiner_state,
+)
 from app.agents.oral_defense_agent import OralDefenseAgent
 from app.api.routes import (
     _compute_challenge_remaining_seconds,
     _effective_target_file,
+    _get_examiner_lock,
     _get_submission_lock,
+    _load_submission_locked,
     _parse_json_list,
     _require_submission_access,
 )
@@ -106,16 +112,68 @@ def submit_oral_defense_answer(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    except ValueError:
+        return None
+
+
+@router.get("/submissions/{submission_id}/bug-hunt")
+def get_bug_hunt_state(
+    submission_id: str,
+    current_user: User = Depends(require_user),
+    db: Session = Depends(get_db),
+):
+    """Consulte l'etat independant de la session d'entrainement Bug Hunt sans toucher au Defi officiel."""
+    sub = db.get(Submission, submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Soumission introuvable.")
+    _require_submission_access(sub, current_user, db)
+    state = load_examiner_state(sub)
+    existing = state.get("bug_hunt")
+    if not isinstance(existing, dict) or not existing.get("buggy_code"):
+        return {
+            "submission_id": sub.id,
+            "started": False,
+            "fixed": False,
+            "attempts_used": 0,
+            "max_attempts": MAX_CHALLENGE_ATTEMPTS,
+            "remaining_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
+            "expired": False,
+        }
+    started_dt = _parse_iso_dt(existing.get("started_at"))
+    remaining = _compute_challenge_remaining_seconds(started_dt)
+    return {
+        "submission_id": sub.id,
+        "started": True,
+        "target_file": existing["target_file"],
+        "prompt": existing["prompt_fr"],
+        "buggy_code": existing["buggy_code"],
+        "broken_symptoms": existing.get("broken_symptoms", []),
+        "time_limit_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
+        "remaining_seconds": remaining,
+        "expired": remaining <= 0,
+        "attempts_used": int(existing.get("attempts_used") or 0),
+        "max_attempts": MAX_CHALLENGE_ATTEMPTS,
+        "fixed": bool(existing.get("fixed")),
+        "last_result": existing.get("last_result"),
+    }
+
+
 @router.post("/submissions/{submission_id}/bug-hunt/start")
 def start_bug_hunt(
     submission_id: str,
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    """Genere (ou recharge) un défi Bug Hunt : injecte 1 bug AST verifie dans le code de l'etudiant."""
-    with _get_submission_lock(submission_id):
+    """Genere (ou recharge) une session Bug Hunt INDEPENDANTE du Defi officiel."""
+    with _get_examiner_lock(submission_id):
         db.expire_all()
-        sub = db.get(Submission, submission_id)
+        sub = _load_submission_locked(db, submission_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
         assignment, _ = _require_submission_access(sub, current_user, db)
@@ -128,11 +186,14 @@ def start_bug_hunt(
         existing = state.get("bug_hunt")
 
         if isinstance(existing, dict) and existing.get("buggy_code"):
-            if sub.challenge_started_at is None and current_user.role == "student":
-                sub.challenge_started_at = datetime.now(timezone.utc)
+            started_dt = _parse_iso_dt(existing.get("started_at"))
+            if started_dt is None:
+                started_dt = datetime.now(timezone.utc)
+                existing["started_at"] = started_dt.isoformat()
+                state["bug_hunt"] = existing
+                save_examiner_state(sub, state)
                 db.commit()
-            remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
-            attempts_used = max(int(existing.get("attempts_used", 0)), int(sub.challenge_attempts or 0))
+            remaining = _compute_challenge_remaining_seconds(started_dt)
             return {
                 "submission_id": sub.id,
                 "target_file": existing["target_file"],
@@ -142,31 +203,9 @@ def start_bug_hunt(
                 "time_limit_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
                 "remaining_seconds": remaining,
                 "expired": remaining <= 0,
-                "attempts_used": attempts_used,
+                "attempts_used": int(existing.get("attempts_used") or 0),
                 "max_attempts": MAX_CHALLENGE_ATTEMPTS,
             }
-
-        # Anti-triche B05 : interdit de basculer vers Bug Hunt une fois le defi classique demarre
-        # (sinon l'etudiant a deja vu son code original intact et peut le coller pour 30/30).
-        prior_attempts = int(sub.challenge_attempts or 0)
-        if (sub.challenge_started_at is not None or prior_attempts > 0) and current_user.role != "teacher":
-            raise HTTPException(
-                status_code=409,
-                detail="Le défi classique est déjà démarré pour cette soumission : impossible de basculer vers le mode Bug Hunt.",
-            )
-        if sub.challenge_started_at is not None:
-            remaining_before = _compute_challenge_remaining_seconds(sub.challenge_started_at)
-            if remaining_before <= 0:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Le temps imparti pour le défi est déjà écoulé.",
-                )
-        if prior_attempts >= MAX_CHALLENGE_ATTEMPTS:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Nombre maximal de tentatives déjà atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}) pour ce défi.",
-            )
-
         effective_target = _effective_target_file(sub, assignment)
         source_code = sub.source_code_snapshot or ""
         if not source_code.strip():
@@ -191,19 +230,28 @@ def start_bug_hunt(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-        if sub.challenge_started_at is None and current_user.role == "student":
-            sub.challenge_started_at = datetime.now(timezone.utc)
-
-        hunt_data["attempts_used"] = prior_attempts
+        started_dt = datetime.now(timezone.utc)
+        hunt_data["started_at"] = started_dt.isoformat()
+        hunt_data["attempts_used"] = 0
         hunt_data["fixed"] = False
-        # Recharge l'etat le plus frais avant ecriture de la sous-cle bug_hunt (B11)
         fresh_state = load_examiner_state(sub)
         fresh_state["bug_hunt"] = hunt_data
         save_examiner_state(sub, fresh_state)
+        record_exam_event(
+            db,
+            sub.id,
+            "bughunt_started",
+            source="bughunt",
+            payload={
+                "target_file": hunt_data["target_file"],
+                "mutation_type": hunt_data.get("mutation_type"),
+                "injected_line": hunt_data.get("injected_line"),
+            },
+        )
         record_agent_trace(sub, trace)
         db.commit()
 
-        remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+        remaining = _compute_challenge_remaining_seconds(started_dt)
         return {
             "submission_id": sub.id,
             "target_file": hunt_data["target_file"],
@@ -213,7 +261,7 @@ def start_bug_hunt(
             "time_limit_seconds": CHALLENGE_TIME_LIMIT_SECONDS,
             "remaining_seconds": remaining,
             "expired": remaining <= 0,
-            "attempts_used": prior_attempts,
+            "attempts_used": 0,
             "max_attempts": MAX_CHALLENGE_ATTEMPTS,
         }
 
@@ -225,15 +273,17 @@ def submit_bug_hunt(
     current_user: User = Depends(require_user),
     db: Session = Depends(get_db),
 ):
-    """Evalue la reparation du bug injecte sur les cas de reference en sandbox + diff avant/apres."""
-    with _get_submission_lock(submission_id):
+    """Evalue la reparation Bug Hunt de maniere INDEPENDANTE du Defi officiel."""
+    with _get_examiner_lock(submission_id):
         db.expire_all()
-        sub = db.get(Submission, submission_id)
+        sub = _load_submission_locked(db, submission_id)
         if not sub:
             raise HTTPException(status_code=404, detail="Soumission introuvable.")
         assignment, _ = _require_submission_access(sub, current_user, db)
         if not assignment:
             raise HTTPException(status_code=404, detail="TP introuvable.")
+        if sub.status != "ready":
+            raise HTTPException(status_code=409, detail=f"Soumission non prête (statut : {sub.status}).")
 
         state = load_examiner_state(sub)
         hunt_data = state.get("bug_hunt")
@@ -243,27 +293,21 @@ def submit_bug_hunt(
                 detail="Démarrez d'abord le mode Injection de Bug avant de soumettre une réparation.",
             )
 
-        remaining = _compute_challenge_remaining_seconds(sub.challenge_started_at)
+        started_dt = _parse_iso_dt(hunt_data.get("started_at"))
+        remaining = _compute_challenge_remaining_seconds(started_dt)
         if remaining <= 0:
             raise HTTPException(
                 status_code=409,
                 detail="Le temps imparti pour le défi Bug Hunt est écoulé.",
             )
 
-        attempts = max(int(hunt_data.get("attempts_used", 0)), int(sub.challenge_attempts or 0))
+        attempts = int(hunt_data.get("attempts_used", 0))
         if attempts >= MAX_CHALLENGE_ATTEMPTS:
             raise HTTPException(
                 status_code=409,
                 detail=f"Nombre maximal de tentatives atteint ({MAX_CHALLENGE_ATTEMPTS}/{MAX_CHALLENGE_ATTEMPTS}).",
             )
 
-        # B11 : reservation atomique de la tentative avant execution sandbox
-        next_attempts = attempts + 1
-        hunt_data["attempts_used"] = next_attempts
-        state["bug_hunt"] = hunt_data
-        save_examiner_state(sub, state)
-        sub.challenge_attempts = max(sub.challenge_attempts or 0, next_attempts)
-        db.commit()
 
         target_image = (
             assignment.docker_image
@@ -281,35 +325,39 @@ def submit_bug_hunt(
             files_snapshot_json=sub.files_snapshot_json,
         )
 
+        eval_status = eval_res.get("status", "ok")
         fresh_state = load_examiner_state(sub)
         fresh_hunt = fresh_state.get("bug_hunt") if isinstance(fresh_state.get("bug_hunt"), dict) else hunt_data
-        fresh_hunt["attempts_used"] = next_attempts
-        fresh_hunt["fixed"] = bool(eval_res["fixed"])
-        fresh_hunt["last_diff"] = eval_res["diff"]
-        fresh_hunt["last_result"] = {
-            "passed": eval_res["tests_passed"],
-            "total": eval_res["tests_total"],
-        }
-        fresh_state["bug_hunt"] = fresh_hunt
-        save_examiner_state(sub, fresh_state)
+        if eval_status == "ok":
+            fresh_hunt["attempts_used"] = attempts + 1
+            fresh_hunt["fixed"] = bool(eval_res["fixed"])
+            fresh_hunt["last_diff"] = eval_res["diff"]
+            fresh_hunt["last_result"] = {
+                "passed": eval_res["tests_passed"],
+                "total": eval_res["tests_total"],
+            }
+            fresh_state["bug_hunt"] = fresh_hunt
+            save_examiner_state(sub, fresh_state)
 
-        # B05 : compare les ratios (et non les comptes bruts) pour ne pas ecraser un meilleur score
-        new_total = int(eval_res["tests_total"] or 0)
-        new_passed = int(eval_res["tests_passed"] or 0)
-        old_total = int(sub.challenge_total or 0)
-        old_passed = int(sub.challenge_passed or 0)
-        new_ratio = (new_passed / new_total) if new_total > 0 else 0.0
-        old_ratio = (old_passed / old_total) if old_total > 0 else 0.0
-        if old_total == 0 or new_ratio > old_ratio:
-            sub.challenge_submitted_code = payload.code
-            sub.challenge_passed = new_passed
-            sub.challenge_total = new_total
-
+        record_exam_event(
+            db,
+            sub.id,
+            "bughunt_submitted" if eval_status == "ok" else "technical_error",
+            source="bughunt",
+            error_kind=None if eval_status == "ok" else ("timeout" if eval_status == "timeout" else "infra"),
+            payload={
+                "status": eval_status,
+                "fixed": bool(eval_res["fixed"]),
+                "attempt": int(fresh_hunt.get("attempts_used", attempts)),
+                "passed": eval_res["tests_passed"],
+                "total": eval_res["tests_total"],
+            },
+        )
         record_agent_trace(sub, trace)
         db.commit()
 
         return {
             **eval_res,
-            "attempts_used": next_attempts,
+            "attempts_used": int(fresh_hunt.get("attempts_used", attempts)),
             "max_attempts": MAX_CHALLENGE_ATTEMPTS,
         }

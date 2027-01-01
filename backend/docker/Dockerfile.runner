@@ -7,10 +7,11 @@ RUN useradd -m -u 1000 runner
 # Dependances minimales autorisees pour executer les tests du MVP (stdlib + pytest)
 RUN pip install --no-cache-dir pytest==8.3.5 pytest-json-report==1.5.0
 
-# Script probe.py en lecture seule dans /opt/codecheck (le code etudiant ne peut pas le modifier)
+# Scripts probe.py (superviseur) et probe_worker.py (travailleur) en lecture seule dans /opt/codecheck
 RUN mkdir -p /opt/codecheck
 COPY probe.py /opt/codecheck/probe.py
-RUN chmod 555 /opt/codecheck/probe.py
+COPY probe_worker.py /opt/codecheck/probe_worker.py
+RUN chmod 555 /opt/codecheck/probe.py /opt/codecheck/probe_worker.py
 
 WORKDIR /workspace
 USER runner

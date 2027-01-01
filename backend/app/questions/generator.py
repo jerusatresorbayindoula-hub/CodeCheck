@@ -7,6 +7,31 @@ from pathlib import Path
 from app.config import ASSIGNMENTS_DIR
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
+from app.sandbox.case_evaluator import is_usable_student_probe
+
+_FALLBACK_DISTRACTORS = ("None", "0", "True", "False", "ValueError", "TypeError", "[]")
+
+
+def _ensure_four_unique_choices(
+    raw_choices: list | None,
+    correct_answer: str,
+    seed_text: str,
+) -> list[str]:
+    """Garantit exactement 4 choix uniques contenant la vraie reponse calculee."""
+    answer_clean = str(correct_answer).strip()
+    choices: list[str] = [answer_clean]
+    seen = {answer_clean}
+    for cand in list(raw_choices or []) + list(_FALLBACK_DISTRACTORS):
+        if not isinstance(cand, str):
+            continue
+        cleaned = cand.strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        choices.append(cleaned)
+        if len(choices) == 4:
+            break
+    return _shuffle_choices(choices, seed_text)
 
 
 # Melange les choix de maniere deterministe pour que la bonne reponse ne soit pas toujours la 1re
@@ -81,9 +106,9 @@ def generate_qlc_questions(
             fn_file = target_fn.get("file") or target_file
             probe_args = spec["args"]
             probe_res = adapter.call_function(repo_dir, fn_file, fn_name, probe_args)
-            ans = probe_res["value"] if probe_res["ok"] else probe_res["exception"]
-            if not probe_res.get("ok") and str(ans) in infra_errors:
+            if not is_usable_student_probe(probe_res):
                 continue
+            ans = probe_res["value"] if probe_res.get("ok") else probe_res.get("exception")
             args_txt = ", ".join(repr(a) for a in probe_args)
             raw_items.append(
                 {
@@ -95,8 +120,8 @@ def generate_qlc_questions(
                     "computed_by": "execution",
                 }
             )
-    elif public_test_cases and assignment_id not in {"tp1", "tp2-panier"}:
-        # Pour tout nouveau TP cree dynamiquement par un prof, on sonde directement SES propres cas !
+    elif public_test_cases and assignment_id != "tp1":
+        # Pour tout TP non-tp1 (y compris tp2-panier sans probes chargees), on sonde SES propres cas
         for spec in public_test_cases:
             if len(raw_items) >= 3:
                 break
@@ -107,9 +132,9 @@ def generate_qlc_questions(
             fn_file = target_fn.get("file") or target_file
             probe_args = spec.get("args") if isinstance(spec.get("args"), list) else []
             probe_res = adapter.call_function(repo_dir, fn_file, fn_name, probe_args)
-            ans = probe_res["value"] if probe_res["ok"] else probe_res["exception"]
-            if not probe_res.get("ok") and str(ans) in infra_errors:
+            if not is_usable_student_probe(probe_res):
                 continue
+            ans = probe_res["value"] if probe_res.get("ok") else probe_res.get("exception")
             args_txt = ", ".join(repr(a) for a in probe_args)
             raw_items.append(
                 {
@@ -153,9 +178,9 @@ def generate_qlc_questions(
         ]
         for q_type, target_fn, fn_file, fn_name, probe_args, prompt_txt in default_specs:
             probe_res = adapter.call_function(repo_dir, fn_file, fn_name, probe_args)
-            ans = probe_res["value"] if probe_res["ok"] else probe_res["exception"]
-            if not probe_res.get("ok") and str(ans) in infra_errors:
+            if not is_usable_student_probe(probe_res):
                 continue
+            ans = probe_res["value"] if probe_res.get("ok") else probe_res.get("exception")
             args_txt = ", ".join(repr(a) for a in probe_args)
             raw_items.append(
                 {
@@ -173,11 +198,12 @@ def generate_qlc_questions(
         target_fn = item["target"]
         fn_source = (sources_by_file or {}).get(target_fn["file"], source_code)
         formatted = llm.format_question(fn_source, item["raw_prompt"], item["correct_answer"])
-        # On s'assure que la bonne reponse calculee est toujours presente dans les choix
-        choices = list(dict.fromkeys(formatted["choices"]))
-        if item["correct_answer"] not in choices:
-            choices = choices[:3] + [item["correct_answer"]]
-        choices = _shuffle_choices(choices, f"{item['raw_prompt']}|{item['correct_answer']}")
+        # Garantit exactement 4 choix uniques contenant toujours la vraie reponse calculee
+        choices = _ensure_four_unique_choices(
+            formatted.get("choices"),
+            item["correct_answer"],
+            f"{item['raw_prompt']}|{item['correct_answer']}",
+        )
 
         target_fn = item["target"]
         questions.append(
@@ -196,3 +222,142 @@ def generate_qlc_questions(
         )
 
     return questions
+
+
+def generate_differential_mutation_question(
+    *,
+    source_code: str,
+    target_file: str,
+    adapter: LanguageAdapter,
+    public_test_cases: list[dict] | None = None,
+    files_snapshot_json: str | None = None,
+    seed_key: str = "",
+) -> dict | None:
+    """Genere une QLC differentielle basee sur une mutation AST verifiee en sandbox.
+
+    Principe :
+    - Reutilise `_generate_ast_mutations()` et `_discover_probe_cases()` (aucune duplication).
+    - Compare une execution de reference et une execution mutee via `adapter.call_function()`.
+    - Ignore strictement toute erreur technique (`infra`) ou `timeout` sandbox.
+    - Retourne None si aucune divergence comportementale fiable n'est trouvee.
+    """
+    import ast
+    import shutil
+    import tempfile
+
+    from app.agents.bug_hunt_agent import _discover_probe_cases, _generate_ast_mutations
+    from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
+
+    if not source_code or not source_code.strip():
+        return None
+    try:
+        safe_rel = normalize_safe_relpath(target_file, require_py=True)
+    except ValueError:
+        return None
+
+    mutations = _generate_ast_mutations(source_code)
+    if not mutations:
+        return None
+
+    # Dedoublonne les mutations syntaxiquement valides
+    valid_mutations: list[dict] = []
+    seen_codes: set[str] = set()
+    for mut in mutations:
+        mut_code = mut.get("code") or ""
+        if not mut_code or mut_code in seen_codes:
+            continue
+        try:
+            ast.parse(mut_code)
+        except SyntaxError:
+            continue
+        seen_codes.add(mut_code)
+        valid_mutations.append(mut)
+
+    if not valid_mutations:
+        return None
+
+    # Variation deterministe par etudiant
+    if seed_key:
+        offset = int(hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:8], 16) % len(valid_mutations)
+        valid_mutations = valid_mutations[offset:] + valid_mutations[:offset]
+
+    probe_cases = _discover_probe_cases(source_code, public_test_cases)[:8]
+    if not probe_cases:
+        return None
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="codecheck_mutqlc_"))
+    try:
+        materialize_workspace_files(
+            tmp_dir,
+            files_snapshot_json=files_snapshot_json,
+            override_relpath=safe_rel,
+            override_content=source_code,
+        )
+        baseline: list[tuple[dict, dict]] = []
+        for case in probe_cases:
+            res = adapter.call_function(tmp_dir, safe_rel, case["function"], case["args"])
+            if not is_usable_student_probe(res):
+                continue
+            baseline.append((case, res))
+
+        if not baseline:
+            return None
+
+        for mut in valid_mutations:
+            materialize_workspace_files(
+                tmp_dir,
+                files_snapshot_json=files_snapshot_json,
+                override_relpath=safe_rel,
+                override_content=mut["code"],
+            )
+            for case, orig_res in baseline:
+                mut_res = adapter.call_function(tmp_dir, safe_rel, case["function"], case["args"])
+                if not is_usable_student_probe(mut_res):
+                    continue
+                orig_ok = bool(orig_res.get("ok"))
+                mut_ok = bool(mut_res.get("ok"))
+                orig_ans = str(orig_res.get("value") if orig_ok else orig_res.get("exception"))
+                mut_ans = str(mut_res.get("value") if mut_ok else mut_res.get("exception"))
+                if orig_ok == mut_ok and orig_ans == mut_ans:
+                    continue
+
+                fn_name = case["function"]
+                args_txt = ", ".join(repr(a) for a in case["args"])
+                lineno = int(mut.get("lineno") or 1)
+                desc = str(mut.get("description_prof") or "Mutation AST appliquée")
+                prompt_text = (
+                    f"Question différentielle ({safe_rel}, ligne {lineno}) : "
+                    f"si on modifie votre code ({desc}), que renvoie (ou quelle exception lève) "
+                    f"maintenant l'appel `{fn_name}({args_txt})` ?"
+                )
+                choices = _ensure_four_unique_choices(
+                    [mut_ans, orig_ans],
+                    mut_ans,
+                    f"{seed_key}|{safe_rel}|{lineno}|{fn_name}|{args_txt}|{mut_ans}",
+                )
+                evidence = (
+                    f"original: {fn_name}({args_txt}) -> {orig_ans} | "
+                    f"mutant (ligne {lineno}, {mut.get('mutation_type', 'ast')}): "
+                    f"{fn_name}({args_txt}) -> {mut_ans}"
+                )
+                return {
+                    "id": str(uuid.uuid4()),
+                    "type": "differential_mutation",
+                    "target_file": safe_rel,
+                    "target_function": fn_name,
+                    "target_lineno": lineno,
+                    "mutation_type": str(mut.get("mutation_type") or "ast"),
+                    "mutation_description": desc,
+                    "prompt_text": prompt_text,
+                    "choices": choices,
+                    "choices_json": json.dumps(choices, ensure_ascii=False),
+                    "correct_answer": mut_ans,
+                    "original_answer": orig_ans,
+                    "mutated_ok": mut_ok,
+                    "mutated_error_kind": None if mut_ok else str(mut_res.get("error_kind") or "student"),
+                    "execution_evidence": evidence,
+                    "computed_by": "execution_mutation",
+                }
+        return None
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

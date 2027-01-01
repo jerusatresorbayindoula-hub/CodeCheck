@@ -159,25 +159,29 @@ def _run_public_cases_on_dir(
             ):
                 continue
             try:
-                marker = f"___CC_FP_PROBE_{secrets.token_hex(12)}___"
+                probe_marker = "___CODECHECK_PROBE_JSON___"
                 env = os.environ.copy()
-                env["CODECHECK_PROBE_MARKER"] = marker
+                env.pop("PYTHONPATH", None)
                 proc = subprocess.run(
-                    [sys.executable, str(_PROBE_SCRIPT), str(target_path), fn, json.dumps(args), "3"],
+                    [sys.executable, "-I", str(_PROBE_SCRIPT), str(target_path), fn, json.dumps(args), "3"],
                     cwd=str(workspace_dir),
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                 )
                 out = proc.stdout or ""
-                if marker in out:
-                    lines = out.rsplit(marker, 1)[1].strip().splitlines()
-                    probe = json.loads(lines[0]) if lines else {"ok": False, "value": None, "exception": "ExecutionError"}
+                if proc.returncode == 0 and out.count(probe_marker) == 1:
+                    lines = out.split(probe_marker, 1)[1].strip().splitlines()
+                    probe = json.loads(lines[0]) if lines else {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
                 else:
-                    probe = {"ok": False, "value": None, "exception": "ExecutionError"}
-            except Exception as exc:
-                probe = {"ok": False, "value": None, "exception": type(exc).__name__}
+                    probe = {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
+            except subprocess.TimeoutExpired:
+                probe = {"ok": False, "value": None, "exception": "TimeoutError", "error_kind": "timeout"}
+            except Exception:
+                probe = {"ok": False, "value": None, "exception": "SandboxError", "error_kind": "infra"}
 
             if case.get("expected_exception"):
                 ok = values_match(probe, case["expected_exception"], is_exception=True)

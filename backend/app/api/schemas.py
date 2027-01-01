@@ -231,6 +231,7 @@ class ExaminerStateResponse(BaseModel):
 class ExaminerAnswerSubmit(BaseModel):
     answer: str = Field(min_length=1, max_length=1000)
     free_text_note: str = Field(default="", max_length=1000)
+    question_id: str | None = Field(default=None, max_length=64)
 
 
 class OralSheetPoint(BaseModel):
@@ -325,6 +326,7 @@ class ReportResponse(BaseModel):
     coverage_summary: CoverageSummaryOut | None = None
     vscode_typing_proof: dict[str, Any] | None = None
     exam_telemetry: dict[str, Any] | None = None
+    bughunt_summary: dict[str, Any] | None = None
 
 
 class CodeFileItem(BaseModel):

@@ -403,6 +403,86 @@ def _build_contextual_suggestions(submission: Submission, calc: dict, test_error
 
 
 # Cree ou met a jour le rapport final d'une soumission dans la base
+def extract_requirements_coverage(tests_raw_json: str | None) -> tuple[list[dict], dict | None]:
+    """Extrait la couverture publique d'un rapport sans exposer les tests caches."""
+    if not isinstance(tests_raw_json, str) or not tests_raw_json.strip():
+        return [], None
+
+    try:
+        data = json.loads(tests_raw_json)
+    except (json.JSONDecodeError, TypeError):
+        return [], None
+
+    if not isinstance(data, dict):
+        return [], None
+
+    raw_items = data.get("requirements_coverage")
+    raw_summary = data.get("coverage_summary")
+
+    if not isinstance(raw_items, list):
+        raw_items = data.get("requirements")
+        raw_summary = data.get("summary")
+    if not isinstance(raw_items, list):
+        coverage = data.get("coverage")
+        if isinstance(coverage, dict):
+            raw_items = coverage.get("requirements")
+            raw_summary = coverage.get("summary")
+
+    if not isinstance(raw_items, list) or not raw_items:
+        return [], None
+
+    items = []
+    counts = {"total": 0, "verified": 0, "failed": 0, "unverified": 0}
+
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            continue
+
+        item = dict(raw_item)
+        raw_tests = item.get("tests")
+        public_tests = []
+
+        if isinstance(raw_tests, list):
+            for raw_test in raw_tests:
+                if not isinstance(raw_test, dict):
+                    continue
+
+                test = dict(raw_test)
+                test_name = test.get("test")
+                if not isinstance(test_name, str):
+                    test_name = test.get("nodeid", "")
+                if not isinstance(test_name, str):
+                    test_name = ""
+
+                raw_file = test.get("file") or test.get("path") or ""
+                if not isinstance(raw_file, str):
+                    raw_file = ""
+
+                if _is_hidden_test(test_name, raw_file):
+                    continue
+
+                if "error" in test:
+                    test["error"] = _sanitize_error_message(test["error"])
+
+                if isinstance(test.get("file"), str):
+                    test["file"] = _safe_filename(test["file"])
+
+                public_tests.append(test)
+
+        item["tests"] = public_tests
+        items.append(item)
+
+        status = item.get("status")
+        if status in ("verified", "failed", "unverified"):
+            counts[status] += 1
+        counts["total"] += 1
+
+    if not items:
+        return [], None
+
+    return items, counts
+
+
 def build_or_refresh_report(db: Session, submission: Submission, llm: LLMClient) -> Report:
     correct_count = sum(1 for q in submission.questions if q.answer and q.answer.is_correct)
     complete = is_evaluation_complete(submission)
