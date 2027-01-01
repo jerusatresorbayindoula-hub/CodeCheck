@@ -9,6 +9,7 @@ from app.auth.security import require_teacher, require_user
 from app.db.models import User
 from app.languages.registry import list_supported_languages
 from app.llm.router import get_shared_router
+from app.observability import get_metrics
 
 router = APIRouter(prefix="/api/system", tags=["Système & Multi-LLM"])
 
@@ -17,6 +18,11 @@ router = APIRouter(prefix="/api/system", tags=["Système & Multi-LLM"])
 def get_supported_languages():
     """Retourne les 6 langages supportes par la sandbox Docker CodeCheck (Python, JS/Node, Java, PHP, Dart, Rust)."""
     return {"languages": list_supported_languages()}
+
+
+@router.get("/metrics")
+def get_system_metrics(_teacher: User = Depends(require_teacher)):
+    return get_metrics()
 
 
 class LLMModeUpdate(BaseModel):

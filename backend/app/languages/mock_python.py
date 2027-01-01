@@ -109,12 +109,14 @@ class MockPythonAdapter:
                 marker = f"___CC_MOCK_PROBE_{secrets.token_hex(12)}___"
                 env = os.environ.copy()
                 env["CODECHECK_PROBE_MARKER"] = marker
+                env["PYTHONIOENCODING"] = "utf-8"
                 proc = subprocess.run(
                     [sys.executable, str(probe_script), str(candidate_path), func_name, json.dumps(args), "3"],
                     cwd=str(repo_dir),
                     env=env,
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                 )
                 out = proc.stdout or ""

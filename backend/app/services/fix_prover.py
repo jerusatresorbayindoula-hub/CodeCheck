@@ -42,6 +42,7 @@ from app.sandbox.case_evaluator import (
     values_match,
 )
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
+from app.services.json_validation import parse_json_list
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
 _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
@@ -231,12 +232,14 @@ def _run_public_cases_on_dir(
                 marker = f"___CC_FP_PROBE_{secrets.token_hex(12)}___"
                 env = os.environ.copy()
                 env["CODECHECK_PROBE_MARKER"] = marker
+                env["PYTHONIOENCODING"] = "utf-8"
                 proc = subprocess.run(
                     [sys.executable, str(_PROBE_SCRIPT), str(target_path), fn, json.dumps(args), "3"],
                     cwd=str(workspace_dir),
                     env=env,
                     capture_output=True,
-                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=5,
                 )
                 out = proc.stdout or ""
@@ -315,12 +318,7 @@ def prove_submission_fix(
             diff_chunks.append("\n".join(chunk))
     unified_diff = "\n".join(diff_chunks)
 
-    try:
-        public_cases = json.loads(assignment.public_test_cases_json or "[]")
-        if not isinstance(public_cases, list):
-            public_cases = []
-    except json.JSONDecodeError:
-        public_cases = []
+    public_cases = parse_json_list(assignment.public_test_cases_json)
 
     target_file = assignment.challenge_target_file
     if not target_file or target_file.lower() == "auto":

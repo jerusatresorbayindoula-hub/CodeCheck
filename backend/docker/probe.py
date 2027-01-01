@@ -218,6 +218,7 @@ def main() -> None:
         return
 
     child_env = {k: v for k, v in os.environ.items() if k != "CODECHECK_PROBE_MARKER"}
+    child_env["PYTHONIOENCODING"] = "utf-8"
     child_cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -234,7 +235,8 @@ def main() -> None:
             env=child_env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout_sec + 2,
         )
     except subprocess.TimeoutExpired:

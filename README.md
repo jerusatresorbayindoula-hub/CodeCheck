@@ -152,6 +152,13 @@ python -m pip install -r requirements.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
+En production avec `REDIS_URL`, lancez aussi le worker durable :
+
+```bash
+cd backend
+rq worker codecheck --url %REDIS_URL%
+```
+
 API interactive : <http://localhost:8000/docs>
 
 ### 5. Frontend
@@ -160,6 +167,13 @@ API interactive : <http://localhost:8000/docs>
 cd frontend
 npm install
 npm run dev
+```
+
+Pour vérifier le scénario de démonstration hors ligne :
+
+```bash
+cd backend
+python demo_scenario.py
 ```
 
 Interface : <http://localhost:5173>

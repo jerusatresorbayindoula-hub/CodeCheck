@@ -19,6 +19,7 @@ from app.llm.fallback import FallbackLLMClient
 from app.llm.gemini import GeminiLLMClient
 from app.llm.router import get_shared_router
 from app.sandbox.docker_runner import DockerSandboxRunner
+from app.services.sandbox_quota import consume_sandbox_quota
 
 logger = logging.getLogger("codecheck.orchestrator")
 
@@ -71,6 +72,11 @@ def process_submission_pipeline(submission_id: str, session_factory=SessionLocal
     with session_factory() as db:
         sub = db.get(Submission, submission_id)
         if sub:
+            if sub.student_id and not consume_sandbox_quota(db, sub.student_id):
+                sub.status = "failed"
+                sub.error_message = "Quota sandbox quotidien atteint."
+                db.commit()
+                return
             assignment = db.get(Assignment, sub.assignment_id)
             if assignment:
                 target_language = assignment.language or "python"
