@@ -17,9 +17,9 @@ from pathlib import Path
 
 from app.sandbox.docker_runner import normalize_safe_relpath
 
-MAX_UPLOAD_FILES = 50
-MAX_UPLOAD_TOTAL_BYTES = 5 * 1024 * 1024  # 5 Mo
-MAX_SINGLE_FILE_BYTES = 256 * 1024  # 256 Ko
+MAX_UPLOAD_FILES = 150
+MAX_UPLOAD_TOTAL_BYTES = 40 * 1024 * 1024  # 40 Mo
+MAX_SINGLE_FILE_BYTES = 1024 * 1024  # 1 Mo
 MAX_ZIP_COMPRESSION_RATIO = 100
 
 SKIP_DIRS = {

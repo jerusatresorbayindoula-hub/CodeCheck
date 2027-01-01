@@ -117,15 +117,15 @@ def normalize_trace_event(raw: dict[str, Any], index: int = 0) -> dict[str, Any]
 
     if category == "deterministic":
         if "Sandbox" in agent_name:
-            engine_badge = "0 LLM · Docker --network none"
+            engine_badge = "Docker · --network none"
         elif "Security" in agent_name:
-            engine_badge = "0 LLM · AST & Règles Sécurité"
+            engine_badge = "AST & Règles Sécurité"
         elif "Correlation" in agent_name:
-            engine_badge = "0 LLM · Empreinte AST"
+            engine_badge = "Empreinte AST"
         elif "BugHunt" in agent_name:
-            engine_badge = "0 LLM · Mutation AST + Sandbox"
+            engine_badge = "Mutation AST + Sandbox"
         else:
-            engine_badge = "0 LLM · Déterministe"
+            engine_badge = "Moteur Déterministe"
     else:
         engine_badge = "Multi-LLM · Preuve Sandbox"
 
@@ -170,7 +170,7 @@ def build_submission_trace_snapshot(
             "role": "Pilotage du cycle de vie et transitions d'état",
             "action": "orchestrate_pipeline",
             "category": "deterministic",
-            "engine_badge": "0 LLM · Déterministe",
+            "engine_badge": "Moteur Déterministe",
             "status": "done" if sub.status in {"testing", "analyzing", "ready", "failed"} else "running",
             "started_at": sub.created_at.isoformat() if sub.created_at else datetime.now(timezone.utc).isoformat(),
             "duration_ms": 5,
@@ -195,7 +195,7 @@ def build_submission_trace_snapshot(
                 "role": "Clonage et exécution isolée des tests publics",
                 "action": "run_public_tests",
                 "category": "deterministic",
-                "engine_badge": "0 LLM · Docker --network none",
+                "engine_badge": "Docker · --network none",
                 "status": "running" if sub.status == "testing" else "pending",
                 "started_at": datetime.now(timezone.utc).isoformat(),
                 "duration_ms": 0,
@@ -259,7 +259,7 @@ def build_audit_trace_snapshot(audit: ProjectAudit) -> dict[str, Any]:
             "role": "Orchestration du Mode Audit Autonome",
             "action": "orchestrate_audit",
             "category": "deterministic",
-            "engine_badge": "0 LLM · Déterministe",
+            "engine_badge": "Moteur Déterministe",
             "status": "done",
             "started_at": audit.created_at.isoformat() if audit.created_at else datetime.now(timezone.utc).isoformat(),
             "duration_ms": 4,

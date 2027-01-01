@@ -191,9 +191,10 @@ export default function AuditProjetPage() {
         <h1>Auditer mon projet face au cahier des charges</h1>
         <p>
           Importez un dossier local ou une archive <code>.zip</code> avec votre
-          cahier des charges. CodeCheck exécute de vrais tests en sandbox avec
-          couverture en <strong>3 états</strong> (vérifiée, en échec, non
-          vérifiée), détecte vos failles de sécurité (0 LLM) et vous permet de{" "}
+          cahier des charges (Python, JS/TS, Java, PHP, Dart, Rust…). CodeCheck
+          exécute de vrais tests en sandbox avec couverture en{" "}
+          <strong>3 états</strong> (vérifiée, en échec, non vérifiée), détecte
+          vos failles de sécurité et vous permet de{" "}
           <strong>prouver un correctif</strong> sur copie isolée.
         </p>
       </div>
@@ -276,8 +277,8 @@ export default function AuditProjetPage() {
                   />
 
                   <small style={{ color: "var(--texte-secondaire)" }}>
-                    Protection anti-ZipSlip, anti-symlinks et anti-ZipBomb (max 50
-                    fichiers / 5 Mo).
+                    Protection anti-ZipSlip, anti-symlinks et anti-ZipBomb (max 150
+                    fichiers / 40 Mo).
                   </small>
 
                   {selectedFiles.length > 0 && (

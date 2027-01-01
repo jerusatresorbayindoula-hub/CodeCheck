@@ -517,7 +517,23 @@ function EnseignantPage() {
 
         <p className="enseignant-introduction">{t.introduction}</p>
 
-        {!isTeacher ? (
+        {user?.role === "student" ? (
+          <section className="enseignant-soumissions">
+            <div style={{ display: "flex", flexDirection: "column", gap: "12px", maxWidth: "560px" }}>
+              <h2 style={{ margin: 0, color: "#fca5a5" }}>Accès réservé aux enseignants</h2>
+              <p style={{ margin: 0, color: "var(--texte-secondaire)", lineHeight: 1.6 }}>
+                Vous êtes actuellement connecté avec un compte étudiant GitHub (
+                <strong>@{user.github_login || user.full_name}</strong>). L'espace
+                enseignant est automatiquement bloqué pour les comptes étudiants.
+              </p>
+              <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", marginTop: "6px" }}>
+                <Link to="/" className="enseignant-bouton-principal">
+                  Retour à l'accueil étudiant
+                </Link>
+              </div>
+            </div>
+          </section>
+        ) : !isTeacher ? (
           <section className="enseignant-soumissions">
             <div className="enseignant-section-entete">
               <div>

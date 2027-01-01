@@ -29,11 +29,39 @@ from pathlib import Path
 
 from app.agents.base import AgentStepTrace
 from app.agents.security_audit_agent import SecurityAuditAgent
+from app.analysis.multilang_analyzer import analyze_source
 from app.config import is_host_probe_allowed
 from app.languages.base import LanguageAdapter
 from app.llm.base import LLMClient
 from app.sandbox.case_evaluator import values_match
 from app.sandbox.docker_runner import materialize_workspace_files, normalize_safe_relpath
+
+_EXT_TO_AUDIT_LANGUAGE: dict[str, str] = {
+    ".py": "python",
+    ".js": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "javascript",
+    ".jsx": "javascript",
+    ".tsx": "javascript",
+    ".java": "java",
+    ".php": "php",
+    ".dart": "dart",
+    ".rs": "rust",
+}
+
+_FORBIDDEN_AUDIT_PATCH_FILES = {
+    "conftest.py",
+    "sitecustomize.py",
+    "usercustomize.py",
+    "pytest.ini",
+    "pyproject.toml",
+}
+
+
+def _detect_language_from_path(rel_path: str) -> str | None:
+    ext = Path(rel_path).suffix.lower()
+    return _EXT_TO_AUDIT_LANGUAGE.get(ext)
 
 _PROBE_SCRIPT = Path(__file__).resolve().parents[2] / "docker" / "probe.py"
 _PROBE_MARKER = "___CODECHECK_PROBE_JSON___"
@@ -77,28 +105,51 @@ _INLINE_SPEC_RAISE_RE = re.compile(
 
 
 def extract_project_functions(files: list[dict]) -> list[dict]:
-    """Recense les fonctions Python publiques disponibles dans le projet uploade."""
+    """Recense les fonctions publiques dans tous les langages supportes (Python, JS/TS, Java, PHP, Dart, Rust)."""
     funcs: list[dict] = []
     for entry in files:
         raw_path = str(entry.get("path") or "")
         try:
-            safe_path = normalize_safe_relpath(raw_path, require_py=True)
+            safe_path = normalize_safe_relpath(raw_path, require_py=False)
         except ValueError:
             continue
-        content = str(entry.get("content") or "")
-        try:
-            tree = ast.parse(content)
-        except SyntaxError:
+        lang = _detect_language_from_path(safe_path)
+        if not lang:
             continue
-        for node in tree.body:
-            if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
-                args = [a.arg for a in node.args.args]
+        content = str(entry.get("content") or "")
+        if lang == "python":
+            try:
+                tree = ast.parse(content)
+            except SyntaxError:
+                continue
+            for node in tree.body:
+                if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+                    args = [a.arg for a in node.args.args]
+                    funcs.append(
+                        {
+                            "file": safe_path,
+                            "name": node.name,
+                            "args": args,
+                            "lineno": node.lineno,
+                            "language": "python",
+                        }
+                    )
+        else:
+            try:
+                analyzed = analyze_source(content, safe_path, lang)
+            except Exception:
+                continue
+            for fn in analyzed:
+                fname = str(fn.get("name") or "")
+                if not fname or fname.startswith("_") or fname == "main":
+                    continue
                 funcs.append(
                     {
                         "file": safe_path,
-                        "name": node.name,
-                        "args": args,
-                        "lineno": node.lineno,
+                        "name": fname,
+                        "args": list(fn.get("args") or []),
+                        "lineno": int(fn.get("lineno") or 1),
+                        "language": lang,
                     }
                 )
     return funcs
@@ -370,9 +421,40 @@ class SpecAuditAgent:
         self.adapter = adapter
         self.llm = llm
         self.security_agent = SecurityAuditAgent()
+        self._lang_adapters: dict[str, LanguageAdapter] = {}
+
+    def _get_adapter_for_language(self, lang: str) -> LanguageAdapter:
+        if lang == "python":
+            return self.adapter
+        if lang not in self._lang_adapters:
+            from app.orchestrator import get_language_adapter
+
+            self._lang_adapters[lang] = get_language_adapter(language=lang)
+        return self._lang_adapters[lang]
 
     def _run_case_probe(self, tmp_dir: Path, rel_file: str, func_name: str, args: list) -> dict:
-        """Execute une fonction dans Docker si actif, sinon dans un sous-processus Python borne (mode test)."""
+        """Execute une fonction dans la sandbox Docker du langage cible (Python, JS, Java, PHP, Dart, Rust)."""
+        file_lang = _detect_language_from_path(rel_file) or "python"
+        if file_lang != "python":
+            try:
+                safe_rel = normalize_safe_relpath(rel_file, require_py=False)
+            except ValueError:
+                return {
+                    "ok": False,
+                    "value": None,
+                    "exception": "InvalidTargetPath",
+                    "error": "Chemin cible invalide.",
+                }
+            lang_adapter = self._get_adapter_for_language(file_lang)
+            if getattr(lang_adapter, "supports_server_side_cases", False):
+                return lang_adapter.call_function(tmp_dir, safe_rel, func_name, args)
+            return {
+                "ok": False,
+                "value": None,
+                "exception": "SandboxRequiredError",
+                "error": f"Sandbox Docker requise pour exécuter le langage {file_lang} en toute sécurité.",
+            }
+
         if getattr(self.adapter, "supports_server_side_cases", False):
             return self.adapter.call_function(tmp_dir, rel_file, func_name, args)
 
@@ -556,6 +638,25 @@ class SpecAuditAgent:
                         if req_id not in grp["requirements"]:
                             grp["requirements"].append(req_id)
 
+                all_sandbox_missing = bool(execs_req) and all(
+                    (not e.get("passed")) and e.get("actual") == "SandboxRequiredError"
+                    for e in execs_req
+                )
+                if all_sandbox_missing:
+                    status = "non_verifiee"
+                    req_results.append(
+                        {
+                            "id": req_id,
+                            "text": req_text,
+                            "status": status,
+                            "reason_fr": "Exécution isolée non disponible (activez LANGUAGE_ADAPTER=docker avec l'image sandbox du langage).",
+                            "tests_passed": 0,
+                            "tests_total": 0,
+                            "executions": execs_req,
+                        }
+                    )
+                    continue
+
                 status = "verifiee" if passed_req == len(cases) else "en_echec"
                 first_failure_diag = next(
                     (e["diagnosis_fr"] for e in execs_req if not e.get("passed") and e.get("diagnosis_fr")),
@@ -628,6 +729,7 @@ class SpecAuditAgent:
                 "anomalies_grouped": list(anomalies_grouped.values()),
                 "security": security_report,
                 "functions_detected": functions,
+                "languages_detected": sorted({str(f.get("language") or "python") for f in functions}),
             },
             traces,
         )
@@ -642,6 +744,8 @@ class SpecAuditAgent:
     ) -> dict:
         """Execute « Prouver un correctif » sur une copie isolee (avant/apres + diff unifie)."""
         safe_rel = normalize_safe_relpath(target_file, require_py=False)
+        if Path(safe_rel).name.lower() in _FORBIDDEN_AUDIT_PATCH_FILES:
+            raise ValueError(f"Modification interdite sur le fichier de configuration protégé `{safe_rel}`.")
 
         # B28 : fige les cas LLM une seule fois avant comparaison avant/apres
         orig_functions = extract_project_functions(original_files)

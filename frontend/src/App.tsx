@@ -406,7 +406,9 @@ function Layout({ children }: { children: ReactNode }) {
           <Link to="/audit-projet">Audit Projet</Link>
           <Link to="/applications">{texte.applications}</Link>
 
-          <Link to="/enseignant">{texte.enseignant}</Link>
+          {user?.role !== "student" && (
+            <Link to="/enseignant">{texte.enseignant}</Link>
+          )}
 
           <label
             htmlFor="codecheck-langue"
@@ -1088,7 +1090,7 @@ function AccueilPage() {
                   </label>
                 </div>
                 <small style={{ color: "var(--texte-secondaire)" }}>
-                  Anti-ZipSlip, anti-symlinks et anti-ZipBomb actifs (max 50 fichiers / 5 Mo).
+                  Anti-ZipSlip, anti-symlinks et anti-ZipBomb actifs (max 150 fichiers / 40 Mo).
                 </small>
                 {uploadFiles.length > 0 && (
                   <small style={{ color: "#4ade80", fontWeight: 600 }}>

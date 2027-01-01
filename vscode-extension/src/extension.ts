@@ -63,9 +63,9 @@ const ALLOWED_EXTS = new Set([
 ]);
 
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
-const MAX_FILES = 50;
-const MAX_FILE_BYTES = 256 * 1024;
-const MAX_TOTAL_BYTES = 5 * 1024 * 1024;
+const MAX_FILES = 150;
+const MAX_FILE_BYTES = 1024 * 1024;
+const MAX_TOTAL_BYTES = 40 * 1024 * 1024;
 const LAST_SUBMISSION_STATE_KEY = "codecheck.lastSubmissionId";
 
 interface CollectedWorkspaceFiles {

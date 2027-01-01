@@ -154,7 +154,7 @@ class SecurityAuditAgent:
     """Agent d'analyse statique securite & qualite (0 LLM, 100 % deterministe)."""
 
     name = "SecurityAuditAgent"
-    role = "Audit statique de sécurité, détection de secrets et qualité du code (0 LLM)"
+    role = "Audit statique de sécurité, détection de secrets et qualité du code"
     uses_llm = False
 
     def analyze_files(self, files: list[dict]) -> tuple[dict, AgentStepTrace]:
@@ -277,9 +277,17 @@ class SecurityAuditAgent:
                             remediation_fr=rem,
                         )
 
-            # 4. Analyse AST approfondie pour les fichiers Python
+            # 4. Analyse AST approfondie pour les fichiers Python, sinon regles multi-langages
             if lower_path.endswith(".py"):
                 self._scan_python_ast(path, content, lines, add_finding)
+            elif any(
+                lower_path.endswith(ext)
+                for ext in (
+                    ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx",
+                    ".java", ".php", ".dart", ".rs", ".go", ".rb", ".cs", ".c", ".cpp", ".kt", ".swift",
+                )
+            ):
+                self._scan_multilang_security(path, lines, add_finding)
 
         findings.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.file, f.line))
 
@@ -542,3 +550,95 @@ class SecurityAuditAgent:
                     snippet=_get_line(lines, lineno),
                     remediation_fr="Capturez une exception explicite (ex. `except ValueError:`) et journalisez l'erreur.",
                 )
+
+    def _scan_multilang_security(self, path: str, lines: list[str], add_finding) -> None:
+        """Analyse statique securite multi-langages (JS/TS, Java, PHP, Dart, Rust, Go, C/C++, C#...)."""
+        rules: list[tuple[str, str, str, str, str, re.Pattern[str], str]] = [
+            (
+                "SEC-CMD-001",
+                "critique",
+                "Exécution de commandes",
+                "Exécution de commande système potentiellement injectable",
+                "L'exécution d'une commande shell dynamique expose à une injection de commandes système.",
+                re.compile(
+                    r"\b(?:child_process\.exec(?:Sync)?|Runtime\.getRuntime\(\)\.exec|shell_exec|passthru|proc_open|popen)\s*\("
+                    r"|Process\.run\s*\([^)]*runInShell\s*:\s*true"
+                    r"|Command::new\s*\(\s*[\"'](?:sh|bash|cmd|powershell)[\"']\s*\)",
+                    re.IGNORECASE,
+                ),
+                "Utilisez des API paramétrées sans shell (tableau d'arguments) et validez strictement les entrées.",
+            ),
+            (
+                "SEC-EXEC-001",
+                "critique",
+                "Exécution arbitraire",
+                "Évaluation dynamique ou désérialisation dangereuse",
+                "L'usage de `eval`, `new Function` ou `unserialize` sur des entrées externes permet l'exécution arbitraire de code.",
+                re.compile(r"\b(?:eval|unserialize)\s*\(|\bnew\s+Function\s*\("),
+                "Remplacez par un parseur sûr (`JSON.parse` / `json_decode`) et évitez l'évaluation dynamique.",
+            ),
+            (
+                "SEC-SQLI-001",
+                "critique",
+                "Injection SQL",
+                "Requête SQL potentiellement construite par concaténation / interpolation",
+                "Construire une requête SQL en concaténant ou interpolant une variable expose à l'injection SQL.",
+                re.compile(
+                    r"""(?:SELECT|INSERT|UPDATE|DELETE|DROP)\b[^;\n]*(?:\+\s*[A-Za-z_$]|\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|\.\s*\$[A-Za-z_])""",
+                    re.IGNORECASE,
+                ),
+                "Utilisez des requêtes préparées / paramétrées (`?`, `$1`, `:param`, `PreparedStatement`).",
+            ),
+            (
+                "SEC-TLS-001",
+                "haute",
+                "Réseau / TLS",
+                "Vérification de certificat TLS désactivée",
+                "Désactiver la validation SSL/TLS expose les échanges aux attaques Man-in-the-Middle.",
+                re.compile(
+                    r"rejectUnauthorized\s*:\s*false|CURLOPT_SSL_VERIFYPEER\s*,\s*(?:false|0)|badCertificateCallback\s*=\s*[^;\n]*=>\s*true",
+                    re.IGNORECASE,
+                ),
+                "Laissez la vérification TLS activée avec le magasin de certificats de confiance.",
+            ),
+            (
+                "SEC-CRYPTO-001",
+                "moyenne",
+                "Cryptographie",
+                "Algorithme de hachage obsolète (MD5 / SHA-1)",
+                "MD5 et SHA-1 présentent des collisions connues et ne conviennent ni aux mots de passe ni à l'intégrité.",
+                re.compile(
+                    r"""createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)|MessageDigest\.getInstance\s*\(\s*['"](?:MD5|SHA-?1)['"]\s*\)|\b(?:md5|sha1)\s*\(""",
+                    re.IGNORECASE,
+                ),
+                "Utilisez SHA-256 pour l'intégrité ou Argon2/bcrypt/scrypt pour les mots de passe.",
+            ),
+            (
+                "SEC-UNSAFE-001",
+                "moyenne",
+                "Mémoire / Sûreté",
+                "Bloc `unsafe` Rust détecté",
+                "Un bloc `unsafe` contourne les garanties de sûreté mémoire du compilateur Rust et exige une revue attentive.",
+                re.compile(r"\bunsafe\s*\{"),
+                "Limitez au strict minimum la portée de `unsafe` et documentez les invariants mémoire.",
+            ),
+        ]
+        for lineno, line_text in enumerate(lines, start=1):
+            stripped = line_text.strip()
+            if not stripped or stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*") or stripped.startswith("#"):
+                continue
+            for rule_id, severity, category, title, desc, pattern, rem in rules:
+                if rule_id == "SEC-UNSAFE-001" and not path.lower().endswith(".rs"):
+                    continue
+                if pattern.search(line_text):
+                    add_finding(
+                        rule_id=rule_id,
+                        severity=severity,
+                        category=category,
+                        title=title,
+                        description_fr=desc,
+                        file_path=path,
+                        line=lineno,
+                        snippet=stripped[:160],
+                        remediation_fr=rem,
+                    )

@@ -70,9 +70,9 @@ _ALLOWED_EXTS = {
     ".yaml",
     ".toml",
 }
-_MAX_FILES = 50
-_MAX_FILE_BYTES = 256 * 1024
-_MAX_TOTAL_BYTES = 5 * 1024 * 1024
+_MAX_FILES = 150
+_MAX_FILE_BYTES = 1024 * 1024
+_MAX_TOTAL_BYTES = 40 * 1024 * 1024
 
 
 def _get_expected_sandbox_images() -> dict[str, str]:
